@@ -1,0 +1,133 @@
+#!/bin/busybox sh
+# OpenROS console: a working network "shell" in the spirit of the RouterOS
+# CLI, built from small commands. Human output is JSON on purpose (like
+# RouterOS's :export / print as-value), but the console is intentionally
+# simple and easy to extend.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+MOTD="
+  ___                    ____  ____
+ / _ \\ _ __   ___ _ __  |  _ \\/ ___|
+| | | | '_ \\ / _ \\ '_ \\ | |_) \\___ \\
+| |_| | |_) |  __/ | | ||  _ < ___) |
+ \\___/| .__/ \\___|_| |_||_| \\_\\____/
+      |_|  OpenROS $(cat /etc/openros/version 2>/dev/null)
+"
+
+if [ -t 1 ] || [ -c /dev/console ]; then
+    printf '%s\n' "$MOTD"
+    printf 'Type "help" for commands.\n\n'
+fi
+
+cmd_help() {
+    cat <<'EOF'
+OpenROS console commands:
+  system info                 show version, uptime, memory, kernel
+  interface print             list network interfaces with addresses
+  interface set <if> up|down  bring an interface up or down
+  address add <if> <a/b>      assign an IPv4/IPv6 address (CIDR)
+  address remove <if> <a/b>   remove an address
+  route print                 show the routing table
+  route add <dst/len> via <gw> [dev <if>]
+  ip route ...                raw "ip" command passthrough (ip addr, ip route, ...)
+  firewall print              list nftables ruleset (needs nft)
+  ping <host>                 ping an IPv4 host
+  dns <host>                  resolve a host name
+  log print [n]               show the last n kernel messages
+  uptime / meminfo / uname    basic system status
+  reboot / poweroff           restart or shut down cleanly
+  shell                       busybox sh
+  help                        this text
+EOF
+}
+
+cmd_system_info() {
+    ver=$(cat /etc/openros/version 2>/dev/null || echo unknown)
+    up=$(cat /proc/uptime | cut -d. -f1)
+    mem=$(grep -E '^(MemTotal|MemFree|MemAvailable):' /proc/meminfo | tr '\n' ' ')
+    kern=$(uname -srm)
+    printf '{\n  "name": "OpenROS",\n  "version": "%s",\n  "kernel": "%s",\n  "uptime_seconds": %s,\n  "memory": "%s"\n}\n' \
+        "$ver" "$kern" "$up" "$mem"
+}
+
+cmd_interface_print() {
+    printf '{\n  "interfaces": [\n'
+    first=1
+    for if in /sys/class/net/*; do
+        [ -e "$if" ] || continue
+        name=$(basename "$if")
+        [ "$name" = "lo" ] && continue
+        mac=$(cat "$if/address" 2>/dev/null || echo "")
+        oper=$(cat "$if/operstate" 2>/dev/null || echo unknown)
+        mtu=$(cat "$if/mtu" 2>/dev/null || echo 0)
+        addrs=$(ip -o -4 addr show dev "$name" 2>/dev/null | awk '{print $4}' | paste -sd, -)
+        [ $first -eq 1 ] || printf ',\n'
+        first=0
+        printf '    {"name": "%s", "mac": "%s", "mtu": %s, "state": "%s", "addresses": "%s"}' \
+            "$name" "$mac" "$mtu" "$oper" "$addrs"
+    done
+    printf '\n  ]\n}\n'
+}
+
+cmd_log_print() {
+    n=${1:-30}
+    dmesg | tail -n "$n"
+}
+
+cmd_loop() {
+    while true; do
+        printf 'openros> '
+        IFS= read -r line || exit 0
+        # trim
+        set -- $line
+        [ $# -eq 0 ] && continue
+        case "$1" in
+            help|'?') cmd_help ;;
+            system)
+                case "$2" in
+                    info) cmd_system_info ;;
+                    reboot) sync; reboot -f ;;
+                    shutdown) sync; poweroff -f ;;
+                    *) cmd_help ;;
+                esac ;;
+            interface)
+                case "$2" in
+                    print) cmd_interface_print ;;
+                    set)
+                        if [ "$4" = "up" ]; then ip link set dev "$3" up
+                        elif [ "$4" = "down" ]; then ip link set dev "$3" down
+                        else echo "usage: interface set <if> up|down"; fi ;;
+                    *) cmd_help ;;
+                esac ;;
+            address)
+                case "$2" in
+                    add) ip addr add "$4" dev "$3" ;;
+                    remove) ip addr del "$4" dev "$3" ;;
+                    *) cmd_help ;;
+                esac ;;
+            route)
+                case "$2" in
+                    print) ip route show ;;
+                    add) shift 2; ip route add "$@" ;;
+                    *) cmd_help ;;
+                esac ;;
+            ip) shift; ip "$@" ;;
+            firewall) shift; if command -v nft >/dev/null 2>&1; then nft list ruleset; else echo "nft not installed"; fi ;;
+            ping) ping -c 4 -W 2 "$2" ;;
+            dns) nslookup "$2" 2>&1 | tail -n +2 ;;
+            log) cmd_log_print "$3" ;;
+            uptime) cat /proc/uptime ;;
+            meminfo) cat /proc/meminfo ;;
+            uname) uname -a ;;
+            reboot) sync; reboot -f ;;
+            poweroff|shutdown) sync; poweroff -f ;;
+            shell) /bin/busybox sh ;;
+            exit|quit) exit 0 ;;
+            *) echo "unknown command: $1 (try 'help')" ;;
+        esac
+    done
+}
+
+cmd_loop

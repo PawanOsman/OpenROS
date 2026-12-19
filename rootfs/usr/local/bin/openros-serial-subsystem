@@ -1,0 +1,7 @@
+"""Isolated interpreter entry point from sshd. Never load from the login directory."""
+import runpy
+import sys
+
+sys.path.insert(0, "/usr/local/bin")
+sys.argv = ["openros_serial_access.py", "--subsystem"]
+runpy.run_module("openros_serial_access", run_name="__main__")

@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""OpenROS WinBox server (TCP 8291) — MikroTik WinBox protocol.
+
+Implements the WinBox protocol:
+
+  * EC-SRP5 authentication (RouterOS 6.43+): Curve25519 in Weierstrass form,
+    ECPEPKGP-SRP-B server side. Accounts are stored as (salt, password
+    validator x_gamma) in /etc/openros/winbox-users.json.
+  * AES-128-CBC + HMAC-SHA1 encrypted M2 transport (chunked 0x06/0xff frames).
+  * M2 TLV message codec (M2 header + typed TLVs with namespaces SYS 0xff,
+    STD 0xfe, MEPTY 0x0a, ...).
+
+The server accepts explicitly provisioned accounts. It generates GUI menus
+from local definitions and serves selected live objects and validated changes.
+
+Usage:  openros-winbox [--port 8291] [--users /etc/openros/winbox-users.json]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import select
+import socket
+import struct
+import tempfile
+import ipaddress
+import sys
+import threading
+import time
+from pathlib import Path
+from openros_management import management_config
+from openros_winbox_objects import ObjectService
+from openros_terminal import Channels
+import openros_safemode as safe
+
+USERS_FILE = Path("/etc/openros/winbox-users.json")
+DEBUG = os.environ.get("OPENROS_WINBOX_DEBUG") == "1"
+SLOTS = threading.BoundedSemaphore(8)
+VERSION_BANNER = "msg-proxy-7.24.8"      # RouterOS version that WinBox negotiates against
+
+# ---------------------------------------------------------------------------
+# Curve25519 in Weierstrass form (ported from the public EC-SRP5 research)
+# ---------------------------------------------------------------------------
+P = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFED
+A = 0x2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA984914A144
+B = 0x7B425ED097B425ED097B425ED097B425ED097B425ED097B425ED097B4260B5E9C7710C864
+MONT_A = 486662
+INV3 = pow(3, -1, P)
+CONV_TO_M = (MONT_A * INV3) % P          # A/3
+CONV_FROM_M = (P - CONV_TO_M) % P
+
+
+def _sqrt_mod_p(a: int) -> list[int]:
+    a %= P
+    if a == 0:
+        return [0]
+    if pow(a, (P - 1) // 2, P) != 1:
+        return []
+    # p % 4 == 1, use Tonelli-Shanks
+    q, s = P - 1, 0
+    while q % 2 == 0:
+        s += 1
+        q //= 2
+    z = 2
+    while pow(z, (P - 1) // 2, P) != P - 1:
+        z += 1
+    c = pow(z, q, P)
+    x = pow(a, (q + 1) // 2, P)
+    t = pow(a, q, P)
+    m = s
+    while t != 1:
+        i, e = 1, (t * t) % P
+        while e != 1:
+            e = (e * e) % P
+            i += 1
+        b = pow(c, 1 << (m - i - 1), P)
+        x = (x * b) % P
+        t = (t * b * b) % P
+        c = (b * b) % P
+        m = i
+    return [x, P - x]
+
+
+def _lift_x(x: int, parity: int):
+    x %= P
+    y2 = (pow(x, 3, P) + MONT_A * x * x + x) % P
+    xw = (x + CONV_TO_M) % P
+    ys = _sqrt_mod_p(y2)
+    if not ys:
+        return None
+    for y in ys:
+        if (y & 1) == (parity & 1):
+            return (xw, y)
+    return (xw, ys[0])
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
+    x3 = (lam * lam - x1 - x2) % P
+    y3 = (lam * (x1 - x3) - y1) % P
+    return (x3, y3)
+
+
+def _ec_mul(k: int, pt):
+    res = None
+    addend = pt
+    while k:
+        if k & 1:
+            res = _ec_add(res, addend)
+        addend = _ec_add(addend, addend)
+        k >>= 1
+    return res
+
+
+G = _lift_x(9, 0)
+
+
+def to_montgomery(pt) -> tuple[bytes, int]:
+    x = (pt[0] + CONV_FROM_M) % P
+    return x.to_bytes(32, "big"), pt[1] & 1
+
+
+def redp1(x: bytes, parity: int = 0):
+    x = hashlib.sha256(x).digest()
+    while True:
+        x2 = hashlib.sha256(x).digest()
+        pt = _lift_x(int.from_bytes(x2, "big"), parity)
+        if pt is not None:
+            return pt
+        x = (int.from_bytes(x, "big") + 1).to_bytes(32, "big")
+
+
+def password_validator_priv(username: str, password: str, salt: bytes) -> bytes:
+    return hashlib.sha256(salt + hashlib.sha256((username + ":" + password).encode()).digest()).digest()
+
+
+def make_validator(username: str, password: str, salt: bytes) -> bytes:
+    """Return 33-byte x_gamma (32-byte Montgomery x + 1-byte parity)."""
+    i = password_validator_priv(username, password, salt)
+    pt = _ec_mul(int.from_bytes(i, "big"), G)
+    x, parity = to_montgomery(pt)
+    return x + bytes([parity])
+
+
+# ---------------------------------------------------------------------------
+# Crypto helpers
+# ---------------------------------------------------------------------------
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.backends import default_backend
+
+    def aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+        c = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend()).encryptor()
+        return c.update(data) + c.finalize()
+
+    def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+        c = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend()).decryptor()
+        return c.update(data) + c.finalize()
+except ImportError:
+    aes_cbc_encrypt = aes_cbc_decrypt = None
+
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+
+def hkdf(msg: bytes) -> bytes:
+    h1 = hmac.new(b"\x00" * 0x40, msg, hashlib.sha1).digest()
+    out = b""
+    h2 = b""
+    for i in (1, 2):
+        h2 = hmac.new(h1, h2 + bytes([i]), hashlib.sha1).digest()
+        out += h2
+    return out[:0x24]
+
+
+def gen_stream_keys(server: bool, z: bytes):
+    magic2 = b"On the client side, this is the send key; on the server side, it is the receive key."
+    magic3 = b"On the client side, this is the receive key; on the server side, it is the send key."
+    if server:
+        tx = z + b"\x00" * 40 + magic3 + b"\xf2" * 40
+        rx = z + b"\x00" * 40 + magic2 + b"\xf2" * 40
+    else:
+        tx = z + b"\x00" * 40 + magic2 + b"\xf2" * 40
+        rx = z + b"\x00" * 40 + magic3 + b"\xf2" * 40
+    send = hkdf(hashlib.sha1(tx).digest()[:16])
+    recv = hkdf(hashlib.sha1(rx).digest()[:16])
+    return send[:16], recv[:16], send[16:], recv[16:]
+
+
+from openros_winbox_codec import (
+    M2, T_BOOL, T_SHORT, T_DWORD, T_QWORD, T_IP6, T_STRING, T_MESSAGE, T_RAW,
+    T_BOOL_ARRAY, T_DWORD_ARRAY, T_QWORD_ARRAY, T_IP6_ARRAY, T_STRING_ARRAY,
+    T_MESSAGE_ARRAY, T_RAW_ARRAY, SYS_TO, SYS_FROM, SYS_TYPE, SYS_STATUS, SYS_REPLYEXP,
+    SYS_REQID, SYS_CMD, SYS_ERRNO, SYS_ERRSTR, SYS_USER, SYS_POLICY, STD_ID,
+    MEPTY_DATA, MEPTY_LOGIN,
+)
+
+
+# ---------------------------------------------------------------------------
+# User store (salt + EC-SRP5 validator per account)
+# ---------------------------------------------------------------------------
+def load_users(path: Path) -> dict:
+    try:
+        users = json.loads(path.read_text())
+        return users if isinstance(users, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_users(path: Path, users: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        try:
+            json.dump(users, tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def set_user_password(users: dict, username: str, password: str) -> None:
+    from openros_site import check_password
+    check_password(password)
+    if not username or len(password) < 12 or len(password.encode()) > 128 or any(c in password for c in "\0:\r\n"):
+        raise ValueError("Provide a username and a password of 12 to 128 bytes without colons or line breaks")
+    salt = secrets.token_bytes(16)
+    xg = make_validator(username, password, salt)
+    users[username] = {"salt": salt.hex(), "xg": xg.hex()}
+
+
+# ---------------------------------------------------------------------------
+# Encrypted transport
+# ---------------------------------------------------------------------------
+class WinBoxSession(threading.Thread):
+    def __init__(self, conn: socket.socket, addr, users_path: Path):
+        super().__init__(daemon=True)
+        self.conn = conn
+        self.addr = addr
+        self.users_path = users_path
+        self.objects = ObjectService()
+        self.channels = Channels()
+        self.users = load_users(users_path)
+        self.stage = 0
+        self.username = ""
+        self.salt = b""
+        self.x_gamma = b""
+        self.x_w_a = b""
+        self.x_w_a_parity = 0
+        self.x_w_b = b""
+        self.x_w_b_parity = 0
+        self.server_private = b""
+        self.j = b""
+        self.z = b""
+        self.secret = b""
+        self.client_cc = b""
+        self.send_aes = b""
+        self.recv_aes = b""
+        self.send_hmac = b""
+        self.recv_hmac = b""
+        self.authenticated = False
+        self.rxbuf = b""
+
+    def log(self, *a):
+        if DEBUG:
+            print("[winbox]", self.addr[0], *a, file=sys.stderr)
+
+    # ---- raw socket helpers ----
+    def recv_exact(self, n: int) -> bytes | None:
+        while len(self.rxbuf) < n:
+            try:
+                d = self.conn.recv(max(4096, n - len(self.rxbuf)))
+            except (OSError, socket.timeout):
+                return None
+            if not d:
+                return None
+            self.rxbuf += d
+        out, self.rxbuf = self.rxbuf[:n], self.rxbuf[n:]
+        return out
+
+    def send_raw(self, data: bytes) -> None:
+        self.conn.sendall(data)
+
+    # ---- EC-SRP5 handshake ----
+    def handshake_loop(self) -> bool:
+        while self.stage < 2:
+            hdr = self.recv_exact(2)
+            if hdr is None:
+                return False
+            ln, tag = hdr[0], hdr[1]
+            if tag != 0x06:
+                self.log(f"unexpected handshake tag {tag:#x}")
+                return False
+            body = self.recv_exact(ln)
+            if body is None:
+                return False
+            if self.stage == 0:
+                if not self._stage0(body):
+                    return False
+            elif self.stage == 1:
+                if not self._stage1(body):
+                    return False
+        return True
+
+    def _stage0(self, body: bytes) -> bool:
+        nul = body.find(b"\x00")
+        if nul < 0:
+            return False
+        self.username = body[:nul].decode("utf-8", "replace")
+        x_a = body[nul + 1:]
+        rec = self.users.get(self.username)
+        if not rec:
+            self.log("login failed")
+            return False
+        self.salt = bytes.fromhex(rec["salt"])
+        xg = bytes.fromhex(rec["xg"])
+        if len(x_a) != 0x21 or len(xg) != 0x21:
+            self.log("bad key lengths", len(x_a), len(xg))
+            return False
+        self.x_w_a = x_a[:-1]
+        self.x_w_a_parity = x_a[-1]
+        self.x_gamma = xg[:-1]
+        self.server_private = secrets.token_bytes(32)
+        # x_w_b = redp1(x_gamma, 0) + server_private * G   (ECPEPKGP-SRP-B)
+        pub = _ec_mul(int.from_bytes(self.server_private, "big"), G)
+        gamma = redp1(self.x_gamma, 0)
+        pt = _ec_add(gamma, pub)
+        if pt is None:
+            return False
+        self.x_w_b, self.x_w_b_parity = to_montgomery(pt)
+        msg = self.x_w_b + bytes([self.x_w_b_parity]) + self.salt
+        self.send_raw(bytes([len(msg), 0x06]) + msg)
+        self.stage = 1
+        return True
+
+    def _stage1(self, body: bytes) -> bool:
+        if len(body) != 0x20:
+            self.log("bad client confirmation length", len(body))
+            return False
+        self.client_cc = body
+        # shared secret Z (server side): J = H(x_w_a || x_w_b).
+        # The lifted validator point can be i*G or -i*G depending on y parity,
+        # so try both parities and accept the one matching the client's
+        # confirmation code (the client computes the same point from its side).
+        self.j = sha256(self.x_w_a + self.x_w_b)
+        xg = self.x_gamma
+        b = int.from_bytes(self.server_private, "big")
+        j_int = int.from_bytes(self.j, "big")
+        w_a = _lift_x(int.from_bytes(self.x_w_a, "big"), self.x_w_a_parity)
+        if w_a is None:
+            return False
+        z = None
+        for parity in (1, 0):
+            gamma = _lift_x(int.from_bytes(xg, "big"), parity)
+            if gamma is None:
+                continue
+            gamma = _ec_mul(j_int, gamma)
+            pt = _ec_add(gamma, w_a)
+            if pt is None:
+                continue
+            pt = _ec_mul(b, pt)
+            cand, _ = to_montgomery(pt)
+            if hmac.compare_digest(sha256(self.j + cand), body):
+                z = cand
+                break
+        if z is None:
+            self.log("client confirmation mismatch (wrong password)")
+            return False
+        self.z = z
+        self.secret = sha256(self.z)
+        self.send_aes, self.recv_aes, self.send_hmac, self.recv_hmac = gen_stream_keys(True, self.secret)
+        server_cc = sha256(self.j + self.client_cc + self.z)
+        self.send_raw(bytes([len(server_cc), 0x06]) + server_cc)
+        self.stage = 2
+        self.authenticated = True
+        self.log("login accepted")
+        return True
+
+    # ---- encrypted M2 framing ----
+    def decrypt_payload(self, payload: bytes) -> bytes | None:
+        if len(payload) < 2 + 16 + 16:
+            return None
+        enc_len = struct.unpack(">H", payload[:2])[0]
+        iv = payload[2:18]
+        ct = payload[18:18 + enc_len]
+        if enc_len != len(payload) - 18 or not ct or len(ct) % 16:
+            return None
+        dec = aes_cbc_decrypt(self.recv_aes, iv, ct)
+        # Custom padding (not PKCS#7): pad_byte = 0x0F - ((len(msg)+20) % 16);
+        # then (pad_byte + 1) bytes each equal to pad_byte are appended. So the
+        # strip count is last_byte + 1 when last_byte != 0, else exactly 1.
+        last = dec[-1]
+        n = 1 if last == 0 else last + 1
+        if n > 16 or n > len(dec) or dec[-n:] != bytes([last]) * n:
+            return None
+        dec = dec[:-n]
+        if len(dec) < 20:
+            return None
+        msg, mac = dec[:-20], dec[-20:]
+        expect = hmac.new(self.recv_hmac, msg, hashlib.sha1).digest()
+        if not hmac.compare_digest(mac, expect):
+            self.log("HMAC mismatch on incoming message")
+            return None
+        return msg
+
+    def encrypt_message(self, msg: bytes) -> bytes:
+        mac = hmac.new(self.send_hmac, msg, hashlib.sha1).digest()
+        pad_byte = 0xF - (len(msg) + len(mac)) % 0x10
+        padded = msg + mac + bytes([pad_byte]) * (pad_byte + 1)
+        iv = secrets.token_bytes(16)
+        ct = aes_cbc_encrypt(self.send_aes, iv, padded)
+        payload = struct.pack(">H", len(ct)) + iv + ct
+        out = bytearray()
+        first = True
+        idx = 0
+        while True:
+            chunk = payload[idx:idx + 255]
+            idx += 255
+            # wire format: [chunk_len:1][tag:1][chunk_len bytes]; tag 0x06 starts
+            # the frame, 0xff continues it; chunk_len is the payload bytes carried.
+            n = 0xFF if len(chunk) == 255 else len(chunk)
+            out += bytes([n, 0x06 if first else 0xFF])
+            first = False
+            out += chunk
+            if len(chunk) < 255:
+                break
+        return bytes(out)
+
+    def read_frame(self) -> bytes | None:
+        """Read one chunked encrypted frame, return assembled payload."""
+        payload = b""
+        while True:
+            hdr = self.recv_exact(2)
+            if hdr is None:
+                return None
+            clen, tag = hdr[0], hdr[1]
+            if not payload and not clen and tag == 0xFF:
+                continue
+            if tag != (0xFF if payload else 0x06) or len(payload) + clen > 65554:
+                self.log(f"unexpected frame tag {tag:#x}")
+                return None
+            chunk = self.recv_exact(clen)
+            if chunk is None:
+                return None
+            payload += chunk
+            if clen != 0xFF or len(payload) == 18 + int.from_bytes(payload[:2], "big"):
+                return payload
+
+    # ---- command dispatch ----
+    def _base_reply(self, msg: M2) -> M2:
+        """Common preamble every RouterOS mproxy reply carries."""
+        rep = M2()
+        frm = msg.get(SYS_FROM)
+        to = msg.get(SYS_TO)
+        if frm is not None:
+            rep.add(T_DWORD_ARRAY, SYS_TO, frm)
+        if to is not None:
+            rep.add(T_DWORD_ARRAY, SYS_FROM, to)
+        rep.add(T_STRING_ARRAY, 0xFF001C, [VERSION_BANNER])  # msg-proxy-<ver>
+        return rep
+
+    def _sysinfo_rep(self, msg: M2) -> M2:
+        """Reply to the initial [13,4] cmd=7 'system info' request (RouterOS
+        shape captured from genuine 7.24.8: capability flags + embedded info
+        message + version strings)."""
+        rep = self._base_reply(msg)
+        # capability flags seen on RouterOS 7.24.8 (x86_64/CHR)
+        flags = {0x26: False, 0x1C: True, 0x13: False}
+        for k, v in flags.items():
+            rep.add(T_BOOL, k, v)
+        rep.add(T_DWORD, 0x0F, 32)
+        rep.add(T_DWORD, 0x10, 6)
+        rep.add(T_DWORD, SYS_TYPE, 2)
+        rep.add(T_DWORD, 0x0B, 0x9FFFE)
+        rep.add(T_DWORD, SYS_REQID, msg.get(SYS_REQID, 0))
+        # Embedded M2 'system info' payload: subtype + max-size dwords + name/version fields
+        info = M2()
+        info.add(T_DWORD, 0x0B, 0)  # max message size placeholder
+        info.add(T_DWORD, 0x0C, 0x1000)
+        info.add(T_DWORD, 0x0D, 0x1000)
+        info.add(T_DWORD, 0x0E, 0x1000)
+        info.add(T_DWORD, 0x0F, 0x1000)
+        info.add(T_DWORD, 0x10, 0x1000)
+        info.add(T_DWORD, 0x11, 0x1000)
+        info.add(T_DWORD, 0x12, 0x1000)
+        info.add(T_DWORD, 0x13, 0x1000)
+        info.add(T_DWORD, 0x14, 0x1000)
+        info.add(T_DWORD, 0x15, 0x1000)
+        info.add(T_DWORD, 0x16, 0x1000)
+        info.add(T_DWORD, 0x17, 0x1000)
+        info.add(T_DWORD, 0x18, 0x1000)
+        info.add(T_DWORD, 0x19, 0x1000)
+        info.add(T_DWORD, 0x1A, 0x1000)
+        info.add(T_DWORD, 0x1B, 0x1000)
+        info.add(T_DWORD, 0x1C, 0)
+        info.add(T_DWORD, 0x1D, 0)
+        info.add(T_DWORD, 0x1E, 0)
+        info.add(T_DWORD, 0x1F, 0)
+        info.add(T_DWORD, 0x65, 0)
+        info.add(T_DWORD, 0x66, 0)
+        info.add(T_DWORD, 0x64, 0)
+        info.add(T_BOOL, 0x68, True)
+        info.add(T_BOOL, 0x6A, True)
+        info.add(T_BOOL, 0x6B, False)
+        info.add(T_BOOL, 0x6C, False)
+        info.add(T_BOOL, 0x6E, True)
+        rep.add(T_MESSAGE, 0x28, info)
+        rep.add(T_STRING, 0x16, "default")
+        rep.add(T_STRING, 0x17, "7.24.8")
+        rep.add(T_STRING, 0x15, "OpenROS")
+        rep.add(T_STRING, 0x11, os.uname().machine)
+        return rep
+
+    def dispatch(self, msg: M2) -> M2 | None:
+        to = msg.one(T_DWORD_ARRAY, SYS_TO)
+        cmd = msg.one(T_DWORD, SYS_CMD)
+        reqid = msg.one(T_DWORD, SYS_REQID)
+        msg.one(T_DWORD_ARRAY, SYS_FROM)
+        if to in ([17], [76]):
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD, SYS_TYPE, 2).add(T_DWORD, SYS_REQID, reqid or 0)
+            return self.channels.handle(to, cmd, msg, rep)
+        # ---- WinBox 4.3 bootstrap (shaped from genuine RouterOS 7.24.8) ----
+        if to == [13, 4] and cmd == 7:
+            return self._sysinfo_rep(msg)
+        if to == [120] and cmd == 5:
+            # open management session: returns a numeric session handle
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD, SYS_TYPE, 2)
+            rep.add(T_DWORD, 0x01, 64)
+            rep.add(T_DWORD, SYS_REQID, reqid or 0)
+            return rep
+        if to == [24, 2] and cmd == 0xFE000D:
+            # Use the local appliance's identity and resource counters.
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD, SYS_TYPE, 2)
+            rep.add(T_DWORD, SYS_REQID, reqid or 0)
+            from openros_winbox_objects import resource_data
+            return resource_data(rep)
+        if to == [48, 5] and cmd == 0xFE000D:
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD_ARRAY, SYS_FROM, [48, 5, 24, 33])
+            rep.add(T_BOOL, 0x1F6, True)
+            rep.add(T_BOOL, 0x1F7, False)
+            rep.add(T_DWORD, SYS_TYPE, 2)
+            rep.add(T_DWORD, SYS_REQID, reqid or 0)
+            rep.add(T_RAW, 0x1F5, b"")
+            return rep
+        if to == [2, 2] and cmd in (7, 4, 5):
+            from openros_winbox_gui import transfer
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD, SYS_TYPE, 2)
+            rep.add(T_DWORD, SYS_REQID, reqid or 0)
+            try:
+                result = transfer(self, cmd, msg.get(1), msg.get(STD_ID), msg.get(2, 32768))
+                if cmd == 7:
+                    rep.add(T_DWORD, STD_ID, result[0])
+                    rep.add(T_DWORD, 2, result[1])
+                elif cmd == 4:
+                    rep.add(T_BOOL, 4, result[1])
+                    rep.add(T_RAW, 3, result[0])
+            except (ValueError, KeyError) as exc:
+                rep.add(T_DWORD, SYS_ERRNO, 0xFE0004 if isinstance(exc, KeyError) else 0xFE0006)
+                rep.add(T_DWORD, SYS_STATUS, 2)
+                rep.add(T_STRING, SYS_ERRSTR, exc.args[0])
+            return rep
+        # ---- standard object table requests (WinBox page data) ----
+        # WinBox pages use the STD_* namespace (0xfe00xx) on handler paths that
+        # mirror the RouterOS menus.  We serve the live system state as object
+        # rows from the `openros` CLI (--json) for the common pages.
+        obj = self._object_reply(to, cmd, msg)
+        if obj is not None:
+            return obj
+        rep = self._base_reply(msg)
+        rep.add(T_DWORD, SYS_TYPE, 2)
+        rep.add(T_DWORD, SYS_STATUS, 2)
+        rep.add(T_DWORD, SYS_ERRNO, 0xFE0006)
+        rep.add(T_STRING, SYS_ERRSTR, "Unsupported management command")
+        rep.add(T_DWORD, SYS_REQID, reqid or 0)
+        return rep
+
+    def _object_reply(self, to, cmd, msg):
+        if not isinstance(to, list) or not all(type(n) is int for n in to):
+            return None
+        rep = self._base_reply(msg)
+        rep.add(T_DWORD, SYS_TYPE, 2)
+        rep.add(T_DWORD, SYS_REQID, msg.get(SYS_REQID) or 0)
+        return self.objects.handle(tuple(to), cmd, msg, rep)
+
+    def run(self):
+        try:
+            self.conn.settimeout(30)
+            if not self.handshake_loop():
+                time.sleep(0.4)
+                return
+            self.conn.settimeout(60)
+            # Detect a silent broken route even while waiting for input.
+            self.conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for option, value in ((socket.TCP_KEEPIDLE, 20), (socket.TCP_KEEPINTVL, 5),
+                                  (socket.TCP_KEEPCNT, 4), (socket.TCP_USER_TIMEOUT, 45000)):
+                self.conn.setsockopt(socket.IPPROTO_TCP, option, value)
+            deadline = time.monotonic() + 300
+            while True:
+                if time.monotonic() >= deadline:
+                    break
+                if load_users(self.users_path).get(self.username) != self.users[self.username]:
+                    break
+                if self.objects.subscriptions or self.channels.windows or self.channels.mode is not None:
+                    for event in self.objects.notifications():
+                        self.send_raw(self.encrypt_message(event.serialize()))
+                    if not self.rxbuf and not select.select([self.conn], [], [], 1)[0]:
+                        continue
+                payload = self.read_frame()
+                if payload is None:
+                    break
+                if load_users(self.users_path).get(self.username) != self.users[self.username]:
+                    break
+                plain = self.decrypt_payload(payload)
+                if plain is None:
+                    break
+                try:
+                    msg = M2.parse(plain)
+                    with safe.session(self.channels.token):
+                        reply = self.dispatch(msg)
+                except (ValueError, IndexError, struct.error):
+                    self.log("invalid message")
+                    break
+                deadline = time.monotonic() + 300
+                if reply is not None:
+                    self.send_raw(self.encrypt_message(reply.serialize()))
+                for event in self.channels.events():
+                    self.send_raw(self.encrypt_message(event.serialize()))
+        except Exception:  # noqa: BLE001
+            self.log("session closed")
+        finally:
+            try:
+                self.channels.disconnect()
+            except Exception:
+                print("Safe Mode rollback failed, check recovery status", file=sys.stderr)
+            SLOTS.release()
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+
+
+def serve(listen, port, users_path):
+    if not aes_cbc_encrypt:
+        raise SystemExit("WinBox requires python3-cryptography")
+    with socket.create_server((str(listen), port), backlog=8) as srv:
+        while True:
+            conn, addr = srv.accept()
+            if not SLOTS.acquire(blocking=False):
+                conn.close()
+                continue
+            # Reload on every new connection. A missing/deleted store denies all
+            # logins until the console provisions credentials again.
+            WinBoxSession(conn, addr, users_path).start()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenROS WinBox protocol server")
+    ap.add_argument("--listen", type=ipaddress.IPv4Address, default=None)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("OPENROS_WINBOX_PORT", "8291")))
+    ap.add_argument("--users", type=Path, default=USERS_FILE)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--set-password", nargs=2, metavar=("USER", "PASSWORD"))
+    mode.add_argument("--set-password-stdin", metavar="USER",
+                      help="Read one password line from stdin and update the local WinBox store")
+    args = ap.parse_args()
+    if args.set_password or args.set_password_stdin is not None:
+        username, password = args.set_password or (args.set_password_stdin, sys.stdin.readline().rstrip("\r\n"))
+        users = load_users(args.users)
+        try:
+            set_user_password(users, username, password)
+        except ValueError as exc:
+            ap.error(str(exc))
+        save_users(args.users, users)
+        return 0
+    listen = args.listen or ipaddress.IPv4Address(management_config().get("OPENROS_LISTEN", "127.0.0.1"))
+    serve(listen, args.port, args.users)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

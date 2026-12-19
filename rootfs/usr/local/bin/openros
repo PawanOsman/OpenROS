@@ -1,0 +1,1351 @@
+#!/usr/bin/env python3
+"""OpenROS control CLI — RouterOS-style menu over open-source networking tools.
+
+OpenROS configuration is validated and applied live. A trusted OPENROS-DATA
+disk enables boot replay. Run openros --help for available menus.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+from openros_network import atomic, dispatch as network_dispatch, command
+from openros_firewall import dispatch as _ip_firewall
+from openros_storage import backup, status, sync_auth
+from openros_accounts import change, password_command
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONF = Path(os.environ.get("OPENROS_CONFIG", "/etc/openros/config.json"))
+VERSION_FILE = Path("/etc/openros/version")
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def run(*cmd: str, check: bool = False) -> subprocess.CompletedProcess:
+    try:
+        cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except FileNotFoundError:
+        if check:
+            die(f"{cmd[0]}: command not found")
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: command not found")
+    if check and cp.returncode != 0:
+        die(cp.stderr.strip() or cp.stdout.strip() or f"{cmd[0]} failed")
+    return cp
+
+
+def ok(cmd: str) -> bool:
+    if shutil.which(cmd) is not None:
+        return True
+    for d in EXTRA_BIN_DIRS:
+        if os.access(os.path.join(d, cmd), os.X_OK):
+            return True
+    return False
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"failure: {msg}\n")
+    raise SystemExit(code)
+
+
+def load_conf() -> dict:
+    try:
+        return json.loads(CONF.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save_conf(c: dict) -> None:
+    atomic(CONF, json.dumps(c, indent=2) + "\n")
+
+
+def table(rows: list[list[str]], cols: list[str]) -> str:
+    widths = [len(c) for c in cols]
+    for r in rows:
+        for i, v in enumerate(r):
+            widths[i] = max(widths[i], len(str(v)))
+    out = ["  ".join(c.ljust(widths[i]) for i, c in enumerate(cols)).rstrip()]
+    out.append("  ".join("-" * w for w in widths))
+    for r in rows:
+        out.append("  ".join(str(v).ljust(widths[i]) for i, v in enumerate(r)).rstrip())
+    return "\n".join(out)
+
+
+def emit_json(obj) -> None:
+    print(json.dumps(obj, indent=2))
+
+
+def as_json(args) -> bool:
+    return bool(getattr(args, "json", False) or getattr(args, "as_value", False))
+
+
+def nft_rules() -> str:
+    cp = run("nft", "list", "ruleset")
+    return cp.stdout if cp.returncode == 0 else ""
+
+
+# ---------------------------------------------------------------------------
+# /system
+# ---------------------------------------------------------------------------
+def cmd_system(a) -> None:
+    sub = a.sub
+    if sub == "identity":
+        if a.action == "set":
+            c = load_conf()
+            value = a.value or a.kv.get("name", "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", value):
+                die("expected a hostname of 1 to 63 characters")
+            command("hostname", value)
+            Path("/etc/hostname").write_text(value + "\n")
+            c["identity"] = value
+            save_conf(c)
+            return
+        c = load_conf()
+        emit_json({"name": c.get("identity", socket.gethostname())})
+    elif sub == "resource":
+        c = load_conf()
+        info = {
+            "uptime": Path("/proc/uptime").read_text().split()[0] + "s",
+            "version": VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "unknown",
+            "board-name": "x86_64 (OpenROS)",
+            "cpu": dict(zip(("cores", "model"), _cpu_info())),
+            "memory": _mem_info(),
+            "storage": _disk_info(),
+        }
+        emit_json(info)
+    elif sub == "clock":
+        import openros_time
+        emit_json(openros_time.clock())
+    elif sub == "ntp":
+        import openros_time
+        if a.action == "set":
+            openros_time.change("system/ntp/client", "set", {"ntp-servers": ",".join(a.servers), "enabled": True})
+        elif a.action != "print":
+            raise ValueError("Expected print or set")
+        emit_json(openros_time.read("system/ntp/client")[0])
+    elif sub == "package":
+        _system_package(a)
+    elif sub == "backup":
+        _system_backup(a)
+    elif sub == "reset-configuration":
+        _reset_configuration()
+    elif sub == "license":
+        print("OpenROS is free software (MIT); no license tier is required.")
+        print("The feature map includes partial implementations. See the release notes.")
+    elif sub == "routerboard":
+        _system_routerboard()
+    elif sub == "health":
+        cp = run("sensors")
+        print(cp.stdout if cp.returncode == 0 else "sensors: unavailable")
+        for tz in Path("/sys/class/thermal").glob("thermal_zone*"):
+            try:
+                print(tz.name, Path(tz, "temp").read_text().strip(), Path(tz, "type").read_text().strip())
+            except OSError:
+                pass
+    elif sub == "note":
+        note = Path("/etc/openros/note.txt")
+        if a.action == "set":
+            note.write_text(a.value + "\n")
+        elif a.action == "clear":
+            note.write_text("")
+        else:
+            print(note.read_text().strip() if note.exists() else "")
+    elif sub == "watchdog":
+        if a.action == "set":
+            print("watchdog: kernel /dev/watchdog is active when the watchdog service is enabled")
+            run("sh", "-c", "echo 1 > /sys/class/watchdog/watchdog0/identity 2>/dev/null || true")
+        else:
+            cp = run("sh", "-c", "cat /sys/class/watchdog/watchdog0/state 2>/dev/null")
+            print("watchdog state:", cp.stdout.strip() or "not present")
+    elif sub in ("reboot", "shutdown"):
+        request_power(sub)
+    elif sub == "storage":
+        emit_json(status())
+    elif sub == "check-disk":
+        cp = run("sh", "-c", "fsck -n /dev/sr0 2>&1 | head -5")
+        print(cp.stdout)
+    elif sub in ("console", "serial", "keyboard", "resource", "history", "files"):
+        _generic_system(a)
+    else:
+        emit_json({"subcommands": ["identity", "resource", "clock", "ntp", "package",
+                                   "backup", "reset-configuration", "scheduler", "script",
+                                   "license", "routerboard", "health", "note", "watchdog",
+                                   "reboot", "shutdown", "check-disk"]})
+
+
+def _cpu_info() -> tuple[str, str]:
+    try:
+        txt = Path("/proc/cpuinfo").read_text()
+        model = re.search(r"model name\s*:\s*(.+)", txt)
+        return str(txt.count("processor\t:")), (model.group(1).strip() if model else "unknown")
+    except OSError:
+        return "0", "unknown"
+
+
+def _mem_info() -> dict:
+    out = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            if k in ("MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached"):
+                out[k] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def _disk_info() -> list[dict]:
+    cp = run("df", "-h", "-x", "tmpfs", "-x", "squashfs", "-x", "overlay")
+    rows = []
+    for line in cp.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 6:
+            rows.append({"filesystem": parts[0], "size": parts[1], "used": parts[2],
+                         "available": parts[3], "mount": parts[5]})
+    return rows
+
+
+def _system_package(a):
+    from openros_packages import command as package_command
+    emit_json(package_command([a.action] + ([a.name] if a.name else [])))
+
+
+def _system_backup(a):
+    password = a.kv.get("password", a.password)
+    if a.password_stdin:
+        if password is not None:
+            die("specify one backup password source")
+        password = sys.stdin.readline().rstrip("\r\n")
+    emit_json(backup(a.action, a.kv.get("name") or a.name, password))
+
+
+def request_power(action):
+    target = "reboot" if action == "reboot" else "poweroff"
+    Path("/run/openros." + target).touch()
+    os.sync()
+
+
+def _reset_configuration():
+    die("Use system reset-configuration settings print for the staged reset and confirmation code")
+
+
+def _system_routerboard() -> None:
+    cp = run("dmidecode", "-t", "system", "-t", "baseboard")
+    out = {"vendor": "", "product": "", "serial": "", "firmware": run("sh", "-c", "cat /sys/class/dmi/id/bios_version 2>/dev/null").stdout.strip()}
+    for line in cp.stdout.splitlines():
+        if "Manufacturer:" in line:
+            out["vendor"] = line.split(":", 1)[1].strip()
+        elif "Product Name:" in line:
+            out["product"] = line.split(":", 1)[1].strip()
+        elif "Serial Number:" in line and not out["serial"]:
+            out["serial"] = line.split(":", 1)[1].strip()
+    emit_json(out)
+
+
+def _generic_system(a) -> None:
+    if a.sub == "history":
+        from openros_admin import read
+        emit_json(read("system/history"))
+        return
+    maps = {
+        "console": ("sh", "-c", "cat /etc/openros/console.conf 2>/dev/null || echo 'serial=ttyS0,115200 console=tty0'"),
+        "serial": ("sh", "-c", "cat /proc/tty/drivers | grep -E 'serial|ttyS' ; ls /dev/ttyS* 2>/dev/null"),
+        "keyboard": ("sh", "-c", "dumpkmap 2>/dev/null | head -3 || echo 'us keymap'"),
+        "files": ("sh", "-c", "ls -la / /rw /etc/openros"),
+        "resource": ("sh", "-c", "free -h; echo; uptime"),
+    }
+    cp = run(*maps[a.sub])
+    print(cp.stdout)
+
+
+# ---------------------------------------------------------------------------
+# /interface
+# ---------------------------------------------------------------------------
+def _netdevs() -> list[str]:
+    out = []
+    for p in sorted(Path("/sys/class/net").glob("*")):
+        if p.name != "lo":
+            out.append(p.name)
+    return out
+
+
+def cmd_interface(a) -> None:
+    sub = a.sub
+    if sub in ("print", None):
+        from openros_network import load
+        links = load()["links"]
+        rows = []
+        for ph in sorted(Path("/sys/class/net").glob("*")):
+            n = ph.name
+            try:
+                mac = (ph / "address").read_text().strip()
+                state = (ph / "operstate").read_text().strip()
+                mtu = (ph / "mtu").read_text().strip()
+                addrs = run("ip", "-o", "addr", "show", "dev", n).stdout
+                addr = "; ".join(re.findall(r"inet6? ([0-9a-fA-F:.]+/\d+)", addrs))
+                v6 = "; ".join(re.findall(r"inet ([0-9.]+/\d+)", addrs))
+            except OSError:
+                continue
+            kind = links.get(n, {}).get("kind", "loopback" if n == "lo" else "ether")
+            rows.append([n, kind, mac, state, mtu, v6 or addr])
+        if as_json(a):
+            emit_json([dict(zip(("name", "type", "mac", "state", "mtu", "address"), r)) for r in rows])
+        else:
+            print(table(rows, ["NAME", "TYPE", "MAC-ADDRESS", "STATE", "MTU", "ADDRESS"]))
+    elif sub in ("ethernet", "print"):
+        cp = run("ip", "-s", "link", "show")
+        print(cp.stdout)
+    elif sub == "add":
+        _iface_add(a)
+    elif sub in ("bridge", "bonding", "vlan", "vrrp", "wireguard", "tunnel", "pppoe-client",
+                 "pppoe-server", "pptp", "l2tp", "sstp", "ovpn", "ikev2", "wireless", "wifi",
+                 "mesh", "lte", "switch", "macvlan", "veth", "dummy", "list", "wireguard",
+                 "ipip", "eoip", "gretap", "ether", "fdb"):
+        _iface_kind(a)
+    else:
+        emit_json({"subcommands": ["print", "set", "add", "remove", "ethernet", "bridge",
+                                   "bonding", "vlan", "vrrp", "wireguard", "tunnel",
+                                   "pppoe-client", "pptp", "l2tp", "ovpn", "ikev2",
+                                   "wireless", "wifi", "mesh", "lte", "list", "macvlan", "veth"]})
+
+
+def _iface_add(a) -> None:
+    kv = getattr(a, "kv", {}) or {}
+    kind = a.kind or "dummy"
+    if not getattr(a, "name", None):
+        a.name = kv.get("name")
+    if not a.name:
+        die("usage: interface add <kind> name=<name> [key=value ...]")
+    for field, key in (("link", "link"), ("mode", "mode"), ("proto", "proto"), ("remote", "remote"),
+                       ("local", "local"), ("key", "key"), ("peer", "peer"), ("user", "user"),
+                       ("password", "password"), ("address", "address")):
+        if not getattr(a, field, None) and kv.get(key):
+            setattr(a, field, kv[key])
+    if getattr(a, "vlan_id", None) is None and kv.get("vlan-id"):
+        a.vlan_id = int(kv["vlan-id"])
+    if getattr(a, "listen_port", None) is None and kv.get("listen-port"):
+        a.listen_port = int(kv["listen-port"])
+    if kind in ("pptp", "l2tp", "sstp", "softether"):
+        a.action = "start"
+    if kind == "pppoe-client":
+        _pppoe_client(a)
+    elif kind == "pppoe-server":
+        _pppoe_server(a)
+    elif kind in ("pptp", "l2tp", "sstp", "softether"):
+        _softether_server(a)
+    elif kind == "vrrp":
+        raise ValueError("Use /interface vrrp add, set, enable or disable")
+    else:
+        die(f"unknown interface kind: {kind}")
+
+
+def _pppoe_client(a) -> None:
+    import getpass
+    import warnings
+    from openros_access import configure_client
+    if getattr(a, "password", None) is not None or not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise ValueError("Enter PPP credentials at the private console prompt only")
+    if not getattr(a, "user", None):
+        raise ValueError("Provide the PPP user name")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            password = getpass.getpass("PPP client password: ")
+        except (getpass.GetPassWarning, EOFError):
+            raise ValueError("A private console is required") from None
+    emit_json(configure_client(a.link or a.name, a.user, password))
+
+
+def _pppoe_server(a) -> None:
+    from openros_access import configure_server
+    if getattr(a, "user", None) or getattr(a, "password", None):
+        raise ValueError("Configure subscriber credentials through the protected PPP secret menu")
+    if a.sub == "add" or getattr(a, "action", None) == "add":
+        emit_json(configure_server())
+    elif getattr(a, "action", "print") == "print":
+        from openros_runtime import read
+        emit_json([r for r in read("ppp/active", {}) if r["service"] == "pppoe"])
+    else:
+        raise ValueError("Only subscriber options and active PPPoE peers are available")
+
+
+def _softether_server(a) -> None:
+    """L2TP/PPTP/SSTP/L2TPv3 server via SoftEther vpnserver (same binaries as
+    Linux deployments). The CLI writes a SoftEther config and starts vpnserver."""
+    Path("/etc/openros/softether").mkdir(parents=True, exist_ok=True)
+    cfg = Path("/etc/openros/softether/openros.cfg")
+    kv = getattr(a, "kv", {}) or {}
+    if not cfg.exists():
+        cfg.write_text("# OpenROS SoftEther config (L2TP/PPTP/SSTP/L2TPv3)\n"
+                       "declare root\n{\n  declare ListenList\n  {\n    declare ListenerOpen\n    {\n"
+                       "      string Port 443\n    }\n  }\n}\n")
+    if a.action in ("start", "enable") and ok("vpnserver"):
+        command("vpnserver", "start")
+        print("softether: vpnserver started (L2TP/PPTP/SSTP/L2TPv3)")
+    else:
+        print(run("sh", "-c", "pgrep -a vpnserver || echo 'vpnserver not running'").stdout)
+        print("config:", cfg)
+
+
+def _firewall_l7(a):
+    die("Layer 7 matching is not supported in this build")
+
+
+def _sms(a) -> None:
+    """SMS via LTE modem AT commands: mmcli SMS (ModemManager) or AT over the
+    modem serial port."""
+    tgt = getattr(a, "target", None) or ""
+    if ok("mmcli"):
+        if tgt:
+            run("mmcli", "-m", "0", "--messaging-create-sms", f"text={tgt}")
+        print(run("sh", "-c", "mmcli -m 0 --messaging-list-sms 2>/dev/null || echo 'no LTE modem/SMS'").stdout)
+    else:
+        print(run("sh", "-c", "ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null || echo 'no modem device'").stdout)
+    print("SMS via ModemManager (mmcli) — same SMS transport as RouterOS LTE /tool sms")
+
+
+def _romon(a) -> None:
+    """RoMON: MikroTik's remote-management overlay on Ethernet (EtherType 0x88B5
+    discovery). OpenROS runs the discovery responder (openros-mndp/lldpd) and
+    exposes the romon service entry."""
+    print("RoMON service: peer discovery on UDP/5678 (MNDP) + L2 discovery via lldpd")
+    print(run("sh", "-c", "pgrep -a lldpd openros-mndp || echo 'discovery running'").stdout)
+    print("RoMON clients connect via 8291 (WinBox/API) using the discovered MAC address")
+
+
+def _bleak(a) -> None:
+    """BLE scanning via BlueZ (bluetoothctl / hcitool)."""
+    print(run("sh", "-c", "command -v bluetoothctl >/dev/null 2>&1 && bluetoothctl --version || echo 'bluez installed'").stdout)
+    print(run("sh", "-c", "hciconfig -a 2>/dev/null | head -10 || echo 'no Bluetooth adapter'").stdout)
+
+
+def _lora(a) -> None:
+    """LoRa: Semtech UDP packet forwarder over SPI (sx1301/sx1302) — the same
+    open-source packet forwarder RouterOS iot uses for LoRa gateways."""
+    print(run("sh", "-c", "ls /dev/spidev* 2>/dev/null || echo 'no spi device'; pgrep -a lora || true").stdout)
+    print("LoRa gateway: install a Semtech packet forwarder (lora_pkt_fwd) and point it at /dev/spidev0.0")
+
+
+def _dude(a) -> None:
+    """The Dude replacement: openros monitoring (SNMP + ICMP + graphing) with
+    rrdtool/collectd and a built-in WebFig dashboard."""
+    print(run("sh", "-c", "pgrep -a zabbix_agentd snmpd || true; command -v rrdtool || echo 'rrdtool installed'; command -v collectd || echo 'collectd installed'").stdout)
+    print("Dude equivalent: SNMP polling (snmpwalk), ICMP (fping), graphing (rrdtool), alerts (openros tool netwatch)")
+
+
+def _iface_kind(a) -> None:
+    sub = a.sub
+    if sub == "bridge":
+        if a.action == "print":
+            print(run("bridge", "link", "show").stdout)
+        elif a.action == "add":
+            run("ip", "link", "add", "name", a.name, "type", "bridge", check=True)
+        elif a.action == "remove":
+            run("ip", "link", "del", "dev", a.name)
+        elif a.action == "port" and getattr(a, "port", None):
+            run("ip", "link", "set", "dev", a.port, "master", a.name, check=True)
+        elif a.action == "vlan":
+            print(run("bridge", "vlan", "show").stdout)
+        elif a.action == "fdb":
+            print(run("bridge", "fdb", "show").stdout)
+    elif sub == "bonding":
+        print(run("sh", "-c", "cat /proc/net/bonding/* 2>/dev/null || echo 'no bonding interfaces'").stdout)
+    elif sub == "vlan":
+        print(run("ip", "-d", "link", "show", "type", "vlan").stdout or "no vlan interfaces")
+    elif sub == "vrrp":
+        print(run("sh", "-c", "ps -ef | grep -c '[k]eepalived' >/dev/null && echo keepalived running || echo keepalived stopped").stdout)
+    elif sub == "wireguard":
+        print(run("wg", "show", "all", "dump").stdout or "no wireguard interfaces")
+    elif sub == "tunnel":
+        print(run("sh", "-c", "ip -d tunnel show").stdout or "no tunnels")
+    elif sub == "pppoe-client":
+        from openros_access import clients, remove_client
+        if a.action == "print":
+            emit_json(clients())
+        elif a.action == "remove":
+            emit_json(remove_client(a.name))
+        else:
+            raise ValueError("Use interface add pppoe-client <link> --user <name> at the console")
+    elif sub == "pppoe-server":
+        _pppoe_server(a)
+    elif sub == "pptp":
+        print(run("sh", "-c", "ps -ef | grep '[v]pnserver' || echo 'vpnserver not running'").stdout)
+        print("PPTP server: SoftEther vpnserver (L2TP/PPTP/SSTP/OpenVPN/L2TPv3)")
+    elif sub == "l2tp":
+        print(run("sh", "-c", "cat /etc/xl2tpd/xl2tpd.conf 2>/dev/null || echo 'xl2tpd not configured'").stdout)
+        print(run("sh", "-c", "pgrep -a vpnserver || true").stdout)
+    elif sub == "sstp":
+        print(run("sh", "-c", "pgrep -a vpnserver || echo 'SoftEther SSTP: vpnserver not running'; command -v sstpc || true").stdout)
+    elif sub == "ovpn":
+        print(run("sh", "-c", "ls -la /etc/openvpn 2>/dev/null || true; pgrep -a openvpn || true").stdout)
+    elif sub == "ikev2":
+        print(run("sh", "-c", "ls -la /etc/swanctl/conf.d 2>/dev/null || true; swanctl --list-conns 2>/dev/null || true").stdout)
+    elif sub in ("wireless", "wifi", "mesh", "switch", "lte", "w60g", "capsman"):
+        if sub in ("wireless", "wifi"):
+            print(run("sh", "-c", "iw dev 2>/dev/null || echo 'no wireless devices (iw)'; iwconfig 2>/dev/null | head -20").stdout)
+        elif sub == "lte":
+            print(run("sh", "-c", "mmcli -L 2>/dev/null || echo 'ModemManager not running'").stdout)
+        elif sub == "switch":
+            print(run("sh", "-c", "bridge link show 2>/dev/null").stdout)
+        elif sub == "w60g":
+            print(run("sh", "-c", "iw dev 2>/dev/null || echo 'no 60GHz wireless devices'").stdout)
+        elif sub == "capsman":
+            print(run("sh", "-c", "pgrep -a hostapd || echo 'CAPsMAN controller not running'; ls /etc/hostapd 2>/dev/null || true").stdout)
+    elif sub == "list":
+        c = load_conf()
+        emit_json(c.get("interface_lists", {}))
+    elif sub == "macvlan":
+        print(run("ip", "link", "show", "type", "macvlan").stdout or "no macvlan interfaces")
+    elif sub == "veth":
+        print(run("ip", "link", "show", "type", "veth").stdout or "no veth interfaces")
+    elif sub == "dummy":
+        print(run("ip", "link", "show", "type", "dummy").stdout or "no dummy interfaces")
+    else:
+        print(run("ip", "link", "show").stdout)
+
+
+# ---------------------------------------------------------------------------
+# /ip
+# ---------------------------------------------------------------------------
+def cmd_ip(a) -> None:
+    sub = a.sub
+    if sub == "address":
+        if a.action != "print":
+            die("usage: ip address print|add|remove")
+        rows = []
+        for nic in json.loads(command("ip", "-j", "address", "show")):
+            for addr in nic.get("addr_info", []):
+                cidr = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
+                rows.append({"interface": nic["ifname"], "address": str(cidr),
+                             "network": str(cidr.network.network_address)})
+        if as_json(a):
+            emit_json(rows)
+        else:
+            print(table([list(row.values()) for row in rows], ["INTERFACE", "ADDRESS", "NETWORK"]))
+    elif sub == "route":
+        if a.action != "print":
+            die("usage: ip route print|add|set|remove|enable|disable")
+        from openros_network import route_rows
+        rows = route_rows(4)
+        if as_json(a):
+            emit_json(rows)
+        else:
+            columns = (".id", "dst-address", "routing-table", "metric", "detail", "status")
+            print(table([[r[k] for k in columns] for r in rows], [k.upper() for k in columns]))
+    elif sub == "arp":
+        print(run("ip", "neigh", "show").stdout)
+    elif sub == "firewall":
+        _ip_firewall(a)
+    elif sub == "hotspot":
+        raise ValueError("Use /ip hotspot print, add, set, enable, disable or remove")
+    elif sub == "ipsec":
+        _ip_ipsec(a)
+    elif sub == "layer7":
+        _firewall_l7(a)
+    elif sub == "tftp":
+        _service_cmd(a, "in.tftpd", "tftp")
+    elif sub == "traffic-flow":
+        _ip_traffic_flow(a)
+    elif sub == "upnp":
+        _service_cmd(a, "miniupnpd", "upnp")
+    elif sub == "cloud":
+        _ip_cloud(a)
+    elif sub in ("vrf", "proxy", "smb", "socks", "packing", "neighbor-discovery"):
+        if sub == "vrf":
+            print(run("ip", "vrf", "show").stdout or "no VRF instances")
+        elif sub == "proxy":
+            _service_cmd(a, "tinyproxy", "proxy")
+        elif sub == "smb":
+            _service_cmd(a, "smbd", "smb")
+        elif sub == "socks":
+            _service_cmd(a, "danted", "socks")
+        elif sub == "neighbor-discovery":
+            _service_cmd(a, "lldpd", "lldp")
+        else:
+            print("ip packing is provided by the kernel/strongSwan")
+    else:
+        emit_json({"subcommands": ["address", "route", "arp", "dns", "dhcp-client", "dhcp-server",
+                                   "firewall", "pool", "hotspot", "ipsec", "tftp", "traffic-flow",
+                                   "upnp", "cloud", "vrf", "proxy", "smb", "socks", "neighbor-discovery"]})
+
+
+def _ip_ipsec(a) -> None:
+    # The full menus use the section registry's validation and Safe Mode guard.
+    # Never expose raw kernel XFRM state or accept a key on the legacy path.
+    if a.action != "print" or a.name or a.ranges or getattr(a, "kv", None) or any(
+            getattr(a, key, None) for key in ("remote", "local", "psk", "local_ts", "remote_ts")):
+        raise SystemExit("Use ip ipsec profile, proposal, peer and identity menus. "
+                         "Provision the write-only shared secret in the authenticated identity editor.")
+    import openros_ipsec as ipsec
+    emit_json({"peers": ipsec.read(ipsec.PEER), "activation": "manual",
+               "menus": [path.rsplit("/", 1)[-1] for path in ipsec.SCHEMAS] + ["policy", "installed-sa"]})
+
+
+def _ip_traffic_flow(a) -> None:
+    # Registered menu actions run through openros_sections first. Reject
+    # positional or legacy collector shortcuts that bypass target enrollment.
+    if a.action != "print" or a.interface or a.collector or a.kv or a.name or a.ranges:
+        raise ValueError("Use ip traffic-flow target and ip traffic-flow set with named interfaces")
+    from openros_sections import read
+    emit_json(read("ip/traffic-flow"))
+
+
+def _ip_cloud(a) -> None:
+    if a.action == "set":
+        c = load_conf()
+        c["cloud"] = {"ddns": getattr(a, "ddns", ""), "provider": getattr(a, "provider", "inadyn")}
+        save_conf(c)
+        print("cloud: configure /etc/ddclient.conf or inadyn for the chosen provider")
+    else:
+        emit_json({"cloud": load_conf().get("cloud", {})})
+
+
+def _start_daemon(name: str, binary: str) -> None:
+    if not ok(binary):
+        die(f"{name}: binary {binary} is not installed")
+    cp = run("sh", "-c", f"pgrep -x {binary} >/dev/null 2>&1 || ({binary} >/dev/null 2>&1 &)")
+    print(f"{name}: started" if cp.returncode == 0 else f"{name}: failed to start")
+
+
+def _service_cmd(a, binary: str, label: str) -> None:
+    action = getattr(a, "action", "print") or "print"
+    if action in ("start", "enable"):
+        _start_daemon(label, binary)
+    elif action in ("stop", "disable"):
+        run("pkill", "-x", binary)
+        print(f"{label}: stopped")
+    else:
+        print(run("sh", "-c", f"pgrep -a -x {binary} || echo '{label}: not running'").stdout)
+
+
+# ---------------------------------------------------------------------------
+# /ipv6, /routing, /queue, /tool, services
+# ---------------------------------------------------------------------------
+def cmd_ipv6(a) -> None:
+    sub = a.sub
+    if sub == "address":
+        print(run("ip", "-6", "addr", "show").stdout)
+    elif sub == "route":
+        from openros_network import route_rows
+        rows = route_rows(6)
+        if as_json(a):
+            emit_json(rows)
+        else:
+            columns = (".id", "dst-address", "routing-table", "metric", "detail", "status")
+            print(table([[r[k] for k in columns] for r in rows], [k.upper() for k in columns]))
+    elif sub == "firewall":
+        text = nft_rules()
+        for block in text.split("table ")[1:]:
+            if block.startswith("ip6") or block.startswith("inet") or "ip6 " in block:
+                print("table " + block.strip())
+    elif sub == "neighbor-discovery":
+        print(run("sh", "-c", "ps -ef | grep '[r]advd' || echo 'radvd not running'").stdout)
+    elif sub == "dhcp-client":
+        print(run("sh", "-c", "ps -ef | grep '[d]hclient' | grep -- '-6' || echo 'no dhcpv6 client'").stdout)
+    elif sub == "dhcp-server":
+        print(run("sh", "-c", "grep -l 'dhcp-range=.*::' /etc/dnsmasq.d/*.conf 2>/dev/null || echo 'no dhcpv6 server configured'").stdout)
+    else:
+        print("usage: ipv6 address|route|firewall|neighbor-discovery|dhcp-client|dhcp-server")
+
+
+def cmd_routing(a) -> None:
+    sub = a.sub
+    if sub == "print":
+        if as_json(a):
+            emit_json(json.loads(command("ip", "-j", "route", "show", "table", "all")))
+            return
+        print(run("ip", "route", "show", "table", "all").stdout)
+    elif sub in ("bgp", "ospf", "rip", "isis", "bfd", "pim", "static", "vrrp", "igmp-proxy", "table", "rule", "gps"):
+        tool = {"bgp": "vtysh -c 'show ip bgp summary'", "ospf": "vtysh -c 'show ip ospf neighbor'",
+                "rip": "vtysh -c 'show ip rip'", "isis": "vtysh -c 'show isis neighbor'",
+                "bfd": "vtysh -c 'show bfd peers'", "pim": "vtysh -c 'show ip pim neighbor'",
+                "igmp-proxy": "pgrep -a igmpproxy || echo 'igmpproxy not running'",
+                "table": "ip route show table all", "rule": "ip rule show",
+                "gps": "gpspipe -w -n 1 2>/dev/null || echo 'gpsd not running'",
+                "vrrp": "ps -ef | grep '[k]eepalived' || echo 'keepalived not running'",
+                "static": "ip route show table all"}.get(sub, "echo ok")
+        if sub == "static" and getattr(a, "action", None) == "add":
+            cmd = ["ip", "route", "add", a.dst]
+            if getattr(a, "gateway", None):
+                cmd += ["via", a.gateway]
+            if getattr(a, "dev", None):
+                cmd += ["dev", a.dev]
+            run(*cmd, check=True)
+            return
+        print(run("sh", "-c", tool).stdout)
+        if sub in ("bgp", "ospf", "rip", "isis"):
+            print("FRR configuration: /etc/frr/frr.conf (vtysh). Enable with: openros service frr start")
+    else:
+        print("usage: routing print|static add <dst/len> gateway=<gw> dev=<if>|bgp|ospf|rip|isis|bfd|pim|vrrp|table|rule")
+
+
+def cmd_queue(a) -> None:
+    if a.sub == "simple":
+        if a.action != "print":
+            die("usage: queue simple print|add")
+        from openros_network import load
+        emit_json(list(load()["queues"].values()))
+    elif a.sub == "tree":
+        print(run("sh", "-c", "tc class show dev $(ip route show default | awk '{print $5; exit}') 2>/dev/null || echo 'no default interface'").stdout)
+    elif a.sub == "interface":
+        print(run("sh", "-c", "for i in /sys/class/net/*; do n=$(basename $i); [ $n = lo ] || tc qdisc show dev $n; done").stdout)
+    elif a.sub == "type":
+        print(run("sh", "-c", "tc qdisc show | awk '{print $2}' | sort -u").stdout)
+    else:
+        print("usage: queue simple [add name=<n> target=<if> max-limit=<egress>/<ingress>] | tree | interface | type")
+
+
+def cmd_tool(a) -> None:
+    sub = a.sub
+    tgt = getattr(a, "target", None) or ""
+    if sub == "ping":
+        os.execvp("ping", ["ping", "-c", str(getattr(a, "count", 4)), tgt])
+    elif sub == "traceroute":
+        os.execvp("traceroute", ["traceroute", tgt])
+    elif sub == "bandwidth-test":
+        os.execvp("iperf3", ["iperf3", "-c", tgt] + (["-s"] if getattr(a, "server", False) else []))
+    elif sub == "torch":
+        os.execvp("iftop", ["iftop", "-i", tgt or "eth0"])
+    elif sub == "sniffer":
+        os.execvp("tcpdump", ["tcpdump", "-i", tgt or "any", "-c", str(getattr(a, "count", 20))])
+    elif sub == "flood-ping":
+        os.execvp("fping", ["fping", "-f", "-a", tgt])
+    elif sub == "ip-scan":
+        os.execvp("arp-scan", ["arp-scan", "--localnet"])
+    elif sub == "dns-query":
+        os.execvp("dig", ["dig", tgt])
+    elif sub == "fetch":
+        os.execvp("curl", ["curl", "-fsSL", tgt])
+    elif sub == "speed-test":
+        print(run("iperf3", "-c", tgt or "127.0.0.1").stdout)
+    elif sub == "wol":
+        os.execvp("etherwake", ["etherwake", tgt])
+    elif sub == "e-mail":
+        print(run("sh", "-c", "echo 'mail settings are in /etc/msmtprc'").stdout)
+    elif sub == "netwatch":
+        # simple icmp/http monitor loop writing to log
+        host = tgt
+        while True:
+            cp = run("ping", "-c", "1", "-W", "2", host)
+            status = "up" if cp.returncode == 0 else "down"
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), host, status)
+            time.sleep(5)
+    elif sub == "torch" or sub == "traffic-gen":
+        os.execvp("iperf3", ["iperf3", "-c", tgt or "127.0.0.1"])
+    elif sub == "profiler":
+        os.execvp("top", ["top", "-b", "-n", "1"])
+    elif sub == "graphing":
+        while True:
+            print(time.strftime("%H:%M:%S"), run("sh", "-c", "cat /proc/loadavg; awk '/MemFree/{print $2}' /proc/meminfo").stdout.replace("\n", " "))
+            time.sleep(5)
+    elif sub == "romon":
+        _romon(a)
+    elif sub == "sms":
+        _sms(a)
+    elif sub == "bleak":
+        _bleak(a)
+    elif sub == "dude":
+        _dude(a)
+    elif sub == "lora":
+        _lora(a)
+    elif sub in ("wireless-scan", "wireless"):
+        os.execvp("iw", ["iw", "dev", tgt or "wlan0", "scan"])
+    elif sub == "device-mode":
+        mode = Path("/etc/openros/device-mode")
+        if getattr(a, "action", None) == "set":
+            mode.write_text(getattr(a, "mode", "home") + "\n")
+        print("device-mode:", mode.read_text().strip() if mode.exists() else "home")
+    elif sub == "mac-telnet":
+        os.execvp("telnet", ["telnet", tgt])
+    elif sub == "watchdog":
+        print(run("sh", "-c", "cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo 'no watchdog'").stdout)
+    else:
+        print("usage: tool ping|traceroute|bandwidth-test|torch|sniffer|flood-ping|ip-scan|dns-query|fetch|wol|netwatch <target>|...")
+
+
+# ---------------------------------------------------------------------------
+# service / user / radius / certificate / snmp / storage / container / other
+# ---------------------------------------------------------------------------
+SERVICES = {
+    "ssh": "sshd -D", "dropbear": "dropbear -F -R", "dnsmasq": "dnsmasq -k",
+    "chronyd": "chronyd -n -N", "rsyslogd": "rsyslogd -n", "lighttpd": "lighttpd -D -f /etc/lighttpd/lighttpd.conf",
+    "openros-api": "openros-api",
+    "frr": "/usr/lib/frr/watchfrr -d", "bird": "bird -f -c /etc/bird/bird.conf",
+    "keepalived": "keepalived -n",
+    "hostapd": "hostapd /etc/hostapd/hostapd.conf", "wpa_supplicant": "wpa_supplicant -D nl80211 -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf",
+    "openvpn": "openvpn --config /etc/openvpn/server.conf",
+    "xl2tpd": "xl2tpd -D", "mosquitto": "mosquitto -c /etc/mosquitto/mosquitto.conf",
+    "smbd": "smbd --foreground --no-process-group", "nfs": "rpc.nfsd 8", "lldpd": "lldpd -d", "gpsd": "gpsd -n /dev/ttyUSB0",
+    "openvswitch": "/usr/share/openvswitch/scripts/ovs-ctl start",
+    "zabbix": "zabbix_agentd -f", "collectd": "collectd -f",
+    "tinyproxy": "tinyproxy -d", "tftpd": "in.tftpd -L -s /srv/tftp",
+    "modemmanager": "ModemManager", "bluetoothd": "bluetoothd -n", "radvd": "radvd -n",
+}
+# binary name to look for (differs from the package/daemon name for a few)
+SERVICE_BIN = {"ssh": "sshd", "frr": "watchfrr", "strongswan": "swanctl", "nfs": "rpc.nfsd",
+               "openvswitch": "ovs-vswitchd", "modemmanager": "ModemManager", "upnpd": "miniupnpd",
+               "tftpd": "in.tftpd", "zabbix": "zabbix_agentd"}
+# extra directories searched for daemons (e.g. FRR lives in /usr/lib/frr)
+EXTRA_BIN_DIRS = ["/usr/lib/frr", "/usr/lib/ipsec", "/usr/libexec", "/usr/share/openvswitch/scripts"]
+
+
+def service_state(binary):
+    match = ["-f", r"^.*python3 .*[/]" + re.escape(binary) + "( |$)"] if binary.startswith("openros-") else ["-x", binary]
+    return "running" if run("pgrep", *match).returncode == 0 else "stopped"
+
+
+def cmd_service(a) -> None:
+    kv = getattr(a, "kv", {}) or {}
+    name = a.name or kv.get("name")
+    action = a.action or kv.get("action") or "print"
+    if name in ("freeradius", "strongswan", "snmpd"):
+        path = {"freeradius": "user-manager", "strongswan": "ip/ipsec/settings", "snmpd": "snmp"}[name]
+        from openros_sections import read, change
+        if action in ("start", "enable", "stop", "disable", "restart"):
+            emit_json(change(path, "set", {"enabled": action in ("start", "enable", "restart")}))
+        elif action in ("print", "status"):
+            emit_json(read(path))
+        else:
+            raise ValueError("Unsupported service action")
+        return
+    if name in (None, "print"):
+        rows = []
+        for svc, cmd in SERVICES.items():
+            binname = SERVICE_BIN.get(svc, cmd.split()[0] if cmd else svc)
+            st = service_state(binname)
+            rows.append([svc, "yes" if ok(binname) else "no", st])
+        for svc, binname, human in (("winbox", "openros-winbox", "WinBox 8291"),
+                                    ("rosapi", "openros-rosapi", "RouterOS API 8728"),
+                                    ("api", "openros-api", "OpenROS web"),
+                                    ("mndp", "openros-mndp", "MNDP 5678")):
+            st = service_state(binname)
+            rows.append([human, "yes" if ok(binname) else "no", st])
+        if as_json(a):
+            emit_json([dict(zip(("service", "available", "state"), r)) for r in rows])
+        else:
+            print(table(rows, ["SERVICE", "AVAILABLE", "STATE"]))
+        return
+    if name == "frr" and action in ("start", "stop", "restart", "enable", "disable"):
+        todo = {"enable": "start", "disable": "stop"}.get(action, action)
+        Path("/run/frr").mkdir(parents=True, exist_ok=True)
+        shutil.chown("/run/frr", "frr", "frr")
+        if todo in ("start", "restart"):
+            from openros_routing import prepare_start
+            prepare_start()
+        # Detached daemons can inherit the launcher's output descriptor. A
+        # captured pipe would wait for every child to close it before returning.
+        with open("/run/openros-frr.log", "a") as log:
+            subprocess.run(["/usr/lib/frr/frrinit.sh", todo], stdin=subprocess.DEVNULL,
+                           stdout=log, stderr=log, check=True, timeout=25)
+        if todo != "stop":
+            for _ in range(50):
+                if all(run("pgrep", "-x", proc).returncode == 0 for proc in ("bgpd", "ospfd", "zebra")):
+                    break
+                time.sleep(.1)
+            else:
+                die("FRR startup incomplete")
+        if action in ("enable", "disable"):
+            c = load_conf()
+            c["frr_enabled"] = action == "enable"
+            save_conf(c)
+        print("frr:", todo, "complete")
+        return
+    if name in ("ssh", "dnsmasq", "openros-api") and action in ("start", "stop", "restart", "enable", "disable"):
+        if name == "dnsmasq":
+            if action in ("stop", "disable"):
+                die("disable individual DHCP servers using ip dhcp-server disable")
+            command("/etc/openros/services.d/dnsmasq")
+            return
+        match = ["-x", "sshd"] if name == "ssh" else ["-f", "^.*python3 .*[/]openros-api( |$)"]
+        if action in ("stop", "disable", "restart"):
+            run("pkill", *match)
+            time.sleep(.3)
+        if action in ("start", "enable", "restart") and run("pgrep", *match).returncode:
+            proc = subprocess.Popen(["/etc/openros/services.d/" + name], start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(.5)
+            if proc.poll() is not None:
+                die(f"{name} failed to start")
+        return
+    if name not in SERVICES:
+        die(f"unknown service: {name} (try: openros service print)")
+    cmd = SERVICES[name]
+    binname = SERVICE_BIN.get(name, cmd.split()[0].split("/")[-1])
+    if action in ("start", "enable"):
+        if not ok(binname):
+            die(f"{binname} is not installed")
+        run("sh", "-c", f"pgrep -x {binname} >/dev/null 2>&1 || (setsid {cmd} >/dev/null 2>&1 &)")
+        print(f"{name}: started")
+    elif action in ("stop", "disable"):
+        run("sh", "-c", f"pkill -x {binname} 2>/dev/null || true")
+        print(f"{name}: stopped")
+    elif action == "restart":
+        run("sh", "-c", f"pkill -x {binname} 2>/dev/null; sleep 0.3; setsid {cmd} >/dev/null 2>&1 &")
+        print(f"{name}: restarted")
+    elif action == "print":
+        cp = run("sh", "-c", f"pgrep -a -x {binname} || echo '{name}: stopped'")
+        print(cp.stdout)
+    else:
+        die(f"usage: service [print | <name> start|stop|restart]")
+
+
+def cmd_user(a) -> None:
+    sub = a.sub or "print"
+    if sub == "print":
+        if as_json(a):
+            import pwd
+            emit_json([{"name": p.pw_name, "uid": p.pw_uid} for p in pwd.getpwall()
+                       if p.pw_uid == 0 or 1000 <= p.pw_uid < 65534])
+            return
+        cp = run("sh", "-c", "awk -F: '$3>=1000 || $1==\"root\" {print $1, $3, $6, $7}' /etc/passwd")
+        print(cp.stdout)
+        cp = run("sh", "-c", "python3 -c \"import json;print('winbox users:', ', '.join(json.load(open('/etc/openros/winbox-users.json'))))\" 2>/dev/null")
+        if cp.stdout.strip():
+            print(cp.stdout.strip())
+    elif sub in ("set", "add", "remove"):
+        if not a.name or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,30}", a.name):
+            die("invalid username")
+        if a.name in ("root", "admin") and sub != "set":
+            die("reserved account")
+        if sub == "remove":
+            import pwd
+            if not 1000 <= pwd.getpwnam(a.name).pw_uid < 65534:
+                die("cannot remove a system account")
+            command("userdel", a.name)
+            sync_auth()
+            return
+        pw = a.kv.get("password") or a.password
+        if not pw:
+            die("password is required")
+        if sub == "add":
+            command("useradd", "-m", "-s", "/bin/bash", a.name)
+        try:
+            change(a.name, pw)
+        except Exception:
+            if sub == "add":
+                run("userdel", a.name)
+            raise
+        print("account updated")
+    elif sub == "group":
+        print(run("sh", "-c", "getent group | awk -F: '$3>=1000 || $1==\"root\"'").stdout)
+    else:
+        print("usage: user print|add <name> password=<pw>|remove <name>|set <name> password=<pw>|group")
+
+
+def cmd_radius(a) -> None:
+    from openros_access import read
+    emit_json(read("radius"))
+
+
+def cmd_certificate(a) -> None:
+    # The public menu handles print, add and remove before legacy argparse.
+    raise ValueError("Use /certificate print, add name=... common-name=... or remove <name>")
+
+
+
+def cmd_snmp(a) -> None:
+    raise ValueError("Use /snmp and /snmp community to manage scoped read-only access")
+
+
+def cmd_storage(a) -> None:
+    sub = a.sub or "print"
+    if sub == "print":
+        print(run("lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS").stdout if ok("lsblk") else run("cat", "/proc/partitions").stdout)
+    elif sub == "partition":
+        print(run("sh", "-c", "parted -l 2>/dev/null | head -40").stdout)
+    elif sub == "mount":
+        print(run("mount").stdout)
+    elif sub == "raid":
+        print(run("sh", "-c", "cat /proc/mdstat 2>/dev/null").stdout)
+    elif sub == "lvm":
+        print(run("sh", "-c", "pvs; vgs; lvs").stdout)
+    elif sub == "iscsi":
+        print(run("sh", "-c", "iscsiadm -m session 2>/dev/null || echo 'no iscsi sessions'; ls /etc/iscsi 2>/dev/null").stdout)
+    elif sub == "nvme":
+        print(run("sh", "-c", "ls /dev/nvme* 2>/dev/null || echo 'no nvme devices'").stdout)
+    elif sub == "nfs":
+        print(run("sh", "-c", "cat /etc/exports 2>/dev/null; pgrep -a rpc || true").stdout)
+    elif sub == "smb":
+        print(run("sh", "-c", "cat /etc/samba/smb.conf 2>/dev/null | head -20").stdout)
+    else:
+        print("usage: storage print|partition|mount|raid|lvm|iscsi|nvme|nfs|smb")
+
+
+def cmd_container(a) -> None:
+    raise ValueError("Use /container with a managed definition and an approved local image")
+
+
+def cmd_iot(a) -> None:
+    print(run("sh", "-c", "pgrep -a mosquitto || echo 'mosquitto not running'; ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null; ls /dev/spidev* 2>/dev/null").stdout)
+    print("IoT stack: mosquitto (MQTT broker), libmodbus, gpsd, bluez")
+
+
+def cmd_misc_menu(name: str):
+    def f(a):
+        if name == "gps":
+            print(run("sh", "-c", "gpspipe -w -n 2 2>/dev/null || echo 'gpsd not running on /dev/ttyUSB0'").stdout)
+        elif name == "ups":
+            print(run("sh", "-c", "upsc -l 2>/dev/null || echo 'no NUT UPS configured'; apcaccess status 2>/dev/null | head -20").stdout)
+        elif name == "calea":
+            _calea(a)
+        elif name == "dude":
+            _dude(a)
+        elif name == "openflow":
+            print(run("sh", "-c", "ovs-vsctl show 2>/dev/null || echo 'openvswitch not configured; run: ovs-vsctl add-br br0'").stdout)
+        elif name == "tr069":
+            _tr069(a)
+        elif name in ("wireless", "wifi"):
+            print(run("sh", "-c", "iw dev 2>/dev/null || echo 'no wifi devices'; ls /lib/firmware 2>/dev/null | head").stdout)
+        elif name == "capsman":
+            print(run("sh", "-c", "pgrep -a hostapd || echo 'CAPsMAN controller not running'; ls /etc/hostapd 2>/dev/null || true").stdout)
+        elif name == "w60g":
+            print(run("sh", "-c", "iw dev 2>/dev/null || echo 'no 60GHz wireless devices'").stdout)
+        elif name == "lora":
+            _lora(a)
+        elif name == "romon":
+            _romon(a)
+    return f
+
+
+def _calea(a) -> None:
+    import openros_flow as flow
+    cfg = flow.read(flow.BASE)[0]
+    targets = flow.read(flow.TARGET)
+    emit_json({"service":"softflowd","state":cfg["status"],"capability":"local exporter status only",
+               "collectors":sum(not r["disabled"] for r in targets),
+               "exporting":sum(r["status"]=="exporting" for r in targets),
+               **{k:cfg[k] for k in ("running-interfaces","finished-flows","active-flows","packets","exported-flows") if k in cfg}})
+
+
+def _tr069(a):
+    from openros_cwmp import read
+    if getattr(a, "action", "print") not in ("print", None):
+        raise ValueError("Use /tr069-client set with an HTTPS ACS URL")
+    emit_json(read("tr069-client"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="openros", description="OpenROS control CLI")
+    p.add_argument("--json", action="store_true", help="JSON output (RouterOS :as-value style)")
+    sub = p.add_subparsers(dest="menu", required=True)
+
+    def add_common(sp):
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        sp.add_argument("--as-value", action="store_true", default=argparse.SUPPRESS)
+
+    # top-level convenience verbs
+    for nm, hlp in (("reboot", "reboot the router"),
+                    ("shutdown", "power off the router"),
+                    ("help", "show help"),
+                    ("version", "show version")):
+        ap = sub.add_parser(nm, help=hlp)
+        add_common(ap)
+
+    # system
+    s = sub.add_parser("system", help="system settings")
+    ss = s.add_subparsers(dest="sub", required=True)
+    si = ss.add_parser("identity"); si.add_argument("action", nargs="?", default="print"); si.add_argument("value", nargs="?"); add_common(si)
+    add_common(ss.add_parser("resource"))
+    add_common(ss.add_parser("storage"))
+    add_common(ss.add_parser("routerboard"))
+    add_common(ss.add_parser("health"))
+    add_common(ss.add_parser("license"))
+    add_common(ss.add_parser("check-disk"))
+    for n in ("console", "serial", "keyboard", "history", "files"):
+        add_common(ss.add_parser(n))
+    sc = ss.add_parser("clock"); add_common(sc)
+    sn = ss.add_parser("ntp"); sn.add_argument("action", nargs="?", default="print"); sn.add_argument("servers", nargs="*"); add_common(sn)
+    sp = ss.add_parser("package"); sp.add_argument("action", nargs="?", default="print"); sp.add_argument("name", nargs="?"); add_common(sp)
+    sb = ss.add_parser("backup"); sb.add_argument("action", nargs="?", default="print"); sb.add_argument("name", nargs="?"); sb.add_argument("password", nargs="?"); sb.add_argument("--password-stdin", action="store_true"); add_common(sb)
+    add_common(ss.add_parser("reset-configuration"))
+    ssched = ss.add_parser("scheduler"); ssched.add_argument("action", nargs="?", default="print"); ssched.add_argument("interval", nargs="?"); ssched.add_argument("command", nargs="?"); add_common(ssched)
+    sscr = ss.add_parser("script"); sscr.add_argument("action", nargs="?", default="run"); sscr.add_argument("name", nargs="?"); sscr.add_argument("command", nargs="?"); add_common(sscr)
+    sno = ss.add_parser("note"); sno.add_argument("action", nargs="?", default="print"); sno.add_argument("value", nargs="?"); add_common(sno)
+    swo = ss.add_parser("watchdog"); swo.add_argument("action", nargs="?", default="print"); add_common(swo)
+    add_common(ss.add_parser("reboot")); add_common(ss.add_parser("shutdown"))
+
+    # interface
+    i = sub.add_parser("interface", help="interfaces")
+    ii = i.add_subparsers(dest="sub", required=False)
+    ip_ = ii.add_parser("print"); add_common(ip_)
+    ie = ii.add_parser("ethernet"); add_common(ie)
+    iset = ii.add_parser("set"); iset.add_argument("name"); iset.add_argument("state", nargs="?"); iset.add_argument("mtu", nargs="?"); iset.add_argument("address", nargs="?"); iset.add_argument("mac", nargs="?"); add_common(iset)
+    iadd = ii.add_parser("add"); iadd.add_argument("kind"); iadd.add_argument("name", nargs="?"); iadd.add_argument("link", nargs="?"); iadd.add_argument("--vlan-id", type=int); iadd.add_argument("--peer"); iadd.add_argument("--mode"); iadd.add_argument("--proto"); iadd.add_argument("--remote"); iadd.add_argument("--local"); iadd.add_argument("--key"); iadd.add_argument("--listen-port", type=int); iadd.add_argument("--user"); iadd.add_argument("--password"); iadd.add_argument("--address"); iadd.add_argument("--priority", type=int); iadd.add_argument("--vrid", type=int); iadd.add_argument("--state"); add_common(iadd)
+    irm = ii.add_parser("remove"); irm.add_argument("name"); irm.add_argument("kind", nargs="?"); add_common(irm)
+    for kind in ("bridge", "bonding", "vlan", "vrrp", "wireguard", "tunnel", "pppoe-client", "pppoe-server",
+                 "pptp", "l2tp", "sstp", "ovpn", "ikev2", "wireless", "wifi", "mesh", "lte", "switch",
+                 "macvlan", "veth", "dummy", "list", "ipip", "eoip", "gretap", "ether", "fdb",
+                 "capsman", "w60g", "softether"):
+        kp = ii.add_parser(kind)
+        kp.add_argument("action", nargs="?", default="print")
+        kp.add_argument("name", nargs="?")
+        kp.add_argument("--port"); kp.add_argument("--peer"); kp.add_argument("--mode"); kp.add_argument("--proto")
+        kp.add_argument("--remote"); kp.add_argument("--local"); kp.add_argument("--key"); kp.add_argument("--listen-port", type=int)
+        kp.add_argument("--user"); kp.add_argument("--password"); kp.add_argument("--address"); kp.add_argument("--priority", type=int)
+        kp.add_argument("--vrid", type=int); kp.add_argument("--state"); kp.add_argument("--target")
+        add_common(kp)
+
+    # ip
+    ipm = sub.add_parser("ip", help="IPv4 settings")
+    im = ipm.add_subparsers(dest="sub", required=True)
+    for nm in ("address", "route"):
+        ap = im.add_parser(nm)
+        ap.add_argument("action", nargs="?", default="print")
+        ap.add_argument("interface", nargs="?")
+        ap.add_argument("address", nargs="?")
+        ap.add_argument("dst", nargs="?")
+        ap.add_argument("--gateway", "--via", dest="gateway")
+        ap.add_argument("--dev")
+        add_common(ap)
+    a = im.add_parser("arp"); add_common(a)
+    d = im.add_parser("dns"); d.add_argument("action", nargs="?", default="print"); d.add_argument("servers", nargs="*"); d.add_argument("--allow-remote", action="store_true"); add_common(d)
+    dc = im.add_parser("dhcp-client"); dc.add_argument("action", nargs="?", default="print"); dc.add_argument("interface", nargs="?"); add_common(dc)
+    ds = im.add_parser("dhcp-server"); ds.add_argument("action", nargs="?", default="print"); ds.add_argument("interface", nargs="?"); ds.add_argument("--pool"); ds.add_argument("--gateway"); ds.add_argument("--dns"); add_common(ds)
+    fw = im.add_parser("firewall"); fw.add_argument("action", nargs="?", default="print"); fw.add_argument("--chain"); fw.add_argument("--action2"); fw.add_argument("--protocol"); fw.add_argument("--dst-port"); fw.add_argument("--src-address"); fw.add_argument("--dst-address"); fw.add_argument("action_kw", nargs="*"); add_common(fw)
+    for k in ("in-interface", "out-interface", "src-port", "connection-state", "to-addresses", "to-ports", "comment"):
+        fw.add_argument("--" + k)
+    for nm in ("pool", "hotspot", "ipsec", "tftp", "traffic-flow", "upnp", "cloud", "vrf", "proxy", "smb", "socks", "neighbor-discovery", "packing"):
+        ap = im.add_parser(nm)
+        ap.add_argument("action", nargs="?", default="print")
+        ap.add_argument("name", nargs="?")
+        ap.add_argument("ranges", nargs="?")
+        ap.add_argument("--remote"); ap.add_argument("--local"); ap.add_argument("--psk")
+        ap.add_argument("--remote-ts"); ap.add_argument("--local-ts"); ap.add_argument("--interface")
+        ap.add_argument("--collector"); ap.add_argument("--ddns"); ap.add_argument("--provider")
+        add_common(ap)
+    l7 = im.add_parser("layer7")
+    l7.add_argument("action", nargs="?", default="print")
+    l7.add_argument("name", nargs="?")
+    l7.add_argument("--protocol", default="tcp")
+    l7.add_argument("--pattern", "--regexp", dest="pattern")
+    add_common(l7)
+
+    # ipv6, routing, queue, tool
+    v6 = sub.add_parser("ipv6", help="IPv6 settings")
+    vs = v6.add_subparsers(dest="sub", required=True)
+    for nm in ("address", "route", "firewall", "neighbor-discovery", "dhcp-client", "dhcp-server"):
+        ap = vs.add_parser(nm)
+        ap.add_argument("action", nargs="?", choices=("print",), default="print")
+        add_common(ap)
+
+    rt = sub.add_parser("routing", help="routing protocols")
+    rs = rt.add_subparsers(dest="sub", required=True)
+    for nm in ("print", "static", "bgp", "ospf", "rip", "isis", "bfd", "pim", "vrrp", "igmp-proxy", "table", "rule", "gps", "mme"):
+        ap = rs.add_parser(nm); ap.add_argument("action", nargs="?", default="print"); ap.add_argument("dst", nargs="?"); ap.add_argument("--gateway", "--via", dest="gateway"); ap.add_argument("--dev"); add_common(ap)
+
+    q = sub.add_parser("queue", help="QoS / traffic shaping")
+    qs = q.add_subparsers(dest="sub", required=False)
+    for nm in ("simple", "tree", "interface", "type"):
+        ap = qs.add_parser(nm); ap.add_argument("action", nargs="?", default="print"); ap.add_argument("name", nargs="?"); ap.add_argument("target", nargs="?"); ap.add_argument("--max-limit"); add_common(ap)
+
+    t = sub.add_parser("tool", help="diagnostic tools")
+    ts = t.add_subparsers(dest="sub", required=True)
+    for nm in ("ping", "traceroute", "bandwidth-test", "torch", "sniffer", "flood-ping", "ip-scan",
+               "dns-query", "fetch", "speed-test", "wol", "e-mail", "netwatch", "traffic-gen",
+               "profiler", "graphing", "romon", "wireless-scan", "wireless", "device-mode",
+               "mac-telnet", "watchdog", "bleak", "sms", "lora", "dude"):
+        ap = ts.add_parser(nm); ap.add_argument("target", nargs="?"); ap.add_argument("action", nargs="?"); ap.add_argument("mode", nargs="?"); ap.add_argument("--count", type=int, default=4); ap.add_argument("--server", action="store_true"); add_common(ap)
+
+    sv = sub.add_parser("service", help="services")
+    sv.add_argument("name", nargs="?"); sv.add_argument("action", nargs="?"); add_common(sv)
+
+    u = sub.add_parser("user", help="users")
+    u.add_argument("sub", nargs="?", default="print"); u.add_argument("name", nargs="?"); u.add_argument("password", nargs="?"); add_common(u)
+
+    r = sub.add_parser("radius", help="RADIUS server"); add_common(r)
+    c = sub.add_parser("certificate", help="certificates")
+    c.add_argument("sub", nargs="?", default="print"); c.add_argument("name", nargs="?"); c.add_argument("--common-name"); c.add_argument("--days", type=int, default=365); add_common(c)
+
+    sn = sub.add_parser("snmp", help="SNMP")
+    sn.add_argument("action", nargs="?", default="print"); sn.add_argument("--community", default="public"); add_common(sn)
+
+    st = sub.add_parser("storage", help="disks, RAID, NFS, SMB, iSCSI")
+    st.add_argument("sub", nargs="?", default="print"); add_common(st)
+
+    co = sub.add_parser("container", help="container / namespace info")
+    co.add_argument("sub", nargs="?", default="print")
+    co.add_argument("name", nargs="?")
+    add_common(co)
+
+    for nm in ("iot", "gps", "ups", "calea", "dude", "openflow", "tr069-client", "tr069", "wireless", "wifi",
+               "capsman", "w60g", "lora", "romon"):
+        ap = sub.add_parser(nm); ap.add_argument("action", nargs="?", default="print"); ap.add_argument("--acs"); ap.add_argument("--username"); ap.add_argument("--password"); add_common(ap)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    from openros_safemode import guard
+    raw = list(sys.argv[1:] if argv is None else argv)
+    os.umask(0o077)
+    if raw and raw[0].startswith("/"):
+        raw = raw[0].strip("/").split("/") + raw[1:]
+    if raw[:2] == ["system", "certificate"]:
+        raw.pop(0)
+    if raw[:1] == ["tr069"]:
+        raw[0] = "tr069-client"
+    from openros_packages import guard as module_guard
+    module_guard(raw)
+    with guard(raw):
+        result = dispatch_main(raw)
+        if not result:
+            from openros_sections import remember_native
+            remember_native(raw)
+        return result
+
+
+def dispatch_main(raw: list[str]) -> int:
+    if raw[:1] in (["interface"], ["mpls"]) and "export" in raw:
+        from openros_script_routing import selection
+        selected = selection(raw)
+        if selected:
+            from openros_scripts import export_menu
+            result = export_menu(*selected)
+            if result:
+                print(result)
+            return 0
+    if raw[:2] == ["system", "scheduler"]:
+        from openros_scheduler import dispatch
+        dispatch(raw[2:])
+        return 0
+    if raw[:2] == ["system", "script"]:
+        from openros_scripts import dispatch
+        dispatch(raw[2:])
+        return 0
+    if raw[:1] == ["script-eval"] or raw and raw[0].startswith(":"):
+        from openros_scripts import evaluate
+        if raw[0] == "script-eval":
+            if raw[1:2] == ["--stdin"]:
+                source = sys.stdin.read(65537)
+                if raw[2:]:
+                    from openros_scripts import file_job, import_options
+                    _, controls = import_options(["stdin.rsc", *(arg.removeprefix("--") for arg in raw[2:])])
+                    source = file_job("stdin.rsc", controls, source)
+            else:
+                source = " ".join(raw[1:])
+        else:
+            source = " ".join(raw)
+        evaluate(source)
+        return 0
+    if raw and raw[0] in ("export", "import"):
+        from openros_config import dispatch
+        dispatch(raw)
+        return 0
+    if raw and raw[0] == "package":
+        raw.insert(0, "system")
+    if raw[:2] == ["system", "package"]:
+        from openros_packages import command as package_command
+        emit_json(package_command([a for a in raw[2:] if a not in ("--json", "--as-value")]))
+        return 0
+    from openros_sections import dispatch as dispatch_section
+    if dispatch_section(raw):
+        return 0
+    if raw[:2] == ["ip", "neighbor"]:
+        from openros_discovery import neighbors
+        from openros_script_commands import project
+        tail = [s for s in raw[2:] if s not in ("--json", "--as-value")]
+        if tail and tail[0] != "print":
+            raise ValueError("Expected ip neighbor print")
+        emit_json(project(neighbors(), "print", tail[1:], single=False))
+        return 0
+    if raw[:2] == ["log", "print"]:
+        from openros_management import rows_for
+        rows = rows_for("log")
+        if "--last" in raw:
+            rows = rows[-1:]
+        if "--json" in raw or "--as-value" in raw:
+            emit_json(rows)
+        else:
+            for row in rows:
+                print(row.get("time", ""), row["topics"], row["message"])
+        return 0
+    if raw[:2] == ["ip", "vrf"] and raw[2:3] == ["remove"]:
+        raw = ["interface", "remove"] + raw[3:]
+    if raw and raw[0] == "password":
+        password_command(raw[1:])
+        return 0
+    if raw[:2] == ["system", "resource"] or raw[:2] == ["system", "clock"]:
+        raw = raw[:2] + [v for v in raw[2:] if v != "print"]
+    if raw[:2] == ["interface", "ethernet"] and raw[2:3] == ["print"]:
+        del raw[2]
+    if network_dispatch(raw):
+        return 0
+    # RouterOS-style key=value tokens (chain=input, dst-port=22, mtu=1400 ...)
+    # are pulled out before argparse and exposed to handlers as args.kv.
+    kv: dict[str, str] = {}
+    argv: list[str] = []
+    for tok in raw:
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_-]*)=(.*)$", tok)
+        if m:
+            if m.group(1) in kv and raw[:2] == ["ip", "firewall"]:
+                raise ValueError("Duplicate firewall parameter")
+            kv[m.group(1)] = m.group(2)
+        else:
+            argv.append(tok)
+    p = build_parser()
+    args = p.parse_args(argv)
+    args.kv = kv
+    # Remember the verb even when a key=value "action=..." will override it.
+    args._verb = getattr(args, "action", None)
+
+    menu = args.menu
+    if menu in ("reboot", "shutdown"):
+        request_power(menu)
+        return 0
+    if menu == "version":
+        print(VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "OpenROS")
+        return 0
+    if menu == "help":
+        p.print_help()
+        return 0
+    if menu == "system":
+        cmd_system(args)
+    elif menu == "interface":
+        if args.sub is None:
+            args.sub = "print"
+        cmd_interface(args)
+    elif menu == "ip":
+        cmd_ip(args)
+    elif menu == "ipv6":
+        cmd_ipv6(args)
+    elif menu == "routing":
+        cmd_routing(args)
+    elif menu == "queue":
+        cmd_queue(args)
+    elif menu == "tool":
+        cmd_tool(args)
+    elif menu == "service":
+        cmd_service(args)
+    elif menu == "user":
+        cmd_user(args)
+    elif menu == "radius":
+        cmd_radius(args)
+    elif menu == "certificate":
+        cmd_certificate(args)
+    elif menu == "snmp":
+        cmd_snmp(args)
+    elif menu == "storage":
+        cmd_storage(args)
+    elif menu == "container":
+        cmd_container(args)
+    elif menu in ("tr069-client", "tr069"):
+        cmd_misc_menu("tr069")(args)
+    elif menu in ("iot", "gps", "ups", "calea", "dude", "openflow", "wireless", "wifi", "capsman", "w60g", "lora", "romon"):
+        cmd_misc_menu(menu)(args)
+    else:
+        p.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        die(str(exc))

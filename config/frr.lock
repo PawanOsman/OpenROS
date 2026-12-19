@@ -1,0 +1,11 @@
+# Ubuntu release, SHA-256 and amd64 archive relative to https://deb.frrouting.org/frr/
+# From dists/<release>/frr-10.6/binary-amd64/Packages. Refresh each group together.
+noble 1f0ba9be2a529537902557b04f97ba2c1ff535a982edf5b52bd6a75976cdd056 pool/frr-10.6/f/frr/frr_10.6.2-0~ubuntu24.04.1_amd64.deb
+noble 3ae9cd17c76491a349e4f60bc2aac17a617cd1a9db4e1dee55104a83be78ca93 pool/frr-10.6/f/frr/frr-rpki-rtrlib_10.6.2-0~ubuntu24.04.1_amd64.deb
+noble 03ffcf092652aa41a5f474de2a24902fc21502e2fe1c70ff22c15f7859ad166f pool/frr-10.6/liby/libyang3/libyang3_3.13.6-1~ubuntu24.04u1_amd64.deb
+jammy 757409b4fd349fa195bbe88695eb99c973b35f4c4c4fd4403c87ee56935eadd8 pool/frr-10.6/f/frr/frr_10.6.2-0~ubuntu22.04.1_amd64.deb
+jammy 574c1b872f441bb0356f1db7257921c802f7ec2a8a1294bf20bdfa9aae769b6c pool/frr-10.6/f/frr/frr-rpki-rtrlib_10.6.2-0~ubuntu22.04.1_amd64.deb
+jammy 4a45c481c63c9460f8442dd76f1272db917efc143845a2ab30cb8f1af507982a pool/frr-10.6/liby/libyang3/libyang3_3.13.6-1~ubuntu22.04u1_amd64.deb
+resolute b5a50bddc8b1c1d8a480726c5e1146ed3046c747ab788283b96aba0cad40d3fa pool/frr-10.6/f/frr/frr_10.6.2-0~ubuntu26.1_amd64.deb
+resolute a99c23bc8f6d378b783dc314b3543d25e037333815c531ff9003f8d150101115 pool/frr-10.6/f/frr/frr-rpki-rtrlib_10.6.2-0~ubuntu26.1_amd64.deb
+resolute b473cb632260376d4e273089727cefca9e755dc5701313700d2dc8d0f91aa6ca pool/frr-10.6/liby/libyang3/libyang3_3.13.6-1~ubuntu26.04u1_amd64.deb

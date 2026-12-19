@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""OpenROS RouterOS sentence API. Modern /login only, with bounded sessions."""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import ssl
+import sys
+import threading
+import time
+
+from openros_management import (ApiError, account_revision, add_listener_options,
+                                execute, listeners, scalar, verify_password)
+
+SLOTS = threading.BoundedSemaphore(16)
+
+
+def enc_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    if n < 0x4000:
+        return bytes([0x80 | (n >> 8), n & 0xFF])
+    if n < 0x200000:
+        return bytes([0xC0 | (n >> 16), (n >> 8) & 0xFF, n & 0xFF])
+    if n < 0x10000000:
+        return bytes([0xE0 | (n >> 24), (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF])
+    return bytes([0xF0]) + n.to_bytes(4, "big")
+
+
+def enc_word(w: str) -> bytes:
+    b = w.encode("utf-8")
+    return enc_len(len(b)) + b
+
+
+def enc_sentence(words: list[str]) -> bytes:
+    return b"".join(enc_word(w) for w in words) + b"\x00"
+
+
+def read_exact(sock: socket.socket, n: int) -> bytes | None:
+    buf = b""
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except (OSError, ssl.SSLError):
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def read_len(sock: socket.socket) -> int | None:
+    b0 = read_exact(sock, 1)
+    if b0 is None:
+        return None
+    c = b0[0]
+    if c & 0x80 == 0:
+        return c
+    if c & 0xC0 == 0x80:
+        rest = read_exact(sock, 1)
+        return None if rest is None else ((c & 0x3F) << 8) | rest[0]
+    if c & 0xE0 == 0xC0:
+        rest = read_exact(sock, 2)
+        return None if rest is None else ((c & 0x1F) << 16) | int.from_bytes(rest, "big")
+    if c & 0xF0 == 0xE0:
+        rest = read_exact(sock, 3)
+        return None if rest is None else ((c & 0x0F) << 24) | int.from_bytes(rest, "big")
+    if c != 0xF0:
+        return None
+    rest = read_exact(sock, 4)
+    return None if rest is None else int.from_bytes(rest, "big")
+
+
+def read_sentence(sock):
+    words = []
+    total = 0
+    while True:
+        length = read_len(sock)
+        if length is None:
+            return None
+        if length == 0:
+            return words
+        total += length
+        if length > 8192 or total > 65536 or len(words) >= 128:
+            raise ApiError("Sentence too large")
+        data = read_exact(sock, length)
+        if data is None:
+            return None
+        words.append(data.decode("utf-8"))
+
+
+def split_words(words):
+    attrs, queries, tag = {}, [], None
+    for w in words:
+        if w.startswith(".tag=") and tag is None:
+            tag = w
+        elif w.startswith("?"):
+            queries.append(w)
+        elif w.startswith("=") and "=" in w[1:]:
+            key, value = w[1:].split("=", 1)
+            if key in attrs:
+                raise ApiError("Duplicate attribute")
+            attrs[key] = value
+        else:
+            raise ApiError("Invalid word")
+    return attrs, queries, tag
+
+
+def session(sock):
+    authenticated_revision = None
+    tag = None
+
+    def reply(*words):
+        sock.sendall(enc_sentence([*words, tag] if tag is not None else list(words)))
+
+    while True:
+        tag = None
+        words = read_sentence(sock)
+        if words is None:
+            return
+        if not words:
+            continue
+        try:
+            cmd = words[0]
+            attrs, queries, tag = split_words(words[1:])
+            if cmd in ("/quit", "/exit"):
+                reply("!done")
+                return
+            if cmd == "/login":
+                revision = account_revision()
+                if revision is None or not verify_password(attrs.get("name"), attrs.get("password")):
+                    time.sleep(0.4)
+                    reply("!trap", "=message=invalid user name or password")
+                    reply("!done")
+                    return
+                authenticated_revision = revision
+                del words, attrs
+                sock.settimeout(120)
+                reply("!done")
+                continue
+            if authenticated_revision is None or account_revision() != authenticated_revision:
+                reply("!fatal", "=message=not logged in")
+                return
+            rows, changed = execute(cmd, attrs, queries, encrypted=isinstance(sock, ssl.SSLSocket))
+            for row in rows:
+                reply("!re", *(f"={k}={scalar(v)}" for k, v in row.items()))
+            ret = changed.get(".id") if isinstance(changed, dict) else None
+            if "count-only" in attrs:
+                ret = changed
+            reply("!done", *([] if ret is None else ["=ret=" + str(ret)]))
+        except ApiError as exc:
+            reply("!trap", "=message=" + str(exc))
+            reply("!done")
+        except ValueError:
+            reply("!trap", "=message=invalid attribute value")
+            reply("!done")
+        except (OSError, ssl.SSLError):
+            return
+        except Exception:
+            reply("!trap", "=message=management operation failed")
+            reply("!done")
+
+
+def worker(client, context):
+    try:
+        with client:
+            client.settimeout(10)
+            if context:
+                with context.wrap_socket(client, server_side=True) as tls:
+                    session(tls)
+            else:
+                session(client)
+    except (OSError, ValueError):
+        pass
+    finally:
+        SLOTS.release()
+
+
+def serve(server, context):
+    with server:
+        while True:
+            conn, _ = server.accept()
+            if not SLOTS.acquire(blocking=False):
+                conn.close()
+                continue
+            threading.Thread(target=worker, args=(conn, context), daemon=True).start()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=int(os.environ.get("OPENROS_ROSAPI_PORT", "8728")))
+    parser.add_argument("--tls-port", type=int, default=int(os.environ.get("OPENROS_ROSAPI_TLS_PORT", "8729")))
+    add_listener_options(parser)
+    args = parser.parse_args()
+    jobs = []
+    for port, context in listeners(args, args.port):
+        server = socket.create_server((str(args.listen), port), backlog=16)
+        jobs.append(threading.Thread(target=serve, args=(server, context), daemon=True))
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

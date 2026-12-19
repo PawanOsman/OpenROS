@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Copyright (c) 2026 OpenROS contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+<!-- https://github.com/PawanOsman/OpenROS -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenROS · WebFig</title>
+<style nonce="__NONCE__">__CSS__</style>
+</head>
+<body>
+<aside id="rail">
+  <a href="#overview" class="brand" aria-label="OpenROS overview"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+    <path fill="#6de5be" d="M2 9 18 0l16 9v18l-16 9-16-9Z"/>
+    <path fill="#112c35" d="M8 13h12V9l8 6-8 6v-4H8zm20 10H16v4l-8-6 8-2v1h12z"/>
+  </svg>OpenROS <small>WebFig</small></a>
+  <input type="search" id="jump" placeholder="Find a page    Ctrl K" aria-label="Find a page">
+  <select id="packages" aria-label="Filter navigation by package" hidden><option value="">All packages</option></select>
+  <nav id="nav" aria-label="Management"></nav>
+  <footer><strong id="identity">OpenROS</strong><small id="version"></small></footer>
+</aside>
+<main>
+  <header>
+    <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="rail">☰</button>
+    <span id="crumb">OpenROS</span>
+    <div id="status" role="status">Connecting</div>
+    <button id="refresh">↻ Refresh</button>
+  </header>
+  <article>
+    <div class="title"><h1 id="heading">Overview</h1><div id="scope"></div></div>
+    <div id="tabs" role="navigation" aria-label="Window tabs" hidden></div>
+    <p id="catalogWarning" role="status" hidden></p>
+    <p id="hint" hidden></p>
+    <p id="notice" role="alert" hidden></p>
+    <div id="tools"></div>
+    <section id="content" aria-live="polite"></section>
+  </article>
+</main>
+<dialog id="editor" aria-labelledby="editorTitle">
+  <form id="record" autocomplete="off">
+    <div class="title"><h2 id="editorTitle"></h2><button type="button" id="close" aria-label="Close">×</button></div>
+    <div id="fields"></div>
+    <div id="rowActions"></div>
+    <p id="problem" role="alert" hidden></p>
+    <div class="actions"><button type="button" id="cancel">Cancel</button>
+      <button type="submit" class="primary" id="submit">Save changes</button></div>
+  </form>
+</dialog>
+<script nonce="__NONCE__">__MENU__</script>
+<script nonce="__NONCE__">__JS__</script>
+</body></html>

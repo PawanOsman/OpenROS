@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+# telnetd: optional remote console on port 23 when enabled.
+# Disabled by default; start it with:
+#   touch /run/enable-telnetd && /etc/openros/services.d/telnetd &
+[ -f /run/enable-telnetd ] || exit 0
+exec /bin/busybox telnetd -F -l /bin/openros-console -p 23

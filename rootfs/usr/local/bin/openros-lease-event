@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -IS
+"""dnsmasq DHCPv4 event relay. No access to script sources or execution."""
+import fcntl
+import ipaddress
+import json
+import hashlib
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+SPOOL = Path("/run/openros-lease-events")
+METADATA = Path("/run/openros-lease-state")
+
+
+def observe(data):
+    # The lease file remains authoritative. Keep four observations per hash
+    # bucket to bound /run even on a segment with high device turnover.
+    METADATA.mkdir(mode=0o700, exist_ok=True)
+    key = data["mac"].lower()
+    bucket = hashlib.sha256(key.encode()).hexdigest()[:3]
+    fd = os.open(METADATA, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid or st.st_mode & 0o077:
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with os.fdopen(os.open(bucket, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as src:
+                records = json.loads(src.read(32768))
+        except (ValueError, FileNotFoundError):
+            records = {}
+        prev = records.pop(key, {})
+        if data["op"] != "del":
+            now = int(time.monotonic())
+            if data["op"] == "add" or prev.get("address") != data["ip"]:
+                prev = {"first": now}
+            prev.update({"last": now, "address": data["ip"]})
+            for k, v in (("active-agent-circuit-id", data["lease-agent-circuit-id"]),
+                         ("active-agent-remote-id", data["lease-agent-remote-id"]),
+                         ("active-class-id", field("VENDOR_CLASS", 255))):
+                if v:
+                    prev[k] = v
+            records[key] = prev
+        while len(records) > 4:
+            del records[next(iter(records))]
+        tmp = "." + bucket
+        obj = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_TRUNC, 0o600, dir_fd=fd)
+        with os.fdopen(obj, "w") as stream:
+            json.dump(records, stream, ensure_ascii=False)
+        os.replace(tmp, bucket, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def field(key,limit):
+    value = os.environ.get("DNSMASQ_" + key,"")
+    return value if value.isprintable() and len(value.encode()) <= limit else ""
+
+
+def relay():
+    if os.geteuid() != 0 or len(sys.argv) not in (4,5) or sys.argv[1] not in ("add","del","old"):
+        return
+    mac = sys.argv[2].upper()
+    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}",mac):
+        return
+    ip = str(ipaddress.IPv4Address(sys.argv[3]))
+    hostname = sys.argv[4] if len(sys.argv) == 5 else ""
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,255}",hostname):
+        hostname = ""
+    data = {"op":sys.argv[1],"mac":mac,"ip":ip,"interface":field("INTERFACE",15),
+            "lease-hostname":hostname,"lease-client-id":field("CLIENT_ID",765),
+            "lease-agent-circuit-id":field("CIRCUIT_ID",765),
+            "lease-agent-remote-id":field("REMOTE_ID",765)}
+    if data["op"] != "old" or data["interface"]:
+        try:
+            observe(data)
+        except (OSError, ValueError):
+            pass
+    if data["op"] == "old":
+        return
+    SPOOL.mkdir(mode=0o700,exist_ok=True)
+    fd = os.open(SPOOL,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid or info.st_mode & 0o077:
+            return
+        fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if len(os.listdir(fd)) >= 128:
+            return
+        data["time"] = time.monotonic_ns()
+        key = str(data["time"]) + ".json"
+        tmp = "."+key
+        obj = os.open(tmp,os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW,0o600,dir_fd=fd)
+        with os.fdopen(obj,"w") as stream:
+            json.dump(data,stream)
+        os.rename(tmp,key,src_dir_fd=fd,dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        relay()
+    except (ValueError,OSError):
+        # The scheduler also reads the lease file. Never block DHCP on a script.
+        pass

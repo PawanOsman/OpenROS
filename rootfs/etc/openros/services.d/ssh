@@ -1,0 +1,8 @@
+#!/bin/busybox sh
+# Only a provisioned public key permits SSH. No global host identity in the ISO.
+set -eu
+[ -x /usr/sbin/sshd ] || exit 0
+mkdir -p /run/sshd /etc/ssh
+[ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+listen=$(python3 -c 'import sys, ipaddress; sys.path.insert(0,"/usr/local/bin"); from openros_management import management_config; print(ipaddress.IPv4Address(management_config().get("OPENROS_LISTEN","127.0.0.1")))')
+exec /usr/sbin/sshd -D -e -o "ListenAddress=$listen" -o AuthorizedKeysFile=/etc/openros/authorized_keys

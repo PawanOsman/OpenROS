@@ -1,0 +1,86 @@
+#!/bin/busybox sh
+# OpenROS /sbin/init (PID 1)
+#
+# A small, readable service manager in the spirit of RouterOS's
+# sysinit + loader: bring up the system, then supervise the service table
+# in /etc/openros/services. Shell scripts, so the whole boot is auditable.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+export PATH
+export HOME=/root
+export PYTHONDONTWRITEBYTECODE=1
+umask 022
+
+# When invoked with "init" as an argument (e.g. from a shell) behave like the
+# busybox init applet, which is handy for single-user debugging.
+if [ "$1" = "init" ]; then
+    exec /bin/busybox init "$@"
+fi
+
+is_mount() { /bin/busybox grep -qs " $1 " /proc/mounts; }
+
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp /var/log
+is_mount /proc || /bin/busybox mount -t proc proc /proc
+is_mount /sys  || /bin/busybox mount -t sysfs sysfs /sys
+is_mount /dev  || /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+/bin/busybox mkdir -p /dev/pts /dev/shm
+is_mount /dev/pts || /bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null
+is_mount /tmp || /bin/busybox mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+
+emit() { /bin/busybox echo "$@" > /dev/kmsg 2>/dev/null || /bin/busybox echo "$@"; }
+emit "<6>OpenROS: init starting"
+
+/bin/busybox hostname openros 2>/dev/null
+/bin/busybox ip link set lo up 2>/dev/null
+
+is_mount /run || /bin/busybox mount -t tmpfs -o mode=0755 tmpfs /run
+if [ -x /usr/bin/python3 ]; then
+    /usr/bin/python3 -B /usr/local/bin/openros_storage.py boot || {
+        echo "OpenROS storage failure. No services started. Check the data disk or boot persist=off."
+        while true; do /bin/busybox sleep 60; done
+    }
+    /bin/busybox mkdir -p /sys/fs/cgroup
+    is_mount /sys/fs/cgroup || /bin/busybox mount -t cgroup2 -o nosuid,nodev,noexec none /sys/fs/cgroup
+fi
+/etc/openros/rc.boot || {
+    echo "OpenROS network setup failed. Forwarding and remote services are disabled."
+    touch /run/openros-replay-errors
+}
+
+# Run one-shot setup scripts.
+if [ -d /etc/openros/setup.d ]; then
+    for s in /etc/openros/setup.d/*; do
+        [ -x "$s" ] && "$s"
+    done
+fi
+
+# Start explicitly enabled services. Some launchers detach their own processes.
+SERVICES=""
+if [ -f /etc/openros/services ] && [ ! -f /run/openros-replay-errors ]; then
+    SERVICES=$(/bin/busybox grep -v '^[[:space:]]*#' /etc/openros/services | /bin/busybox tr '\n' ' ')
+fi
+emit "OpenROS: starting services: $SERVICES"
+
+for svc in $SERVICES; do
+    script="/etc/openros/services.d/$svc"
+    if [ -x "$script" ]; then
+        "$script" >"/run/openros-$svc.log" 2>&1 &
+    fi
+done
+
+# Return to authentication on logout, with an independent session per console.
+console_loop() {
+    while true; do
+        /bin/busybox setsid /bin/openros-console "$1" <"$1" >"$1" 2>&1
+        /bin/busybox sleep 1
+    done
+}
+if [ -c /dev/console ]; then console_loop /dev/console & fi
+if [ -c /dev/tty1 ]; then console_loop /dev/tty1 & fi
+
+# Watch for power requests.
+while true; do
+    [ -f /run/openros.reboot ] && { /bin/busybox sync; /bin/busybox reboot -f; }
+    [ -f /run/openros.poweroff ] && { /bin/busybox sync; /bin/busybox poweroff -f; }
+    /bin/busybox sleep 5
+done

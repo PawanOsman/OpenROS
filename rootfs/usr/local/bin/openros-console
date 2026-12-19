@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""OpenROS console (full mode).
+
+A RouterOS-style interactive CLI. Menu commands are delegated to the
+`openros` CLI (which drives iproute2/nftables/tc/wg/chrony/... on the live
+kernel); anything starting with '!' or 'sh ' runs a shell command.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+sys.path.insert(0, "/usr/local/bin")
+from openros_accounts import authenticate, configured
+from openros_storage import status
+import openros_safemode as safe
+
+OPENROS = "/usr/local/bin/openros"
+VERSION_FILE = Path("/etc/openros/version")
+
+BANNER = r"""
+  ___                    ____  ____
+ / _ \ _ __   ___ _ __  |  _ \/ ___|
+| | | | '_ \ / _ \ '_ \ | |_) \___ \
+| |_| | |_) |  __/ | | ||  _ < ___) |
+ \___/| .__/ \___|_| |_||_| \_\____/
+      |_|  OpenROS {version}
+"""
+
+HELP = """RouterOS-style console (OpenROS):
+  password                    set administrator password
+  system storage              check persistence and pending restores
+  safe-mode take|status|commit|rollback  protect network and identity edits
+  system backup save|verify|load name=<name> [password=<passphrase>]
+  export file=<name> | import file-name=<name> [dry-run]
+  :put [/system identity get name]
+  /system script add name=example source={ :put "hello" }
+  /system script run example
+  /system scheduler add name=daily interval=1d on-event=example
+  <menu> <command> ...      RouterOS-style menus backed by open-source tools:
+    system identity | resource | clock | ntp | package | backup | license | health | reboot | shutdown
+    interface print | ethernet | set <if> up|down | add <kind> name=<n> ...
+    interface bridge | bonding | vlan | vrrp | wireguard | tunnel | pppoe-client | pptp | l2tp | ovpn | ikev2 | wireless | wifi
+    ip address | route | arp | dns | dhcp-client | dhcp-server | firewall | pool | hotspot | ipsec | tftp | traffic-flow | upnp | proxy | smb | vrf
+    ipv6 address | route | firewall | neighbor-discovery | dhcp-client | dhcp-server
+    routing print | bgp | ospf | rip | isis | bfd | pim | vrrp | table | rule
+    queue simple | tree | interface | type
+    tool ping | traceroute | bandwidth-test | torch | sniffer | dns-query | fetch | netwatch | graphing | ...
+    service [print | <name> start|stop|restart]
+    user print | add <name> password=<pw> | remove <name>
+    certificate print | add name=<n> common-name=<cn> | snmp | storage | container | iot | gps | ups | dude | openflow | tr069-client
+  Examples of key=value arguments
+    /ip firewall filter add chain=input action=accept protocol=tcp dst-port=22
+    /ip firewall nat add chain=srcnat out-interface=eth0 action=masquerade
+  Append --json on supported menus for machine-readable output.
+  Raw shell:  sh <command>       or   !<command>
+  quit / exit                leave the console
+"""
+
+
+def print_lines(stream):
+    """Registered menus often emit a whole result table on one JSON line."""
+    for line in stream:
+        if line.startswith("[") and line.rstrip().endswith("]"):
+            try:
+                rows = json.loads(line)
+            except (ValueError, RecursionError):
+                rows = None
+            if rows and isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                for row in rows:
+                    yield json.dumps(row) + "\n"
+                continue
+        yield line
+
+
+def terminal_rows(line, width):
+    column, rows = 0, 1
+    for ch in line.rstrip("\r\n"):
+        if ch=="\t":
+            column += 8-column%8
+        elif ch.isprintable() and not unicodedata.combining(ch):
+            column += 2 if unicodedata.east_asian_width(ch) in ("W","F") else 1
+        if column>width:
+            rows += (column-1)//width
+            column = 1+(column-1)%width
+    return rows
+
+
+def run_cli(argv: list[str]) -> int:
+    try:
+        if ("print" in argv and not {"--json", "--as-value", "as-value"}.intersection(argv)
+                and sys.stdin.isatty() and sys.stdout.isatty()):
+            from openros_presentation import page_size
+            count = page_size()
+            if count:
+                with subprocess.Popen([OPENROS] + argv, env=safe.environment(), stdout=subprocess.PIPE,
+                                      text=True, errors="replace") as child:
+                    show, pause = True, True
+                    used = 0
+                    for line in print_lines(child.stdout):
+                        if not show:
+                            continue
+                        try:
+                            width = max(1,os.get_terminal_size(1).columns)
+                        except OSError:
+                            width = 80
+                        height = terminal_rows(line,width)
+                        if pause and used and used+height>count:
+                            try:
+                                answer = input("-- more -- [Enter / a for all / q to stop] ").lower()
+                            except (EOFError, KeyboardInterrupt):
+                                answer = "q"
+                            if answer == "q":
+                                show = False
+                                continue
+                            pause = answer != "a"
+                            used = 0
+                            count = page_size() or count
+                        used += height
+                        print(line, end="")
+                    return child.wait()
+        cp = subprocess.run([OPENROS] + argv, env=safe.environment())
+        return cp.returncode
+    except FileNotFoundError:
+        print("openros CLI not found", file=sys.stderr)
+        return 127
+
+
+def continuation(line):
+    depth, quoted, escaped = 0, False, False
+    for ch in line:
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            depth += int(ch in "([{") - int(ch in ")]}")
+    return depth > 0 or escaped
+
+
+def main() -> int:
+    version = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "unknown"
+    print(BANNER.format(version=version))
+    print("Persistent storage on " + status()["device"] if status()["persistent"]
+          else "Live mode. Changes will be lost at reboot. Attach an OPENROS-DATA disk to persist.")
+    if Path("/run/openros-replay-errors").exists():
+        print("Network replay failed, forwarding is off. See /run/openros-replay-errors.")
+    authenticate()
+    print("  OpenROS console - type 'help' for commands, 'quit' to exit.\n")
+    token = safe.new_owner()
+    with safe.session(token):
+        try:
+            return interactive(token)
+        finally:
+            if safe.status(token)["owned"]:
+                safe.disconnect(token)
+
+
+def interactive(token):
+    history: list[str] = []
+    setup = not configured()
+    while True:
+        try:
+            mode = safe.status(token)
+            active = mode["owned"]
+            line = input(("<SAFE> " if active else "") + "openros> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if setup and configured():
+            # The other physical console may have completed first-time setup.
+            authenticate()
+            setup = False
+            continue
+        if not line:
+            continue
+        if line in ("quit", "/quit", "exit", "logout"):
+            if active:
+                safe.commit(token)
+            return 0
+        if line in ("\x18", "\x1bOS", "\x1b[14~"):
+            line = "safe-mode commit" if active else "safe-mode take"
+        if line.split()[0].lstrip("/") == "safe-mode":
+            try:
+                parts = line.split()
+                op = parts[1] if len(parts) == 2 else "status" if len(parts) == 1 else ""
+                actions = {"status": safe.status, "take": safe.begin, "commit": safe.commit,
+                           "rollback": safe.rollback}
+                if op not in actions:
+                    raise ValueError("expected safe-mode take, status, commit or rollback")
+                result = actions[op](token)
+                print("Safe Mode", "active in this console" if result["owned"] else
+                      "active in another session" if result["active"] else "off")
+            except (OSError, ValueError) as exc:
+                print("Safe Mode error:", exc)
+            continue
+        if line in ("help", "?"):
+            print(HELP)
+            continue
+        if line == "history":
+            for h in history[-20:]:
+                print(" ", h)
+            continue
+        if line.startswith("!"):
+            if safe.status(token)["active"]:
+                print("Finish Safe Mode before running a shell")
+                continue
+            os.system(line[1:])
+            setup = not configured()
+            continue
+        if (line.startswith((":", "{")) or ("[" in line or "={" in line or ";" in line)
+                and not line.startswith(("sh ", "bash ", "shell "))):
+            try:
+                while continuation(line) and len(line) <= 65536:
+                    line += "\n" + input("... ")
+            except (KeyboardInterrupt, EOFError):
+                print()
+                continue
+            if line.startswith("system ") or line.startswith("ip ") or line.startswith("interface "):
+                line = "/" + line
+            rc = subprocess.run([OPENROS, "script-eval", "--stdin"], input=line,
+                                text=True, env=safe.environment()).returncode
+            if rc:
+                print(f"(exit {rc})")
+            continue
+        if not any(s in line.lower() for s in ("password", "passphrase", "secret", "key=", "psk=", "user ", "token",
+                                              "source=", "on-event=", "script-eval")):
+            history.append(line)
+        try:
+            argv = shlex.split(line)
+        except ValueError as exc:
+            print(f"parse error: {exc}")
+            continue
+        if not argv:
+            continue
+        if argv[0] in ("sh", "shell", "bash"):
+            if safe.status(token)["active"]:
+                print("Finish Safe Mode before running a shell")
+                continue
+            subprocess.run(argv[1:] or ["/bin/bash"])
+            setup = not configured()
+            continue
+        rc = run_cli(argv)
+        setup = not configured()
+        if rc != 0:
+            print(f"(exit {rc})")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

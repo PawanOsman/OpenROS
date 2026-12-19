@@ -1,0 +1,17 @@
+/* Copyright (c) 2026 OpenROS contributors */
+/* SPDX-License-Identifier: MIT */
+/* https://github.com/PawanOsman/OpenROS */
+.dudeMap{display:flex;flex-direction:column;gap:9px;min-width:0;padding:12px;border-bottom:1px solid #cbdce1;background:#fff}
+.dudeMap>span{color:#526773;font-size:12px}
+.dudeTools,.dudeDetails{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.dudeTools select{min-width:130px;max-width:280px}
+.dudeTools input[type=range]{width:140px;min-height:24px;accent-color:#087660}
+.dudeDiagram{overflow:auto;max-height:50vh;background:#f8fbfc;border-radius:6px}
+.dudeDiagram:empty,.dudeDetails:empty{display:none}
+.dudeDiagram svg{display:block;max-width:none}
+.dudeDiagram [role=button]{cursor:pointer;outline:0}
+.dudeDiagram [role=button]:hover>rect:first-of-type,.dudeDiagram [aria-pressed=true]>rect:first-of-type{fill:#e5f2f3}
+.dudeDiagram [role=button]:focus>rect:first-of-type{stroke:#12679a;stroke-width:2}
+.dudeDetails{padding:8px 10px;background:#edf5f6;border-radius:6px;font-size:12px;overflow-wrap:anywhere;color:#304d59}
+.dudeDetails span:first-child{font-weight:600}
+.dudeDetails span+span{padding-left:9px;border-left:1px solid #becdd3}

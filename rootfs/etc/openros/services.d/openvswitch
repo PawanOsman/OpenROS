@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+# openvswitch: OpenFlow virtual switch (openflow package equivalent).
+set -eu
+[ -x /usr/sbin/ovs-vswitchd ] || exit 0
+/usr/bin/python3 -B /usr/local/bin/openros_packages.py enabled openflow || exit 0
+mkdir -p /var/run/openvswitch /var/log/openvswitch /etc/openvswitch
+[ -f /etc/openvswitch/conf.db ] || ovsdb-tool create /etc/openvswitch/conf.db /usr/share/openvswitch/vswitch.ovsschema
+ovsdb-server --remote=punix:/var/run/openvswitch/db.sock --pidfile --detach --no-chdir /etc/openvswitch/conf.db
+ovs-vsctl --no-wait --timeout=5 init
+/usr/sbin/ovs-vswitchd --pidfile --detach --no-chdir unix:/var/run/openvswitch/db.sock
+exec /usr/bin/python3 -B /usr/local/bin/openros_extras.py openflow-boot

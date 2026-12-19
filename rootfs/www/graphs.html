@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- Copyright (c) 2026 OpenROS contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+<!-- https://github.com/PawanOsman/OpenROS -->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graphs · OpenROS</title>
+<style nonce="__NONCE__">__CSS__
+body#graphPage{display:block;height:auto;overflow:auto;margin:0;background:#f3f6f7}
+#graphPage main{max-width:1160px;width:94%;margin:5vh auto;padding:1rem;display:block}
+#graphPage .history{background:white;padding:1.4rem;overflow:auto}
+#graphPage .trendHead{flex-wrap:wrap}
+#graphPage h1{font-size:1.75rem}
+#graphPage nav{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}
+#graphPage button[aria-pressed=true]{background:var(--teal);color:#fff}
+</style></head>
+<body id="graphPage"><main>
+<h1>OpenROS graphs</h1>
+<nav aria-label="Graph type"></nav>
+<div id="chart"></div>
+</main>
+<script nonce="__NONCE__">
+'use strict'
+const current={path:''}
+const node=(tag,text='',cls='')=>{
+  const e=document.createElement(tag)
+  e.className=cls
+  e.textContent=text
+  return e
+}
+const button=(text,click,cls='')=>{
+  const el=node('button',text,cls)
+  el.type='button'
+  el.onclick=click
+  return el
+}
+async function request(path){
+  const res=await fetch(path,{credentials:'same-origin',cache:'no-store'})
+  if(!res.ok) throw Error('The server could not provide this history.')
+  return res.json()
+}
+__GRAPHS__
+const tabs=document.querySelector('nav')
+for (const [kind,title] of [['interface','Interfaces'],['queue','Queues'],['resource','System resources']]){
+  const tab=button(title,()=>{
+    current.path='tool/graphing/'+kind+'-graphs'
+    for (const el of tabs.children) el.setAttribute('aria-pressed',String(el===tab))
+    document.getElementById('chart').replaceChildren(historyChart([]))
+  })
+  tabs.append(tab)
+}
+tabs.lastElementChild.click()
+</script></body></html>

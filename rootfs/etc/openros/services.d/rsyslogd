@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# rsyslogd: system + network logging (replaces RouterOS /system logging).
+[ -x /usr/sbin/rsyslogd ] || exit 0
+exec /usr/sbin/rsyslogd -n

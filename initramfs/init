@@ -1,0 +1,155 @@
+#!/bin/sh
+# OpenROS initramfs /init
+#
+# Boots the live system from the read-only SquashFS root on the CD-ROM:
+#   1. mount proc, sys, dev (devtmpfs)
+#   2. mount the CD-ROM (or any block device holding /system.sqfs)
+#   3. mount system.sqfs via the loop device
+#   4. overlay a tmpfs write layer on top of it
+#   5. switch_root into the overlay and exec /sbin/init
+#
+# Kernel cmdline:
+#   rootfile=system.sqfs     file name on the boot medium (default system.sqfs)
+#   overlay=1                use a tmpfs overlay (default 1; 0 = read-only root)
+#   persist=auto             select an ext4 volume labelled OPENROS-DATA
+#   persist=/dev/vdb1        require this dedicated ext4 device (or UUID=...)
+#   persist=off              ignore all data volumes
+#   console=..., debug=...   handled by the kernel / this script
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+mkdir -p /proc /sys /dev /run /tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run /tmp
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+
+ROOTFILE=system.sqfs
+OVERLAY=1
+PERSIST=auto
+DEBUG=0
+
+for tok in $(cat /proc/cmdline); do
+    case "$tok" in
+        rootfile=*) ROOTFILE="${tok#rootfile=}" ;;
+        overlay=*)  OVERLAY="${tok#overlay=}" ;;
+        persist=*)  PERSIST="${tok#persist=}" ;;
+        debug=initramfs) DEBUG=1 ;;
+    esac
+done
+
+log() { echo "[openros-initramfs] $*"; }
+
+# Keep the live filesystem disposable. Only explicitly designated media
+# can hold persistent configuration. Never format, partition or repair a disk.
+storage_error() {
+    log "ERROR: $*. Check your data volume or boot with persist=off."
+    # Do not bring up an unconfigured router on a failed persistent boot.
+    while :; do sleep 3600; done
+}
+
+mount_data() {
+    mkdir -p /newroot/rw && chmod 0700 /newroot/rw || storage_error "cannot create /rw"
+    case "$PERSIST" in
+        off|0) log "persistence disabled"; return ;;
+        auto)
+            data_dev="$(findfs LABEL=OPENROS-DATA 2>/dev/null)" || {
+                log "no OPENROS-DATA volume, changes last until reboot"
+                return
+            } ;;
+        UUID=*|LABEL=*) data_dev="$(findfs "$PERSIST" 2>/dev/null)" ;;
+        /dev/*) data_dev="$PERSIST" ;;
+        *) storage_error "invalid persist= option" ;;
+    esac
+    [ -b "$data_dev" ] || storage_error "persistence device unavailable"
+    mount -t ext4 -o rw,nosuid,nodev,noexec,noatime "$data_dev" /newroot/rw ||
+        storage_error "cannot mount $data_dev as ext4"
+    log "persistent configuration on $data_dev"
+}
+
+if [ "$DEBUG" = "1" ]; then
+    log "debug shell requested; type 'exit' to continue booting"
+    exec /bin/sh
+fi
+
+find_medium() {
+    # Prefer the CD-ROM, then scan every block device for the root file.
+    for dev in /dev/sr0 /dev/sr1 /dev/cdrom; do
+        if [ -b "$dev" ]; then
+            if mount -t iso9660 -o ro "$dev" /mnt 2>/dev/null; then
+                if [ -f "/mnt/$ROOTFILE" ]; then
+                    log "found $ROOTFILE on $dev"
+                    return 0
+                fi
+                umount /mnt
+            fi
+        fi
+    done
+    for dev in /dev/sd* /dev/vd* /dev/hd* /dev/nvme* /dev/mmcblk*; do
+        [ -b "$dev" ] || continue
+        case "$dev" in *[0-9]p[0-9]*|*[0-9]) ;; esac
+        for fs in iso9660 vfat ext4; do
+            if mount -t "$fs" -o ro "$dev" /mnt 2>/dev/null; then
+                if [ -f "/mnt/$ROOTFILE" ]; then
+                    log "found $ROOTFILE on $dev ($fs)"
+                    return 0
+                fi
+                umount /mnt
+                break
+            fi
+        done
+    done
+    return 1
+}
+
+mkdir -p /mnt /rootfs /newroot
+if ! find_medium; then
+    log "ERROR: could not find $ROOTFILE on any medium"
+    log "dropping to a shell; available block devices:"
+    ls -l /dev/sr* /dev/sd* /dev/vd* /dev/nvme* 2>/dev/null
+    exec /bin/sh
+fi
+
+if [ -f "/mnt/$ROOTFILE.xz" ]; then
+    log "decompressing $ROOTFILE.xz to tmpfs"
+    xz -dc "/mnt/$ROOTFILE.xz" > /run/root.sqfs
+    SQFS=/run/root.sqfs
+else
+    SQFS="/mnt/$ROOTFILE"
+fi
+
+mount -t squashfs -o ro,loop "$SQFS" /rootfs || {
+    log "ERROR: failed to mount $SQFS as squashfs"
+    exec /bin/sh
+}
+log "mounted read-only root from $SQFS"
+
+if [ "$OVERLAY" = "1" ]; then
+    mkdir -p /newroot/ro /newroot/rw
+    mount --bind /rootfs /newroot/ro
+    mount -t tmpfs -o mode=0755 tmpfs /newroot/rw
+    mkdir -p /newroot/rw/upper /newroot/rw/work
+    if mount -t overlay -o lowerdir=/newroot/ro,upperdir=/newroot/rw/upper,workdir=/newroot/rw/work overlay /newroot; then
+        log "mounted writable tmpfs overlay"
+        mount_data
+        umount /newroot/ro 2>/dev/null || true
+        umount /rootfs 2>/dev/null || true
+        # keep the medium mounted for reference but free the loop device
+        mount --move /dev /newroot/dev
+        mount --move /proc /newroot/proc
+        mount --move /sys /newroot/sys
+        mount --move /run /newroot/run 2>/dev/null || true
+        exec switch_root /newroot /sbin/init
+    else
+        log "WARNING: overlayfs mount failed, booting read-only"
+        umount /newroot/ro 2>/dev/null || true
+    fi
+fi
+
+mount --move /dev /rootfs/dev 2>/dev/null || true
+mount --move /proc /rootfs/proc 2>/dev/null || true
+mount --move /sys /rootfs/sys 2>/dev/null || true
+exec switch_root /rootfs /sbin/init

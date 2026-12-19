@@ -1,0 +1,637 @@
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+"""Shared authentication and restricted command translation for OpenROS management."""
+import ctypes
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import ssl
+import subprocess
+import threading
+import time
+from pathlib import Path
+import openros_safemode as safe
+import openros_sections as sections
+
+SHADOW = Path("/etc/shadow")
+OPENROS = "/usr/local/bin/openros"
+# crypt(3) returns a pointer to static storage. Serialize the call and copy.
+_crypt_lock = threading.Lock()
+
+
+def _active_root_hash():
+    try:
+        line = next(s for s in SHADOW.read_text().splitlines() if s.startswith("root:"))
+        fields = line.split(":")
+        stored = fields[1].encode("ascii")
+        if not stored.startswith(b"$"):
+            return None
+        today = int(time.time() // 86400)
+        if len(fields) > 7 and fields[7] and today >= int(fields[7]):
+            return None
+        if len(fields) > 4 and fields[2]:
+            changed = int(fields[2])
+            if changed == 0 or (fields[4] and today > changed + int(fields[4])):
+                return None
+        return stored
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
+def account_revision():
+    """Keep sessions tied to the active account without retaining the password."""
+    stored = _active_root_hash()
+    return hashlib.sha256(stored).digest() if stored else None
+
+
+def verify_password(user, password):
+    """Only a provisioned, active root account can administer the appliance."""
+    if user != "root" or not password or "\0" in password or len(password.encode()) > 512:
+        return False
+    stored = _active_root_hash()
+    if not stored:
+        return False
+    try:
+        with _crypt_lock:
+            crypt = ctypes.CDLL("libcrypt.so.1").crypt
+            crypt.restype = ctypes.c_char_p
+            crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            result = crypt(password.encode(), stored)
+        return bool(result and hmac.compare_digest(result, stored))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def management_config(path=Path("/etc/openros/management.conf")):
+    """Parse simple KEY=value settings without shell evaluation."""
+    config = {}
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        key, sep, value = line.partition("#")[0].strip().partition("=")
+        if sep and key in ("OPENROS_LISTEN", "OPENROS_ALLOW_INSECURE_LAN", "OPENROS_MNDP"):
+            if key in config:
+                raise SystemExit("Duplicate management setting: " + key)
+            config[key] = value.strip()
+    for name in ("OPENROS_LISTEN", "OPENROS_ALLOW_INSECURE_LAN", "OPENROS_MNDP"):
+        if name in os.environ:
+            config[name] = os.environ[name]
+    return config
+
+
+def add_listener_options(parser):
+    config = management_config()
+    parser.add_argument("--listen", default=config.get("OPENROS_LISTEN", "127.0.0.1"),
+                        type=ipaddress.IPv4Address)
+    parser.add_argument("--tls-cert")
+    parser.add_argument("--tls-key")
+    parser.add_argument("--allow-insecure-lan", action="store_true",
+                        default=config.get("OPENROS_ALLOW_INSECURE_LAN") == "1",
+                        help="Allow cleartext on the configured LAN address in isolated test labs")
+
+
+def listeners(args, plain_port):
+    """Never send credentials over a LAN in cleartext without explicit opt-in."""
+    if bool(args.tls_cert) != bool(args.tls_key):
+        raise SystemExit("Both TLS certificate and key are required")
+    bindings = []
+    if args.tls_cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(args.tls_cert, args.tls_key)
+        bindings.append((args.tls_port, ctx))
+    if (args.listen.is_loopback or args.allow_insecure_lan) and plain_port not in dict(bindings):
+        bindings.append((plain_port, None))
+    if not bindings:
+        raise SystemExit("Refusing to expose plaintext management outside loopback without explicit opt-in")
+    return bindings
+
+
+class ApiError(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def cli(*args):
+    try:
+        cp = subprocess.run([OPENROS, *args, "--json"], capture_output=True, text=True,
+                             timeout=20, stdin=subprocess.DEVNULL, env=safe.environment())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ApiError("Command unavailable or timed out", 503) from exc
+    if cp.returncode:
+        raise ApiError(cp.stderr.strip()[:240] or "Command failed")
+    try:
+        return json.loads(cp.stdout)
+    except ValueError:
+        return cp.stdout.strip()
+
+
+# The path and verbs are never forwarded verbatim. Every call has an explicit
+# command and argument schema, shared by HTTP and the RouterOS sentence API.
+READS = {
+    "system/identity": "system identity",
+    "system/resource": "system resource",
+    "system/package": "system package print",
+    "system/routerboard": "system routerboard",
+    "system/health": "system health",
+    "system/license": "system license",
+    "interface": "interface print",
+    "ip/address": "ip address print",
+    "ip/route": "ip route print",
+    "ipv6/route": "ipv6 route print",
+    "ip/dns": "ip dns print",
+    "ip/firewall": "ip firewall print",
+    "ip/firewall/filter": "ip firewall filter print",
+    "ip/firewall/nat": "ip firewall nat print",
+    "ip/firewall/address-list": "ip firewall address-list print",
+    "ip/pool": "ip pool print",
+    "ip/dhcp-server/network": "ip dhcp-server network print",
+    "ip/service": "service print",
+    "routing": "routing print",
+    "user": "user print",
+    "storage": "storage print",
+    "container": "container print",
+}
+ALIASES = {"routing/route": "ip/route", "service": "ip/service",
+           "ip/dhcp-server/option/matcher": "ip/dhcp-server/matcher",
+           "ip/dhcp-server/option-set": "ip/dhcp-server/option/sets"}
+FIREWALL = {"ip/firewall", "ip/firewall/filter", "ip/firewall/nat", "ip/firewall/address-list"}
+FIREWALL_KEYS = {"chain", "action", "protocol", "src-address", "dst-address", "src-port",
+                 "dst-port", "in-interface", "out-interface", "connection-state", "comment",
+                 "to-addresses", "to-ports", "src-address-list", "dst-address-list", "disabled"}
+VERBS = {"print", "getall", "add", "set", "remove", "enable", "disable", "run"} | sections.CUSTOM
+DHCP_TABLES = {name for name in sections.NATIVE if name.startswith(("ip/dhcp-server", "ip/dhcp-client")) or name == "ip/dns/static"}
+JOBS = {
+    "system/script": {"name", "source", "comment", "policy"},
+    "system/scheduler": {"name", "on-event", "start-date", "start-time", "interval", "days", "disabled", "comment", "policy"},
+}
+# Translate REST properties to the typed management adapters. Their validation
+# and device operations are shared with WinBox, including DHCP conflict checks.
+NETWORK = {
+    "interface/bridge": {"name": "s10006", "disabled": "bfe000a"},
+    "interface/bridge/port": {"interface": "i1", "bridge": "i2"},
+    "interface/vlan": {"name": "s10006", "vlan-id": "u7d1", "interface": "i7d2", "disabled": "bfe000a"},
+    "interface/wireguard": {"name": "s1", "listen-port": "u2", "disabled": "bfe000a"},
+    "interface/wireguard/peers": {"interface": "s1", "allowed-address": "s2", "endpoint": "s3",
+                                  "public-key": "s4", "persistent-keepalive": "u5"},
+    "ip/dhcp-server": {"name": "s1", "interface": "s2", "address-pool": "s3", "lease-time": "s4",
+                       "gateway": "s5", "dns": "s6", "disabled": "bfe000a"},
+    "ip/dhcp-server/lease": {"address": "s1", "mac-address": "s2", "server": "s5"},
+    "ip/dhcp-client": {"disabled": "bfe000a"},
+    "ip/pool": {"name": "sa", "ranges": "rb"},
+}
+
+
+def network_rows(base):
+    import openros_winbox_objects as wb
+    rows = []
+    for record in wb.records(base):
+        fields = record.fields
+        if base.startswith("ip/dhcp-"):
+            row = record.data.copy()
+        else:
+            row = {}
+            for name, spec in NETWORK[base].items():
+                value = fields.get(int(spec[1:], 16))
+                if value is None:
+                    continue
+                row[name] = wb.interface_name(value) if spec[0] == "i" else value
+            if base == "interface/wireguard":
+                row["public-key"] = fields.get(3)
+            if fields.has(0x1000E):
+                row["running"] = fields.get(0x1000E)
+                row["mtu"] = fields.get(0x10064)
+        row[".id"] = f"*{record.id:X}"
+        rows.append(row)
+    return rows
+
+
+def network_change(base, verb, attrs):
+    import openros_winbox_objects as wb
+    from openros_network import valid_range
+    attrs = attrs.copy()
+    if verb in ("enable", "disable") and base in ("ip/dhcp-server", "ip/dhcp-client"):
+        _keys(attrs, {".id"})
+        attrs["disabled"] = scalar(verb == "disable")
+        verb = "set"
+    command = {"add": wb.ADD, "set": wb.SET, "remove": wb.REMOVE}.get(verb)
+    if not command or (base in wb.dhcp.WRITABLE and command not in wb.dhcp.WRITABLE[base]):
+        raise ApiError("Operation unavailable on this menu", 405)
+    req = wb.M2()
+    if verb != "add":
+        ref = attrs.pop(".id", "")
+        if base == "ip/pool":
+            ident = wb.number(_find(base, ref)["name"])
+        elif re.fullmatch(r"\*[0-9a-fA-F]{1,8}", ref):
+            ident = int(ref[1:], 16)
+        else:
+            raise ApiError("An existing object ID is required")
+        req.add(wb.U, wb.STD_ID, ident)
+    schema = NETWORK[base]
+    _keys(attrs, schema if verb != "remove" else ())
+    for key, value in attrs.items():
+        spec = schema[key]
+        code = int(spec[1:], 16)
+        if spec[0] == "s":
+            req.add(wb.S, code, value)
+        elif spec[0] == "b":
+            if value not in ("yes", "true", "no", "false"):
+                raise ApiError("Expected a boolean value")
+            req.add(wb.B, code, value in ("yes", "true"))
+        elif spec[0] == "r":
+            req.add(wb.UINTS, code, [wb.ipv4(ip) for ip in valid_range(value).split(",")])
+        elif spec[0] == "i":
+            req.add(wb.U, code, wb.interface_id(_iface(value)))
+        elif value.isdecimal() and int(value) <= 0xffffffff:
+            req.add(wb.U, code, int(value))
+        else:
+            raise ApiError("Expected an unsigned number")
+    try:
+        with wb.WRITE_LOCK:
+            ident = wb.mutate(base, command, req)
+    except wb.ObjectError as exc:
+        raise ApiError(str(exc), {wb.NO_ITEM: 404, wb.DUPLICATE: 409, wb.DENIED: 403,
+                                  wb.UNSUPPORTED: 405}.get(exc.code, 400)) from exc
+    if verb == "remove":
+        return {}
+    if base == "ip/pool":
+        return next(row for row in rows_for(base) if row["name"] == attrs["name"])
+    return {".id": f"*{ident:X}"}
+
+
+def job_change(base, verb, attrs):
+    from openros_scripts import repository, evaluate
+    from openros_scheduler import command as scheduler
+    script = base == "system/script"
+    attrs = attrs.copy()
+    args = [verb]
+    if verb != "add":
+        ref = attrs.pop(".id", "")
+        if not re.fullmatch(r"\*[0-9A-F]{1,8}", ref):
+            raise ApiError("An existing job ID is required")
+        args.append(ref)
+    if verb == "add" or verb == "set":
+        _keys(attrs, JOBS[base], {"name", "source" if script else "on-event"} if verb == "add" else ())
+        args.extend(f"{k}={v}" for k, v in attrs.items())
+    elif attrs or verb not in ({"run", "remove"} if script else {"run", "remove", "enable", "disable"}):
+        raise ApiError("Invalid job operation")
+    with safe.guard([*base.split("/"), verb]):
+        result = (repository if script else scheduler)(args)
+        if script and verb == "run":
+            output = []
+            def emit(line):
+                if len(output) < 256:
+                    output.append(str(line)[:1024])
+            evaluate(result, output=emit)
+            return {"output": "\n".join(output)}
+        return result or {}
+
+
+def menu(path):
+    path = path.strip("/").lower()
+    return ALIASES.get(path, path)
+
+
+def read_menu(base):
+    if base == "system/sections":
+        return sections.inventory()
+    if base in DHCP_TABLES:
+        return cli(*base.split("/"), "print")
+    if base in sections.registry() and base not in sections.NATIVE:
+        return sections.read(base)
+    if base == "system/package":
+        return sections.packages.rows()
+    if base in NETWORK and base != "ip/pool":
+        return network_rows(base)
+    if base in JOBS:
+        return cli(*base.split("/"), "print")
+    if base == "queue/simple":
+        return cli("queue", "simple", "print")
+    if base == "log":
+        from openros_logging import messages
+        recent = messages()
+        if recent:
+            return recent
+        cp = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=5, check=True)
+        return [{"topics": "system,info", "message": ln} for ln in cp.stdout.splitlines()[-50:]]
+    if base == "ip/neighbor":
+        from openros_discovery import neighbors
+        return neighbors()
+    if base == "ipv6/address":
+        cp = subprocess.run(["ip", "-j", "-6", "addr"], capture_output=True, text=True, timeout=5, check=True)
+        return [{"interface": r["ifname"], "address": f"{a['local']}/{a['prefixlen']}"}
+                for r in json.loads(cp.stdout) for a in r["addr_info"]]
+    if base not in READS:
+        raise ApiError("Unsupported menu", 404)
+    return cli(*READS[base].split())
+
+
+def rows_for(base):
+    data = read_menu(base)
+    if base == "ip/firewall" and isinstance(data, dict):
+        data = data.get("rules", [])
+    if not isinstance(data, list):
+        data = [data]
+    rows = []
+    if base in ("ip/address", "ipv6/address"):
+        from openros_network import load
+        config = load()
+        managed_addresses = {tuple(pair) for pair in config["addresses"]}
+    for value in data:
+        row = value.copy() if isinstance(value, dict) else {"value": value}
+        if base == "ip/address":
+            address = row.get("address", "")
+            if "/" not in address and row.get("network", "").startswith("/"):
+                address += row["network"]
+                row["network"] = str(ipaddress.ip_interface(address).network.network_address)
+                row["address"] = address
+        if base == "interface" and "mac" in row:
+            row.setdefault("mac-address", row["mac"])
+        if base in ("ip/address", "ipv6/address"):
+            row["dynamic"] = (row["interface"], row["address"]) not in managed_addresses
+        # Use native IDs where available. A stable identity avoids referring to a
+        # different interface/address if another row is inserted between calls.
+        if ".id" not in row:
+            key = {"interface": ("name",), "ip/address": ("interface", "address"),
+                   "ipv6/address": ("address", "interface"), "ip/dhcp-server/network": ("address",),
+                   "ipv6/route": ("dst-address", "gateway", "interface"),
+                   "ip/route": ("dst-address", "gateway", "detail")}.get(base, ())
+            stable = [row.get(k) for k in key] if key else row
+            digest = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
+            row[".id"] = "*" + digest[:12].upper()
+        rows.append(row)
+    return rows
+
+
+def scalar(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, separators=(",", ":"))
+    return str(value)
+
+
+def matches(row, queries):
+    """Implement ?key, ?-key, ?key=value, comparisons, and simple stack operators."""
+    stack = []
+    for q in queries:
+        if q.startswith("?#"):
+            for op in q[2:]:
+                if op == "!" and stack:
+                    stack[-1] = not stack[-1]
+                elif op in "&|" and len(stack) >= 2:
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(a and b if op == "&" else a or b)
+                else:
+                    raise ApiError("Invalid query operator")
+            continue
+        m = re.fullmatch(r"\?([<>=-]?)([\w.-]+)(?:=(.*))?", q)
+        if not m:
+            raise ApiError("Invalid query")
+        op, key, target = m.groups()
+        if target is None and op in ("", "-"):
+            stack.append((key in row) != (op == "-"))
+        elif target is None or op == "-":
+            raise ApiError("Invalid query value")
+        elif key not in row:
+            stack.append(False)
+        else:
+            value = scalar(row[key])
+            if op in ("<", ">"):
+                if value.isdecimal() and target.isdecimal():
+                    value, target = int(value), int(target)
+                stack.append(value < target if op == "<" else value > target)
+            else:
+                stack.append(value == target)
+    return all(stack)
+
+
+def _keys(attrs, allowed, required=()):
+    if set(attrs) - set(allowed) or set(required) - set(attrs):
+        raise ApiError("Unknown or missing attributes")
+
+
+def _iface(name):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", name):
+        raise ApiError("Invalid interface")
+    return name
+
+
+def _find(base, obj_id):
+    for item in rows_for(base):
+        if item[".id"] == obj_id:
+            return item
+    raise ApiError("Item not found", 404)
+
+
+def change(base, verb, attrs):
+    if base in DHCP_TABLES:
+        # All table/verb names come from the local schema. Data is sent to the
+        # same network transaction and conflict checks as the local console.
+        p = sections.registry()[base]
+        if verb not in p["actions"] or verb == "print":
+            raise ApiError("Unsupported DHCP or DNS operation", 405)
+        attrs = attrs.copy()
+        if "dns-server" in attrs and "dns" not in attrs:
+            attrs["dns"] = attrs.pop("dns-server")
+        args = [*base.split("/"), verb]
+        if verb != "add" and not p["single"]:
+            ident = attrs.pop(".id", "")
+            if not re.fullmatch(r"\*[0-9a-fA-F]{1,16}", ident):
+                raise ApiError("Select an existing record")
+            if base == "ip/dhcp-client" and verb in ("release", "remove", "disable", "set"):
+                row = _find(base, ident)
+                address = row.get("address")
+                if address and management_config().get("OPENROS_LISTEN") in (
+                        "0.0.0.0", str(ipaddress.IPv4Interface(address).ip)):
+                    raise ApiError("Change the management interface from the local console", 403)
+            args.append("numbers=" + ident)
+        if verb not in ("add", "set", "make-static") and attrs:
+            raise ApiError("Unexpected action arguments")
+        values = sections._validate(p, attrs)
+        return cli(*args, *(k+"="+scalar(v) for k,v in values.items()))
+    if base == "system/package" or base in sections.registry() and base not in sections.NATIVE:
+        return sections.change(base, verb, attrs)
+    if base in NETWORK:
+        return network_change(base, verb, attrs)
+    if base in JOBS:
+        return job_change(base, verb, attrs)
+    if base == "system/identity" and verb == "set":
+        _keys(attrs, {"name"}, {"name"})
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", attrs["name"]):
+            raise ApiError("Invalid system name")
+        return cli("system", "identity", "set", attrs["name"])
+    if base == "interface" and verb in ("set", "enable", "disable"):
+        _keys(attrs, {"name", ".id", "disabled", "mtu"})
+        if ("name" in attrs) == (".id" in attrs):
+            raise ApiError("Specify one interface name or ID")
+        name = attrs.get("name") or _find(base, attrs.get(".id"))["name"]
+        args = ["interface", "set", _iface(name)]
+        if verb != "set":
+            _keys(attrs, {"name", ".id"})
+            args.append("up" if verb == "enable" else "down")
+        if "disabled" in attrs:
+            if attrs["disabled"] not in ("true", "false", "yes", "no"):
+                raise ApiError("Expected a boolean disabled value")
+            args.append("down" if attrs["disabled"] in ("true", "yes") else "up")
+        if "mtu" in attrs:
+            if not attrs["mtu"].isdecimal() or not 68 <= int(attrs["mtu"]) <= 65535:
+                raise ApiError("Invalid MTU")
+            args.append("mtu=" + attrs["mtu"])
+        if len(args) == 3:
+            raise ApiError("No interface change specified")
+        return cli(*args)
+    if base in ("ip/route", "ipv6/route") and verb in ("add", "set", "remove", "enable", "disable"):
+        from openros_network import ROUTE_FIELDS
+        family = base.split("/")[0]
+        values = dict(attrs)
+        if verb == "add":
+            _keys(values, ROUTE_FIELDS, {"dst-address"})
+        elif verb == "remove" and ".id" not in values:
+            _keys(values, {"dst-address", "routing-table", "distance", "metric", "gateway", "interface"}, {"dst-address"})
+        else:
+            _keys(values, {".id"} | (ROUTE_FIELDS if verb == "set" else set()), {".id"})
+            ident = values.pop(".id")
+            if not isinstance(ident, str) or not re.fullmatch(r"\*[0-9A-F]{12}", ident):
+                raise ApiError("Select a managed static route")
+            values["numbers"] = ident
+        # The network transaction resolves IDs and verifies live ownership
+        # under the same lock that protects the saved route and rollback.
+        return cli(family, "route", verb, *(k + "=" + scalar(v) for k, v in values.items()))
+    if base in ("ip/address", "ipv6/address") and verb in ("add", "remove"):
+        family, kind = base.split("/")
+        if verb == "remove" and ".id" in attrs:
+            _keys(attrs, {".id"})
+            item = _find(base, attrs[".id"])
+            if item.get("dynamic"):
+                raise ApiError("Cannot remove a dynamic or unmanaged entry by ID", 403)
+            attrs = {k: item[k] for k in ("interface", "address")}
+        if kind == "address":
+            _keys(attrs, {"interface", "address"}, {"interface", "address"})
+            address = ipaddress.ip_interface(attrs["address"])
+            if family == "ipv6" and address.version != 6:
+                raise ApiError("Expected an IPv6 address")
+            return cli(family, "address", verb, _iface(attrs["interface"]), str(address))
+    if base == "ip/dns" and verb == "set":
+        _keys(attrs, {"servers", "allow-remote-requests"})
+        if not attrs or attrs.get("allow-remote-requests", "no") not in ("true", "false", "yes", "no"):
+            raise ApiError("Expected DNS settings")
+        if "servers" in attrs:
+            attrs["servers"] = ",".join(str(ipaddress.IPv4Address(s.strip())) for s in attrs["servers"].split(","))
+        return cli("ip", "dns", "set", *(f"{k}={v}" for k, v in attrs.items()))
+    if base in FIREWALL and verb in ("add", "remove", "set", "enable", "disable", "move"):
+        if verb == "add" and base == "ip/firewall/address-list":
+            _keys(attrs, {"list", "address", "comment", "disabled"}, {"list", "address"})
+        elif verb == "add":
+            # The CLI validates chain-specific match syntax and NAT parameters.
+            _keys(attrs, FIREWALL_KEYS, {"chain", "action"})
+        else:
+            selector = {".id", "numbers"}
+            if len(set(attrs) & selector) != 1:
+                raise ApiError("Specify one firewall rule ID or number")
+            if verb == "move":
+                _keys(attrs, selector | {"destination"}, {"destination"})
+            elif verb == "set":
+                writable = {"list", "address", "comment", "disabled"} if base.endswith("address-list") else FIREWALL_KEYS
+                _keys(attrs, selector | writable)
+            else:
+                _keys(attrs, selector)
+        return cli(*base.split("/"), verb, *(f"{k.lstrip('.')}={v}" for k, v in attrs.items()))
+    raise ApiError("Operation unavailable on this menu", 405)
+
+
+def execute(path, attrs, queries=(), *, encrypted=False):
+    """Return (object rows, changed object) or raise a non-successful API error."""
+    import openros_board_qos as board_qos
+    import openros_switch_rules as switch_rules
+    path = path.strip("/").lower()
+    stem, _, verb = path.rpartition("/")
+    # A menu can have the same name as an action on a different menu.
+    if verb not in VERBS or (verb in ("update", "setup", "generate-id", "connect", "download") and path in sections.registry()):
+        stem, verb = path, "print"
+    base = menu(stem)
+    attrs = {key: scalar(value) for key, value in attrs.items()}
+    if base in ("container", "app/network") and "allow-outgoing-access" in attrs and not encrypted:
+        raise ApiError("Use encrypted management to change container network access", 403)
+    if not encrypted and base.startswith(("tool/sniffer", "interface/wifi/sniffer", "interface/wireless/wireless-sniff")):
+        raise ApiError("Use encrypted management for trace data", 403)
+    if not encrypted and base.startswith("ip/socks"):
+        raise ApiError("Use encrypted management for SOCKS accounts and connections", 403)
+    if not encrypted and base.startswith(("interface/lte/esim", "tool/sms")):
+        raise ApiError("Use encrypted management for SIM profiles and messages", 403)
+    if not encrypted and base.startswith(("system/figman/", "system/cmr-client", "file/cloud-backup", "ip/cloud")):
+        raise ApiError("Peer records and backups require an encrypted management connection", 403)
+    if (not encrypted and verb not in ("print", "getall") and base.startswith((
+            "interface/l2tp-client", "interface/l2tp-server", "interface/bridge/mvrp",
+            "interface/pptp-", "interface/sstp-server",
+            "routing/bgp/", "ipv6/dhcp-relay", "interface/macsec", "interface/ovpn-",
+            "special-login", "port/remote-access",
+            "ppp/pppoe-scan", "ppp/ppp-scanner", "system/keymat-provider",
+            "tool/traffic-generator", "tool/ip-scan", "tool/flood-ping", "tool/netwatch",
+            "tool/bandwidth-", "tool/ping-speed", "tool/speed-test",
+            "tool/mac-server", "tool/romon", "interface/wireless/nstreme-dual", "ip/packing",
+            "user-manager/database", "user-manager/router",
+            "user/ssh-keys/private", "ip/ipsec/", "ip/traffic-flow", "tool/wol",
+            "interface/sstp-client",
+            "ip/dns/forwarders", "ip/dns/adlist", "ip/dns/static",
+            "ip/firewall/service-port", "ip/port-mapping", "ip/upnp", "ip/nat-pmp",
+            "ip/kid-control", "quick-set", "ip/service/web-server", "user/settings", "ipv6/nd/settings",
+            "interface/ethernet/switch/port/", "interface/ethernet/switch/qos/settings",
+            "user-manager/payment", "user-manager/advanced", "user-manager/session", "radius/incoming",
+            "user/aaa", "system/health/settings", "ip/proxy", "ip/firewall/layer7-protocol",
+            "partition", "disk/", "system/reset-configuration/settings", "user/skin", "system/console/screen",
+            "system/routerboard/poe-settings", "system/routerboard/reset-button",
+            "system/routerboard/mode-button", "system/swos",
+            "iot/lora/", "iot/wiliot", "tool/apptraffic/"))):
+        raise ApiError("Use encrypted management for this operation", 403)
+    if (not encrypted and verb not in ("print", "getall") and
+            base.startswith(("tool/e-mail", "ip/media", "ip/upnp", "ip/nat-pmp"))):
+        raise ApiError("Use encrypted management to change service access", 403)
+    if (not encrypted and verb not in ("print", "getall") and
+            base.startswith(("ip/reverse-proxy", "interface/ovpn-", "certificate/"))):
+        raise ApiError("Use encrypted management to change TLS or VPN settings", 403)
+    if not encrypted and base in ("interface/wifi/capsman/routeros/ap", "interface/wifi/capsman/routeros/cap", "quick-set/cap") and verb not in ("print","getall"):
+        raise ApiError("Use encrypted management to authorize or provision an access point",403)
+    if not encrypted and verb not in ("print", "getall") and base.startswith(("ip/smb", "ip/tftp", "file/rsync", "file/sync")):
+        raise ApiError("Use encrypted management to change file sharing", 403)
+    if (not encrypted and verb not in ("print","getall") and
+            (base.startswith(("system/routerboard/peer","interface/ethernet/switch/devlink/"))
+             or base == "interface/ethernet/switch/l3hw-settings"
+             or base in board_qos.SCHEMAS or base in switch_rules.SCHEMAS)):
+        raise ApiError("Use encrypted management for physical switch changes",403)
+    if not encrypted and any(f.get("secret") and f["key"] in attrs
+                             for f in sections.registry().get(base, {}).get("fields", [])):
+        raise ApiError("Use an encrypted management connection for credential changes", 403)
+    for key, value in attrs.items():
+        multiline = ((base == "tool/e-mail" and key=="body") or
+                     (base == "iot/mqtt/brokers" and key in ("will-message", "message")) or
+                     (base in JOBS and key in ("source", "on-event")) or
+                     (base, key) in (("tool/traffic-monitor","on-event"), ("ip/dhcp-server","lease-script"),
+                                     ("ip/dhcp-client","script"), ("ipv6/dhcp-client","script"),
+                                     ("ppp/profile","on-up"), ("ppp/profile","on-down")) or
+                     (base, key) in (("file", "contents"), ("file/sync", "contents"), ("file/sync", "content-base64"), ("system/note", "note"),
+                                     ("certificate/crl", "pem"), ("system/figman/store", "blob"), ("ip/ipsec/key", "public-key"),
+                                     ("interface/sstp-client", "certificate"), ("user/ssh-keys/private", "encrypted-key")))
+        if (not re.fullmatch(r"[\w.-]+", key) or len(value.encode()) > (32768 if multiline else 1024)
+                or any(ord(c) < 32 and not (multiline and c in "\r\n\t") for c in value)):
+            raise ApiError("Invalid attribute")
+    if verb in ("print", "getall"):
+        _keys(attrs, {".proplist", ".id", "count-only", "detail"})
+        rows = [r for r in rows_for(base)
+                if (".id" not in attrs or attrs[".id"] == r[".id"]) and matches(r, queries)]
+        if "count-only" in attrs:
+            return [], str(len(rows))
+        if ".proplist" in attrs:
+            keys = set(attrs[".proplist"].split(","))
+            rows = [{k: v for k, v in r.items() if k in keys} for r in rows]
+        return rows, None
+    if queries:
+        raise ApiError("Query filters are only available for reads")
+    return [], change(base, verb, attrs)

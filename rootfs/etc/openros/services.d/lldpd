@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# lldpd: LLDP/CDP neighbor discovery (ip neighbor-discovery / MNDP replacement).
+[ -x /usr/sbin/lldpd ] || exit 0
+exec /usr/sbin/lldpd -d

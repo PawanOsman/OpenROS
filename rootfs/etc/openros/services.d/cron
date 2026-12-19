@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# cron: scheduler for /system scheduler jobs.
+[ -x /usr/sbin/cron ] || exit 0
+exec /usr/sbin/cron -f

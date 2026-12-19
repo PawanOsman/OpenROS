@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# The hook only accepts events from a managed udhcpc invocation. Network-supplied
+# options are parsed as data by Python and never expanded into shell commands.
+exec /usr/bin/python3 -Es /usr/local/bin/openros_dhcp_client.py "$1"

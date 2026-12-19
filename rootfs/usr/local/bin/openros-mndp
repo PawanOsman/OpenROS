@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""The boot launcher and live settings share one discovery process."""
+from openros_discovery import main, build_packet, tlv
+
+
+if __name__ == "__main__":
+    main()

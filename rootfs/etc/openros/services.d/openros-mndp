@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# Discovery only runs on an explicitly configured management interface.
+[ -x /usr/local/bin/openros-mndp ] || exit 0
+exec /usr/local/bin/openros-mndp

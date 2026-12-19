@@ -1,0 +1,7 @@
+# Files run inside the Linux image or build must keep LF endings, even on Windows checkouts.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.iso binary
+*.qcow2 binary

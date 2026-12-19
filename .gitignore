@@ -1,0 +1,36 @@
+# Build output and excluded directories
+/build/
+/examples/
+/docs/
+
+# Local-only maintenance tooling
+/tools/iso-catalog.py
+
+# Image and disk artifacts
+*.iso
+*.qcow2
+*.img
+*.squashfs
+*.cpio
+*.cpio.gz
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets and local configuration
+*.key
+*.pem
+*.crt
+.env
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
