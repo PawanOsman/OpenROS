@@ -4,6 +4,21 @@
 
 ![OpenROS: the web page with live interface traffic, the firewall on a phone, and the terminal](assets/hero.png)
 
+<p align="center">
+  <a href="https://github.com/PawanOsman/OpenROS/releases/download/v0.5/openros-0.5-x86_64.iso"><img src="https://img.shields.io/badge/Download-OpenROS_0.5_ISO-2f8f76?style=for-the-badge&labelColor=0b1413" alt="Download the OpenROS 0.5 ISO"></a>
+  <a href="#run-a-persistent-router"><img src="https://img.shields.io/badge/Get_started-3a6fe0?style=for-the-badge" alt="Get started"></a>
+  <a href="#use-the-web-page"><img src="https://img.shields.io/badge/Web_page-3a6fe0?style=for-the-badge" alt="Web page"></a>
+  <a href="#connect-with-winbox"><img src="https://img.shields.io/badge/WinBox-3a6fe0?style=for-the-badge" alt="WinBox"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/PawanOsman/OpenROS/releases/latest"><img src="https://img.shields.io/github/v/release/PawanOsman/OpenROS?label=release&color=2f8f76" alt="Latest release"></a>
+  <a href="https://github.com/PawanOsman/OpenROS/releases"><img src="https://img.shields.io/github/downloads/PawanOsman/OpenROS/total?color=2f8f76" alt="Downloads"></a>
+  <a href="https://github.com/PawanOsman/OpenROS"><img src="https://img.shields.io/github/stars/PawanOsman/OpenROS?style=flat&color=2f8f76" alt="Stars"></a>
+  <a href="https://github.com/PawanOsman/OpenROS/issues"><img src="https://img.shields.io/github/issues/PawanOsman/OpenROS?color=2f8f76" alt="Open issues"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2f8f76" alt="MIT license"></a>
+</p>
+
 OpenROS 0.5 targets RouterOS **7.24.8** compatibility. It distinguishes managed features, read-only views, configuration drafts and unavailable providers. Full RouterOS compatibility remains incomplete. The [parity plan](docs/PARITY-PLAN.md) measures what is left, and the [reference lab](docs/REFERENCE-LAB.md) scores an image against a running RouterOS router.
 
 The 0.5 image contains this work and passes the automated suites in its [validation report](docs/0.5-VALIDATION.md). Most of the new features have not been run against a peer, a radio or switch hardware. **If you have a data disk or scripts of an earlier build, read [what 0.5 changes](docs/0.5-CHANGES.md) first.**
