@@ -1,0 +1,18 @@
+#!/bin/busybox sh
+# Rapid spanning tree. The bridges that use it start this service, and it ends without an error when there are none.
+[ -x /usr/bin/python3 ] || exit 0
+/usr/bin/python3 -B /usr/local/bin/openros_rstpd.py
+code=$?
+[ "$code" != 0 ] || exit 0
+# Without the program the neighbours open the ports that they kept closed for it, so all of ours are closed first.
+for bridge in /sys/class/net/*/bridge; do
+    [ "$(/bin/busybox cat "$bridge/stp_state" 2>/dev/null)" = 2 ] || continue
+    for port in "${bridge%/bridge}"/brif/*; do
+        [ -e "$port" ] || continue
+        bridge link set dev "${port##*/}" state 4
+        # The state of each instance too. This fails at once on a bridge without instances.
+        for msti in $(/bin/busybox seq 1 31); do echo "mst set dev ${port##*/} msti $msti state 4"; done | bridge -batch - 2>/dev/null
+    done
+done
+# A program that was told to stop is started again too. Only a bridge without the protocol ends it.
+exit 1

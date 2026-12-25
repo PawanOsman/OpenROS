@@ -1,0 +1,8 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# pppd runs this when a user of a server has signed in, before the link goes up, and waits for it. An entry for the
+# user, as in /interface pppoe-server, gives the interface its name.
+grep -qs '"user"' /etc/openros/ppp-tunnels.json || exit 0
+exec /usr/bin/python3 -E -s -B /usr/local/bin/openros_ppp_names.py

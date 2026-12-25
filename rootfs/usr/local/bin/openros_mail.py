@@ -1,7 +1,8 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Authenticated TLS submissions to a configured administrative mailbox."""
+"""TLS submissions to a configured administrative mailbox, or to the recipients an administrator names."""
+import base64
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import time
 
+import openros_files as files
 import openros_provider as provider
 import openros_storage as storage
 
@@ -25,21 +27,27 @@ MAIL = "tool/e-mail"
 SINGLE = {MAIL}
 SECRET_FIELDS = {MAIL: {"password"}}
 SCHEMAS = {MAIL: ("set send-email",
-                  "?enabled server #port tls from to user password ?notify-netwatch ?notify-cooling subject ~body "
+                  "?enabled server #port tls from to cc user password ?notify-netwatch ?notify-cooling subject ~body file "
                   "certificate-verification ca-certificate vrf !password-set !last-status !last-address "
                   "!last-attempt !accepted !failed !suppressed")}
-HINTS = {MAIL: "One authenticated SMTP account and one administrator address. Use tls=yes on 465 "
+HINTS = {MAIL: "One SMTP account and one administrator address for notifications. Use tls=yes on 465 "
                "or start-tls on 587 or 25. A valid server certificate is mandatory. "
                "Use verification yes with a local issuing CA and signed CRL, or yes without crl for normal TLS. "
                "VRF applies to the SMTP connection. DNS uses the router resolver. "
-               "Send a status check or a plain-text notice. Netwatch and cooling notifications are opt-in. "
-               "Limit one attempt per minute and ten per hour including failures."}
+               "Send a status check or a plain-text notice, to the administrator or to the addresses in to and cc. "
+               "File attaches files of the router, separated by commas. "
+               "Netwatch and cooling notifications are opt-in and need Enabled. "
+               "Limit one notification per minute, ten per hour, and sixty messages per hour in all, including failures."}
 DEFAULTS = {MAIL: {"enabled": False, "server": "", "port": 465, "tls": "yes", "from": "", "to": "",
                    "user": "", "password": "", "notify-netwatch": False}}
+# What a single message can use in place of the saved settings.
+OVERRIDES = {"server", "port", "tls", "from", "user", "password", "certificate-verification"}
 STATE = Path("/run/openros-mail.json")
 OUTCOMES = {0: "accepted by SMTP server", 1: "delivery failed", 2: "TLS verification failed",
             3: "authentication rejected", 4: "STARTTLS required", 5: "recipient refused",
-            6: "sender refused", 7: "message refused", 8: "VRF unavailable"}
+            6: "sender refused", 7: "message refused", 8: "VRF unavailable", 9: "attachment unavailable"}
+# Bytes of attached files in one message.
+ATTACHED = 4 << 20
 
 
 def _hostname(value):
@@ -65,10 +73,19 @@ def _mailbox(value):
     _hostname(domain)
 
 
+def _recipients(value):
+    found = [part.strip() for part in value.split(",") if part.strip()]
+    if len(found) > 16:
+        raise ValueError("Use at most 16 recipients")
+    for part in found:
+        _mailbox(part)
+    return found
+
+
 def _validate(tables):
     cfg = tables[MAIL][0]
-    if {"subject","body"} & cfg.keys():
-        raise ValueError("Subject and body are only accepted by Send Email")
+    if {"subject","body","cc","file"} & cfg.keys():
+        raise ValueError("Subject, body, copies and files are only accepted by Send Email")
     mode = cfg.get("certificate-verification", "yes without crl")
     if mode not in ("yes", "yes without crl"):
         raise ValueError("SMTP requires certificate verification")
@@ -80,14 +97,10 @@ def _validate(tables):
     if cfg.get("vrf", "main") != "main":
         from openros_network import name
         name(cfg["vrf"])
-    if cfg["tls"] == "yes":
-        ports = (465,)
-    elif cfg["tls"] in ("start-tls", "start tls"):
-        ports = (25, 587)
-    else:
+    if cfg["tls"] not in ("yes", "start-tls", "start tls"):
         raise ValueError("Select implicit TLS or mandatory STARTTLS")
-    if cfg["port"] not in ports:
-        raise ValueError("Use TCP 465 for implicit TLS or 25/587 for mandatory STARTTLS")
+    if not 1 <= cfg["port"] <= 65535:
+        raise ValueError("Use a TCP port from 1 to 65535")
     if cfg["server"]:
         _hostname(cfg["server"])
     for key in ("from", "to"):
@@ -97,10 +110,16 @@ def _validate(tables):
         raise ValueError("Use a printable ASCII SMTP user without spaces")
     if cfg["password"] and not re.fullmatch(r"[ -~]{1,512}", cfg["password"]):
         raise ValueError("Use a printable ASCII SMTP password or app password")
-    if (cfg["enabled"] or cfg["password"]) and not all(cfg[k] for k in ("user", "server", "password")):
-        raise ValueError("Configure the SMTP endpoint and credentials together")
-    if cfg["enabled"] and not (cfg["from"] and cfg["to"]):
-        raise ValueError("Set the sender and fixed administrative recipient")
+    if not cfg["enabled"]:
+        return
+    if not cfg["server"]:
+        raise ValueError("Set the SMTP server")
+    if bool(cfg["user"]) != bool(cfg["password"]):
+        raise ValueError("Set the user and the password together")
+    if not cfg["from"]:
+        raise ValueError("Set the sender")
+    if not cfg["to"] and (cfg["notify-netwatch"] or cfg.get("notify-cooling")):
+        raise ValueError("Set the administrative recipient of the notifications")
 
 
 DB = provider.Database("mail", SCHEMAS, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS)
@@ -109,7 +128,7 @@ validate_settings = DB.validate_settings
 
 def _state():
     try:
-        return json.loads(storage._read(STATE, 32768))
+        return json.loads(storage._read(STATE, 1 << 17))
     except FileNotFoundError:
         return {"attempts": [], "accepted": 0, "failed": 0, "suppressed": 0}
 
@@ -152,13 +171,14 @@ def read(path):
              **{key: state[key] for key in ("accepted", "failed", "suppressed")}}]
 
 
-def _enqueue(event):
+def _enqueue(event, asked=False):
+    """asked: an administrator or a script sends this message, not the router by itself."""
     # Only the short-lived private queue contains the pending notice.
     now = time.monotonic()
     state = _state()
     recent = [t for t in state["attempts"] if now - t < 3600]
-    if (state.get("pending") and now - state["pending"]["at"] < 30 or len(recent) >= 10
-            or recent and now - recent[-1] < 60 or "busy" in state and now - state["busy"] < 30):
+    if (state.get("pending") and now - state["pending"]["at"] < 30 or len(recent) >= (60 if asked else 10)
+            or not asked and recent and now - recent[-1] < 60 or "busy" in state and now - state["busy"] < 30):
         state["suppressed"] += 1
         _save(state)
         return False
@@ -196,25 +216,46 @@ def cooling(level):
 
 
 def _notice(subject,body):
-    if not subject.strip() or len(subject.encode())>160 or not subject.isprintable():
+    if len(subject.encode())>160 or not subject.isprintable():
         raise ValueError("Enter a one-line subject of up to 160 bytes")
-    if not body.strip() or len(body.encode())>2048 or any(not c.isprintable() and c not in "\r\n\t" for c in body):
-        raise ValueError("Use plain text up to 2048 bytes")
+    if len(body.encode())>16384 or any(not c.isprintable() and c not in "\r\n\t" for c in body):
+        raise ValueError("Use plain text up to 16384 bytes")
     return {"subject":subject,"body":body}
+
+
+def _request(cfg, attrs):
+    """One message an administrator sends: the event for the queue, checked against the settings it will use."""
+    notice = _notice(attrs.get("subject","OpenROS notification"),attrs.get("body","")) if {"subject","body"} & attrs.keys() else {}
+    changed = {key: value for key, value in attrs.items() if key in OVERRIDES and value != cfg.get(key)}
+    # Both kinds of encryption check that it is the same server.
+    if changed.keys() - {"from", "password", "tls"} and cfg["password"] and "password" not in attrs:
+        raise ValueError("Enter the password again for a different server or user")
+    if not cfg["enabled"]:
+        # The switch is for what the router sends by itself.
+        changed["enabled"] = True
+    merged = {**cfg, **changed}
+    _validate({MAIL: [merged]})
+    to, cc = _recipients(attrs.get("to", "")), _recipients(attrs.get("cc", ""))
+    if not to and not cc and not cfg["to"]:
+        raise ValueError("Enter a recipient")
+    names = [name.strip() for name in attrs.get("file", "").split(",") if name.strip()]
+    if len(names) > 8:
+        raise ValueError("Attach at most 8 files")
+    if sum(len(files.load(name)) for name in names) > ATTACHED:
+        raise ValueError("The files are too large for one message")
+    return {**notice, **({"files": names} if names else {}), **({"to": to, "cc": cc} if to or cc else {}), **({"settings": changed} if changed else {})}
 
 
 def change(path, verb, attrs):
     if path != MAIL:
         raise ValueError("Unknown mail section")
     if verb == "send-email":
-        if attrs.keys() - {".id","subject","body"} or attrs.get(".id", "*1") != "*1":
-            raise ValueError("Use the configured administrative recipient")
-        notice = _notice(attrs.get("subject","OpenROS notification"),attrs.get("body","")) if {"subject","body"} & attrs.keys() else {}
+        if attrs.keys() - {".id","subject","body","to","cc","file",*OVERRIDES} or attrs.get(".id", "*1") != "*1":
+            raise ValueError("Specify recipients, a subject and a body")
         with provider.locked("mail"):
-            if not DB.load()[MAIL][0]["enabled"]:
-                raise ValueError("Enable mail first")
-            if not _enqueue(notice):
-                raise ValueError("Delivery pending or hourly/minute limit reached")
+            cfg = DB.load()[MAIL][0]
+            if not _enqueue(_request(cfg, attrs), asked=True):
+                raise ValueError("Another message is on its way, or sixty were sent in the last hour")
         return {".id": "*1", "last-status": "queued"}
     if verb != "set":
         raise ValueError("Unsupported mail operation")
@@ -271,11 +312,17 @@ class _Submission(smtplib.SMTP):
 
 def _deliver(cfg, event, bundle):
     _validate({MAIL: [cfg]})
-    if not cfg["enabled"]:
+    to, cc, attached = event.pop("to", None) or [], event.pop("cc", None) or [], event.pop("attached", ())
+    if not to and not cc:
+        to = [cfg["to"]]
+    if not cfg["enabled"] or not all(_recipients(part) for part in to + cc):
         return 1
     message = EmailMessage()
     message["From"] = cfg["from"]
-    message["To"] = cfg["to"]
+    if to:
+        message["To"] = ", ".join(to)
+    if cc:
+        message["Cc"] = ", ".join(cc)
     message["Date"] = format_datetime(datetime.now(timezone.utc))
     message["Message-ID"] = make_msgid(domain=cfg["from"].partition("@")[2])
     if "subject" in event:
@@ -298,6 +345,8 @@ def _deliver(cfg, event, bundle):
     else:
         message["Subject"] = "OpenROS mail delivery check"
         message.set_content(f"An administrator requested an OpenROS delivery check at {_now()}.")
+    for name, data in attached:
+        message.add_attachment(base64.b64decode(data), maintype="application", subtype="octet-stream", filename=name)
     if bundle:
         # OpenSSL loads CRLs from cafile. Use an anonymous fd to avoid a named temporary file.
         with os.fdopen(os.memfd_create("openros-smtp-ca"), "wb") as pem:
@@ -322,8 +371,9 @@ def _deliver(cfg, event, bundle):
             client.starttls(context=context)
         if client.ehlo()[0] != 250:
             return 1
-        client.login(cfg["user"], cfg["password"])
-        refused = client.send_message(message, from_addr=cfg["from"], to_addrs=[cfg["to"]])
+        if cfg["user"]:
+            client.login(cfg["user"], cfg["password"])
+        refused = client.send_message(message, from_addr=cfg["from"], to_addrs=to + cc)
         return 5 if refused else 0
     except ssl.SSLError:
         return 2
@@ -359,6 +409,11 @@ def _dispatch(cfg, event):
                 return 2
         elif not builtin("email"):
             return 2
+        try:
+            event["attached"] = [(name.rpartition("/")[2], base64.b64encode(files.load(name)).decode("ascii"))
+                                 for name in event.pop("files", ())]
+        except (OSError, ValueError):
+            return 9
         user = pwd.getpwnam("nobody")
         if not user.pw_uid or not user.pw_gid:
             return 1
@@ -380,12 +435,14 @@ def _work():
             return
         cfg = DB.load()[MAIL][0]
         now = time.monotonic()
-        if (not cfg["enabled"] or pending["revision"] != _revision() or now - pending["at"] >= 30
+        asked = pending["event"].get("settings", {}).get("enabled")
+        if (not (cfg["enabled"] or asked) or pending["revision"] != _revision() or now - pending["at"] >= 30
                 or "host" in pending["event"] and not cfg["notify-netwatch"]
                 or "cooling" in pending["event"] and not cfg.get("notify-cooling")):
             state["last-status"] = "cancelled"
             _save(state)
             return
+        cfg = {**cfg, **pending["event"].pop("settings", {})}
         state["attempts"] = [t for t in state["attempts"] if now - t < 3600] + [now]
         state.update({"busy": now, "last-address": cfg["server"], "last-attempt": _now(), "last-status": "sending"})
         _save(state)
@@ -402,7 +459,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--deliver"]:
         import resource
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        config, notice, bundle = json.loads(sys.stdin.buffer.read(256 << 10))
+        config, notice, bundle = json.loads(sys.stdin.buffer.read(8 << 20))
         raise SystemExit(_deliver(config, notice, bundle))
     if sys.argv[1:] != ["--worker"]:
         raise SystemExit("Expected --worker")

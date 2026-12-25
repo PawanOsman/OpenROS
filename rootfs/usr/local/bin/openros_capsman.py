@@ -10,6 +10,7 @@ profile, never the controller's whole configuration or its private key.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import time
 
@@ -42,7 +44,8 @@ PROFILES = {"caps-man/" + key: wifi.BASE + "/" + key
             for key in ("channel", "security", "configuration", "datapath", "access-list")}
 PROFILES[wifi.RATES] = wifi.RATES
 SINGLE = {CAP, MANAGER, "interface/wireless/cap", "caps-man/manager"}
-SECRET_FIELDS = {"caps-man/security": {"passphrase"}}
+CLEARS = {RULE, "caps-man/provisioning", *PROFILES}
+SECRET_FIELDS = {"caps-man/security": {"passphrase"}, "caps-man/configuration": {"passphrase"}}
 COMMON = "?enabled identity certificate #port !public-certificate !fingerprint !status"
 SCHEMAS = {
     MANAGER: ("set", COMMON + " listen-address interfaces !require-peer-certificate !connected-caps"),
@@ -51,7 +54,7 @@ SCHEMAS = {
           "!current-capsman-identity !current-capsman-address !locked-capsman-common-name !configuration !last-contact"),
     REMOTE: (provider.EDIT + " provision", "*identity *radio-mac *peer-certificate ?disabled comment "
              "!address !state !base-mac !common-name !uptime !connected-time !radios !configuration !interface"),
-    RULE: (provider.EDIT, "*radio-mac action master-configuration identity-regexp common-name-regexp "
+    RULE: (provider.EDIT + " move", "radio-mac action master-configuration identity-regexp common-name-regexp "
            "address-ranges supported-bands supported-hw-caps ?disabled comment"),
     RADIO: ("provision", "!radio-mac !remote-cap-name !remote-cap-identity !interface !state !bands !hw-caps"),
     INTERFACE: ("", "!mac-address !radio-mac !radio-name !configuration !current-state !current-channel "
@@ -63,7 +66,7 @@ HINTS = {
     MANAGER: "OpenROS mutual TLS controller. Select one local listen address and interface. "
              "Set certificate=auto to create a local identity. Exchange public certificates out of band before enabling.",
     CAP: "OpenROS CAP. Set certificate=auto and exchange public certificates. Pin a single controller IP and "
-         "certificate. Pair up to four interfaces with a matching list of radio MACs. Allow Provision authorizes AP activation. "
+         "certificate. With the address 127.0.0.1 the controller of this router is used, and no certificate is needed. Pair up to four interfaces with a matching list of radio MACs. Allow Provision authorizes AP activation. "
          "Bridge must match the controller datapath exactly. The assignment expires after 90 seconds offline.",
     REMOTE: "Enroll each CAP by identity, radio MAC and public certificate. Enable the peer and a matching "
             "provisioning rule separately. Provision requests a fresh application at the next poll.",
@@ -103,7 +106,7 @@ DEFAULTS = {
     CAP: {"enabled": False, "identity": "cap", "port": 15246, "certificate": "", "peer-certificate": "",
           "capsman-addresses": "", "interfaces": "", "radio-mac": "", "allow-provision": False, "bridge": ""},
     REMOTE: {"disabled": True},
-    RULE: {"disabled": True, "action": "create-enabled", "master-configuration": ""},
+    RULE: {"disabled": True, "radio-mac": "00:00:00:00:00:00", "action": "create-enabled", "master-configuration": ""},
 }
 CERTS, RUN = Path("/etc/openros/certs"), Path("/run/openros-capsman")
 AGENT = Path(__file__).with_name("openros_capsman_agent.py")
@@ -261,9 +264,49 @@ def matching_rule(tables, peer, source, cn, bands, hardware=()):
     return None
 
 
+def own_controller(tables):
+    """Whether the CAP of this router reports to the controller of this router."""
+    cap, manager = tables[CAP][0], tables[MANAGER][0]
+    if not (cap["enabled"] and manager["enabled"] and cap["capsman-addresses"]):
+        return False
+    address = ipaddress.ip_address(cap["capsman-addresses"])
+    return address.is_loopback or address == ipaddress.ip_address(manager["listen-address"])
+
+
+def _pair(tables, previous, _):
+    """The CAP and the controller of one router are in the same hands. Each gets the certificate of the other, and the
+    radios leave the list of CAPs when CAP is turned off."""
+    cap, manager = tables[CAP][0], tables[MANAGER][0]
+    if cap["enabled"] and manager["enabled"] and not cap["capsman-addresses"]:
+        cap["capsman-addresses"] = "127.0.0.1"
+    if own_controller(previous):
+        public = _local(CAP, previous[CAP][0])[0]
+        tables[REMOTE] = [r for r in tables[REMOTE] if r["peer-certificate"] != public]
+    if own_controller(tables):
+        cap["certificate"] = cap["certificate"] or _generate(CAP)
+        if cap["identity"] == DEFAULTS[CAP]["identity"]:
+            cap["identity"] = provider.label(re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:63])
+        cap.update({"peer-certificate": _local(MANAGER, manager)[0], "allow-provision": True})
+        public, known = _local(CAP, cap)[0], {r["radio-mac"] for r in tables[REMOTE]}
+        tables[REMOTE].extend({".id": "*" + secrets.token_hex(4).upper(), "disabled": False, "identity": cap["identity"],
+                               "radio-mac": address, "peer-certificate": public}
+                              for address in _items(cap["radio-mac"], 4) if address not in known)
+
+
+@contextmanager
+def renaming(old, new):
+    """The rules follow a configuration to its new name."""
+    with provider.locked("capsman"):
+        yield
+        data = DB.load()
+        rules = [rule for rule in data[RULE] if rule["master-configuration"] == old]
+        if rules:
+            for rule in rules:
+                rule["master-configuration"] = new
+            storage._write(DB.path, (json.dumps({"schema": 1, "tables": data}, sort_keys=True) + "\n").encode())
+
+
 def _validate(tables):
-    if tables[CAP][0]["enabled"] and tables[MANAGER][0]["enabled"]:
-        raise ValueError("Choose CAP or controller mode on this router")
     for role, key in ((CAP, "capsman-addresses"), (MANAGER, "listen-address")):
         row = tables[role][0]
         number(row["port"], 1024, 65535)
@@ -272,7 +315,7 @@ def _validate(tables):
             provider.label(row["certificate"])
         if row[key] or row["enabled"]:
             address = ipaddress.ip_address(row[key])
-            if (address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local
+            if (address.is_unspecified or address.is_loopback and role != CAP or address.is_multicast or address.is_link_local
                     or "%" in row[key] or getattr(address, "ipv4_mapped", None)):
                 raise ValueError("Use one unicast management address")
         if role == MANAGER and (row["interfaces"] or row["enabled"]):
@@ -383,7 +426,9 @@ def read(path):
     if path in routeros.SCHEMAS:
         return routeros.read(path)
     if path == wifi.RADIO:
-        return [*wifi.read(path), *read(RADIO)]
+        rows = wifi.read(path)
+        local = {row["radio-mac"] for row in rows}
+        return [*rows, *(row for row in read(RADIO) if row["radio-mac"] not in local)]
     if path == BINDING:
         return [{k:v for k,v in read(MANAGER)[0].items() if k in (".id","interfaces","listen-address","enabled","status")}]
     if path in PROFILES:
@@ -411,6 +456,8 @@ def read(path):
 
 
 def _prepare(path, attrs):
+    if path == RULE and attrs.get("radio-mac") == "":
+        attrs["radio-mac"] = ANY_RADIO
     if attrs.get("radio-mac"):
         if path == CAP:
             attrs["radio-mac"] = ",".join(mac(value) for value in _items(attrs["radio-mac"], 4))
@@ -423,7 +470,8 @@ def _prepare(path, attrs):
 def _apply(tables, previous):
     for role in (MANAGER, CAP):
         old, current = previous[role][0], tables[role][0]
-        if old["enabled"] and current["enabled"] and old != current:
+        paired = role == CAP and own_controller(tables) and not own_controller(previous)
+        if old["enabled"] and current["enabled"] and old != current and not paired:
             raise ValueError("Disable CAP or manager before changing its connection settings")
         if current["enabled"] and (current != old or role == MANAGER and previous[REMOTE] != tables[REMOTE]):
             try:
@@ -454,8 +502,11 @@ def change(path, verb, attrs):
     if path in routeros.SCHEMAS:
         return routeros.change(path, verb, attrs)
     if path == wifi.RADIO:
-        if verb != "provision" or not any(r[".id"] == attrs.get(".id") for r in read(RADIO)):
-            raise ValueError("Choose an online remote radio")
+        remote, ref = read(RADIO), attrs.get(".id")
+        address = next((r["radio-mac"] for r in wifi.read(path) if r[".id"] == ref), None)
+        attrs = {**attrs, ".id": next((r[".id"] for r in remote if r["radio-mac"] == address), ref)}
+        if verb != "provision" or not any(r[".id"] == attrs[".id"] for r in remote):
+            raise ValueError("Choose a radio that a CAP offers now")
         return change(RADIO,verb,attrs)
     if path == BINDING:
         if verb != "set" or attrs.keys() - {".id","interfaces","listen-address"}:
@@ -463,7 +514,7 @@ def change(path, verb, attrs):
         change(MANAGER,verb,attrs)
         return read(BINDING)[0]
     if path in PROFILES:
-        return wifi.change(PROFILES[path], verb, attrs)
+        return wifi.change(PROFILES[path], verb, attrs, menu="caps-man")
     path = ALIASES.get(path, path)
     if path not in SCHEMAS or verb not in SCHEMAS[path][0].split():
         raise ValueError("Unsupported CAP action")
@@ -478,9 +529,15 @@ def change(path, verb, attrs):
                 raise ValueError("Enable a matching provisioning rule first")
             atomic(RUN / (peer_file(row) + ".revision"), json.dumps({"revision": secrets.token_hex(8)}))
             return {".id": row[".id"], "status": "queued for next poll"}
+    if verb == "move":
+        current = next((r for r in DB.read(RULE) if r[".id"] == attrs.get(".id")), None)
+        if path != RULE or not current or attrs.keys() != {".id", "destination"}:
+            raise ValueError("Select a rule and a destination or end")
+        return DB.change(RULE, "set", {".id": current[".id"], "disabled": current["disabled"]}, apply=_apply,
+                         linked=lambda tables, _, row: wifi._move(tables[RULE], row, attrs["destination"]))
     if path in (CAP, MANAGER) and attrs.get("certificate") == "auto" and DB.read(path)[0]["certificate"]:
         raise ValueError("Detach the current certificate before generating another")
-    result = DB.change(path, verb, attrs, prepare=_prepare, apply=_apply)
+    result = DB.change(path, verb, attrs, prepare=_prepare, apply=_apply, linked=_pair if path in (CAP, MANAGER) else None)
     with provider.locked("capsman"):
         if path == REMOTE and verb != "add":
             for suffix in ("", ".revision"):
@@ -492,6 +549,19 @@ def change(path, verb, attrs):
     if path in (MANAGER, CAP):
         result.update(_info(path, result))
     return result
+
+
+def check(attrs):
+    """Whether a rule with these values can work. Nothing is saved."""
+    with provider.locked("capsman"):
+        tables = DB.load()
+    attrs = dict(attrs)
+    _prepare(RULE, attrs)
+    row = {".id": "*0", **DEFAULTS[RULE], **attrs}
+    _validate({**tables, RULE: [*tables[RULE], row]})
+    if not row["disabled"] and row["action"] != "none" and not any(
+            r["name"] == row["master-configuration"] and not r["disabled"] for r in wifi.read(wifi.CONFIG)):
+        raise ValueError("Choose an enabled master configuration")
 
 
 def boot():

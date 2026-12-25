@@ -1,8 +1,4 @@
 #!/bin/busybox sh
-set -eu
+# Which ports are open, and with which certificate, is decided by /ip service and management.conf.
 [ -x /usr/local/bin/openros-api ] || exit 0
-set -- --http-port "${OPENROS_WEB_PORT:-80}"
-if [ -f /etc/openros/certs/web.crt ] && [ -f /etc/openros/certs/web.key ]; then
-    set -- "$@" --tls-cert /etc/openros/certs/web.crt --tls-key /etc/openros/certs/web.key
-fi
-exec /usr/local/bin/openros-api "$@"
+exec /usr/local/bin/openros-api --managed

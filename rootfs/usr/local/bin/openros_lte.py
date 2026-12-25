@@ -44,7 +44,7 @@ SCHEMAS = {
           "?accept-charges ?accept-roaming-charges !disabled !carrier !ip-type !ipv6-address !ipv6-gateway "
           "!use-peer-dns !negotiated-mtu " + POLICY + " " + STATUS + DETAILS),
     APN: ("add set remove", "*name apn ?use-network-apn ?use-peer-dns ?add-default-route #default-route-distance "
-          "ip-type !ipv6-interface authentication auth-operator user password !password-set !selected !active comment"),
+          "ip-type !ipv6-interface authentication auth-operator user password !password-set !selected !active !?default comment"),
     SETTINGS: ("set", "mode interface apn-profile ?release-missing !available !running !session-state "
                "!selected-profile !registration-status !current-operator !highest-data-class !pin-status "
                "sim-slot !active-sim-slot !sim-slot-status !functionality !current-mtu !sample-age " + POLICY),
@@ -62,7 +62,7 @@ HINTS = {
          "a pinned operator, allow-roaming=yes and fresh accept-roaming-charges=yes. Disable disconnects.",
     APN: "Choose ipv4, ipv6 or ipv4v6. Use a literal APN or use-network-apn=yes for the network default. "
          "Use Peer DNS publishes the negotiated resolvers while connected. Choose a route metric from 1 to 65535. "
-         "PAP, CHAP and MSCHAPv2 require a literal APN, user, password and exact carrier auth-operator. "
+         "PAP, CHAP and MSCHAPv2 require a literal APN, user, password and exact carrier auth-operator before a session starts. "
          "If omitted when creating a profile, auth-operator uses the operator in LTE Settings. "
          "Both operator selections must match the serving network. Connections always require explicit consent.",
     SETTINGS: "Mode off or mbim. Select one dedicated Linux cdc_mbim interface. No other modem manager may use it. "
@@ -92,10 +92,8 @@ def _profile(row):
     name = row.get("apn", "")
     if type(row.get("use-network-apn", False)) is not bool or type(row.get("use-peer-dns", False)) is not bool:
         raise ValueError("Expected yes or no for APN and DNS options")
-    if row.get("use-network-apn"):
-        if name:
-            raise ValueError("Clear the literal APN before selecting the network default")
-    elif (not isinstance(name, str) or len(name) > 100 or any(
+    # With use-network-apn the literal name is kept, and the session asks for the one of the network.
+    if (name or not row.get("use-network-apn")) and (not isinstance(name, str) or len(name) > 100 or any(
             not re.fullmatch("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part) for part in name.split("."))):
         raise ValueError("Specify a literal carrier APN, up to 100 characters")
     if row.get("ip-type", "ipv4") not in ("ipv4", "ipv6", "ipv4v6"):
@@ -103,22 +101,27 @@ def _profile(row):
     auth = row.get("authentication", "none")
     if auth not in ("none", "pap", "chap", "mschapv2"):
         raise ValueError("APN authentication requires none, pap, chap or mschapv2")
-    if auth == "none":
-        if row.get("user") or row.get("password") or row.get("auth-operator"):
-            raise ValueError("Select an authentication method before supplying APN credentials")
-    else:
-        if row.get("use-network-apn") or not name:
-            raise ValueError("Authenticated profiles need a literal carrier APN")
-        if not re.fullmatch(r"[0-9]{5,6}", row.get("auth-operator", "")):
-            raise ValueError("Specify the exact five- or six-digit carrier code for these credentials")
-        for field in ("user", "password"):
-            value = row.get(field, "")
-            if (not isinstance(value, str) or not value.strip() or not value.isprintable()
-                    or len(value.encode("utf-16-le")) > 128):
-                raise ValueError("Supply a user and password of 1–64 printable UTF-16 units")
+    if row.get("auth-operator") and not re.fullmatch(r"[0-9]{5,6}", row["auth-operator"]):
+        raise ValueError("Specify the exact five- or six-digit carrier code for these credentials")
+    for field in ("user", "password"):
+        value = row.get(field, "")
+        if not isinstance(value, str) or value and not value.isprintable() or len(value.encode("utf-16-le")) > 128:
+            raise ValueError("Supply a user and password of 1–64 printable UTF-16 units")
     metric = row["default-route-distance"]
     if type(metric) is not int or not 1 <= metric <= 65535 or type(row["add-default-route"]) is not bool:
         raise ValueError("Select a route metric between 1 and 65535")
+
+
+def _credentials(profile):
+    """What a session with a login needs. A profile may lack it until it is used."""
+    if profile.get("authentication", "none") == "none":
+        return
+    if profile.get("use-network-apn") or not profile.get("apn"):
+        raise ValueError("Authenticated profiles need a literal carrier APN")
+    if not profile.get("auth-operator"):
+        raise ValueError("Specify the exact five- or six-digit carrier code for these credentials")
+    if not (profile.get("user", "").strip() and profile.get("password", "").strip()):
+        raise ValueError("Supply a user and password of 1–64 printable UTF-16 units")
 
 
 def _validate(tables):
@@ -149,7 +152,11 @@ def _validate(tables):
         raise ValueError("A roaming session requires a pinned operator code")
 
 
-DB = provider.Database("lte", SCHEMAS, DEFAULTS, {SETTINGS}, _validate, secrets_map=SECRET_FIELDS)
+# The profile a new router has. Nothing uses it before a modem is selected and a session is started.
+DB = provider.Database("lte", SCHEMAS, DEFAULTS, {SETTINGS}, _validate, secrets_map=SECRET_FIELDS, initial={
+    SETTINGS: [{"apn-profile": "default"}],
+    APN: [{"name": "default", "apn": "internet", "add-default-route": True, "default-route-distance": 2, "ip-type": "ipv4v6",
+           "use-network-apn": True, "use-peer-dns": True}]})
 validate_settings = DB.validate_settings
 
 
@@ -509,6 +516,7 @@ def _disconnect(device, state):
 
 def _connect(device, profile, *, owner=None, roaming_consent=False):
     _profile(profile)
+    _credentials(profile)
     if ACTIVE.exists():
         raise ValueError("Disconnect the current OpenROS cellular session first")
     dev = device["name"]
@@ -517,7 +525,8 @@ def _connect(device, profile, *, owner=None, roaming_consent=False):
         raise ValueError("Select this modem under LTE Settings first")
     if PEER_DNS.exists() or PEER_DNS.is_symlink():
         raise ValueError("Release the previous cellular DNS record before connecting")
-    state = {"interface": dev, "token": device["token"], "apn": profile.get("apn", ""), "profile": profile.get("name", ""),
+    state = {"interface": dev, "token": device["token"], "apn": "" if profile.get("use-network-apn") else profile.get("apn", ""),
+             "profile": profile.get("name", ""),
              "ip-type": profile.get("ip-type", "ipv4"), "use-peer-dns": profile.get("use-peer-dns", False),
              "mtu": settings.get("mtu", 0),
              "up": _unused(dev), "default": profile["add-default-route"], "metric": profile["default-route-distance"]}
@@ -609,7 +618,7 @@ def _read(path):
                     _devices().get(state["interface"], {}).get("token") == state["token"])
         return [{"ip-type": "ipv4", "use-peer-dns": False, "use-network-apn": False,
                  "authentication": "none", **DB.public(APN, r), "password-set": bool(r.get("password")),
-                 "selected": settings["apn-profile"] == r["name"],
+                 "selected": settings["apn-profile"] == r["name"], "default": r["name"] == "default",
                  "active": live and state.get("profile") == r["name"],
                  "ipv6-interface": state["interface"] if live and state.get("profile") == r["name"]
                  and state.get("ipv6-address") else ""} for r in tables[APN]]
@@ -723,22 +732,17 @@ def change(path, verb, attrs):
                 return _read(path)[0]
             if ACTIVE.exists():
                 raise ValueError("Disconnect the active session before changing APN or modem selection")
-            if path == APN and verb in ("add", "set") and attrs.get("use-network-apn") is True:
-                if attrs.get("apn"):
-                    raise ValueError("Select either a literal APN or the carrier default")
-                attrs["apn"] = ""
+            if path == APN and verb == "remove" and any(r[".id"] == attrs.get(".id") and r["name"] == "default" for r in DB.load()[APN]):
+                raise ValueError("The default profile cannot be removed")
             if path == SETTINGS and attrs.get("operator") == "none":
                 attrs["operator"] = ""
             if path == SETTINGS and attrs.get("apn-profile") == "none":
                 attrs["apn-profile"] = ""
-            if path == APN and verb == "set" and attrs.get("authentication") == "none":
-                if attrs.get("user") or attrs.get("password") or attrs.get("auth-operator"):
-                    raise ValueError("Clear the credentials when selecting authentication=none")
-                attrs.update(user="", password="", **{"auth-operator": ""})
 
             def bind_operator(tables, previous, row):
                 if (path == APN and verb in ("add", "set") and row.get("authentication", "none") != "none"
                         and not row.get("auth-operator") and "auth-operator" not in attrs):
+                    # The operator the credentials go to is the one of the settings, if there is one.
                     row["auth-operator"] = tables[SETTINGS][0].get("operator", "")
 
             def protect(tables, previous):

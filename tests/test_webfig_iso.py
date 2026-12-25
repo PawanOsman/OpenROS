@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import os
 import pwd
+import re
 import secrets
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ import sys
 
 from test_iso import Guest, default_iso, passed
 
-BASE = "http://127.0.0.1:18472"
+BASE = "https://127.0.0.1:18472"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -30,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def boot(iso):
     args = ["qemu-system-x86_64", "-machine", "pc,accel=kvm:tcg", "-cpu", "max",
             "-m", "1024", "-smp", "2", "-boot", "order=d", "-cdrom", str(iso.resolve()),
-            "-nic", "user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:18472-:8082",
+            "-nic", "user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:18472-:8443",
             "-display", "none", "-monitor", "none", "-serial", "stdio"]
     opts = {}
     with tempfile.TemporaryDirectory() as work:
@@ -70,127 +71,151 @@ def overlay(guest):
 
 
 def smoke(guest, args):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
     password = secrets.token_urlsafe(24)
     guest.check("set disposable password", "printf '%s\\n' " + password + " | openros password --stdin")
+    # Windows with credentials and the terminal are served over TLS only.
+    guest.check("disposable certificate",
+                "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=openros-test "
+                "-keyout /run/web.key -out /run/web.crt 2>/dev/null; test -s /run/web.crt")
     guest.check("start isolated web service",
-                "openros-api --listen 0.0.0.0 --allow-insecure-lan --http-port 8082 "
+                "openros-api --listen 0.0.0.0 --tls-port 8443 --tls-cert /run/web.crt --tls-key /run/web.key "
                 "</dev/null >/run/browser.log 2>&1 & sleep 1; kill -0 $!")
     with sync_playwright() as pw:
         program = shutil.which("google-chrome") or shutil.which("chromium")
         browser = pw.chromium.launch(executable_path=program, headless=True)
         try:
-            context = browser.new_context(http_credentials={"username": "root", "password": password, "origin": BASE},
-                                          viewport={"width": 1400, "height": 900})
+            # The certificate was made a moment ago in this machine, which only this test can reach.
+            context = browser.new_context(ignore_https_errors=True, viewport={"width": 1400, "height": 900})
             page = context.new_page()
             errors = []
             page.on("pageerror", lambda e: errors.append(type(e).__name__))
             page.set_default_timeout(18000)
             response = page.goto(BASE + "/webfig/")
             assert response.status == 200 and "nonce-" in response.headers["content-security-policy"]
-            page.wait_for_selector(".card strong")
-            page.wait_for_selector("#content tbody tr")
-            page.wait_for_selector("#status.live")
-            assert page.locator("#content canvas").count() == 1
-            if args.screenshot:
-                # Keep the live overview open while the second tab exercises
-                # configuration. This captures real counters during navigation.
-                overview = page
-                page = overview.context.new_page()
-                page.set_default_timeout(18000)
-                page.on("pageerror", lambda e: errors.append(type(e).__name__))
-                page.goto(BASE + "/webfig/")
-                page.wait_for_selector("#status.live")
-            paths = page.locator("nav a").evaluate_all("els=>els.map(a=>a.hash.slice(1))")
-            assert len(paths) == len(set(paths)) >= 27
-            passed("Authenticated dashboard, live counters and CSP")
+            page.get_by_label("Password").fill("not-" + password)
+            page.get_by_role("button", name="Login").click()
+            page.locator("#problem").wait_for()
+            page.get_by_label("Password").fill(password)
+            page.get_by_role("button", name="Login").click()
+            page.locator("#nav a").first.wait_for()
+            cookie, = context.cookies()
+            assert cookie["httpOnly"] and cookie["secure"] and cookie["sameSite"] == "Strict"
+            view = page.locator("#view")
+            expect(view.locator("tbody tr").first).to_be_visible()
+            assert page.evaluate("Object.keys(localStorage).every(k=>k.startsWith('openros-'))")
+            passed("Sign-in, protected session cookie and CSP")
 
-            def visit(path):
-                page.locator('nav a[href="#' + path + '"]').click()
-                page.locator('nav a[aria-current][href="#' + path + '"]').wait_for()
-                page.wait_for_function("()=>document.querySelector('#content .panel') || "
-                                       "!document.getElementById('notice').hidden")
-                assert page.locator("#notice").is_hidden(), path
+            def visit(window, group=None, tab=None):
+                address = (group + ":" if group else "") + window + ("." + tab if tab else "")
+                page.evaluate("h=>{location.hash=h}", "#" + address.replace(" ", "_"))
+                expect(page.locator("#head")).to_contain_text(tab or window)
+                view.locator("table, .form").first.wait_for()
+                assert view.locator(".problem:visible").count() == 0, window
 
-            for path in paths[1:]:
-                visit(path)
-            assert not errors
-            passed(f"{len(paths)} web pages loaded")
-
-            def action(label, **values):
-                page.get_by_role("button", name=label, exact=True).first.click()
-                form = page.locator("#record")
+            def fill(**values):
                 for name, value in values.items():
-                    field = form.locator('[name="' + name + '"]')
+                    field = view.get_by_label(name.replace("_", " "), exact=True).first
                     if field.evaluate("e=>e.tagName === 'SELECT'"):
-                        field.select_option(value)
+                        field.select_option(label=value)
+                    elif isinstance(value, bool):
+                        field.set_checked(value)
                     else:
                         field.fill(value)
-                form.locator("#submit").click()
-                page.wait_for_function("()=>!document.querySelector('#problem').hidden || "
-                                       "(document.querySelector('#notice.success:not([hidden])') && !document.querySelector('#editor').open)")
-                assert page.locator("#problem").is_hidden(), label
 
-            visit("system/identity")
-            action("Edit", name="browser-lab")
-            guest.check("identity persisted", "hostname", pattern="^browser-lab$")
-            visit("interface/bridge")
-            action("+ Add", name="browserbr")
-            visit("interface/vlan")
-            action("+ Add", name="browservlan", interface="browserbr", **{"vlan-id":"42"})
-            action("Remove")
-            visit("ipv6/address")
-            action("+ Add", interface="browserbr", address="2001:db8::1/64")
-            page.locator("#filter").fill("2001:db8::1")
-            action("Remove")
-            visit("ipv6/route")
-            action("+ Add", interface="browserbr", **{"dst-address":"2001:db8:1234::/64"})
-            page.locator("#filter").fill("2001:db8:1234")
-            action("Remove")
-            passed("Bridge, VLAN, IPv6 address and route")
-            visit("ip/pool")
-            action("+ Add", name="browserpool", ranges="192.0.2.10-192.0.2.29")
-            page.locator("#filter").fill("browserpool")
-            assert page.locator("tbody tr").count() == 1
-            visit("ip/dhcp-server/network")
-            action("+ Add", address="192.0.2.0/24", gateway="192.0.2.1")
-            action("Edit", dns="192.0.2.53")
-            action("Remove")
-            visit("ip/dhcp-server")
-            action("+ Add", name="browserdhcp", interface="browserbr", disabled="true",
-                   **{"address-pool":"browserpool"})
-            action("Remove")
-            visit("ip/pool")
-            action("Remove")
-            visit("interface/bridge")
-            action("Remove")
-            passed("Identity, filtering, DHCP networks, server and pool lifecycle")
-            visit("interface/wireguard")
-            action("+ Add", name="browserwg", **{"listen-port": "51828"})
-            assert "private-key" not in page.locator("#results").inner_text()
-            action("Remove")
-            visit("system/script")
-            action("+ Add", name="browserjob", source=':local x "web"\n:put ($x . " smoke")', policy="read")
-            action("Run")
-            assert "web smoke" in page.locator("#notice").inner_text()
-            action("Edit", source=':put "updated"', policy="read,write")
-            action("Run")
-            assert "updated" in page.locator("#notice").inner_text()
-            visit("system/scheduler")
-            action("+ Add", name="browserclock", interval="1h", disabled="true", policy="read", **{"on-event":"browserjob"})
-            action("Remove")
-            visit("system/script")
-            action("Remove")
-            passed("WireGuard, script editing, run output and scheduler lifecycle")
-            page.set_viewport_size({"width": 390, "height": 820})
-            page.locator("#menu").click()
-            visit("ip/address")
-            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+            def row(text):
+                return view.locator("tbody tr:not(.note)").filter(has_text=text)
+
+            def add(text, **values):
+                view.get_by_role("button", name="New", exact=True).click()
+                fill(**values)
+                view.get_by_role("button", name="OK", exact=True).click()
+                expect(row(text)).to_be_visible()
+
+            def remove(text):
+                row(text).locator(".pick input").check()
+                view.get_by_role("button", name="Remove", exact=True).click()
+                expect(row(text)).to_have_count(0)
+
+            names = page.evaluate("Model.windows.filter(w=>!w.nonpublic).flatMap(w=>Model.tabs(w)"
+                                  ".filter(t=>!['termopen','alias'].includes(t.type)).map(t=>App.address(w,t)))")
+            assert len(names) == len(set(names)) > 300
+            for address in names[::12]:
+                page.evaluate("h=>{location.hash=h}", address)
+                page.wait_for_function("()=>App.view && (App.view.form || App.view.grid && App.view.grid.at || "
+                                       "App.view.banner && !App.view.banner.hidden)")
             assert not errors
-            passed("Mobile navigation and no JavaScript errors")
+            passed(f"{len(names)} tabs described, every twelfth opened")
+
+            visit("Identity", "System")
+            fill(Identity="browser-lab")
+            view.get_by_role("button", name="Apply", exact=True).click()
+            expect(page.locator("#identity")).to_have_text("browser-lab")
+            guest.check("identity persisted", "hostname", pattern="^browser-lab$")
+            visit("Bridge", tab="Bridge")
+            add("browserbr", Name="browserbr")
+            visit("Addresses", "IP")
+            add("192.0.2.1/24", Address="192.0.2.1/24", Interface="browserbr", Comment="browser note")
+            expect(row("192.0.2.1/24")).to_contain_text("browser note")
+            row("192.0.2.1/24").locator(".pick input").check()
+            view.get_by_role("button", name="Disable", exact=True).click()
+            expect(row("192.0.2.1/24")).to_have_class(re.compile(r"\boff\b"))
+            row("192.0.2.1/24").locator("button.open").click()
+            fill(Address="192.0.2.2/25")
+            view.get_by_role("button", name="OK", exact=True).click()
+            expect(row("192.0.2.2/25")).to_be_visible()
+            view.get_by_role("switch", name="Filter").click()
+            view.get_by_label("Column", exact=True).select_option(label="Address")
+            view.get_by_label("Value", exact=True).fill("192.0.2.2/25")
+            expect(view.locator("tbody tr[data-id]")).to_have_count(1)
+            view.get_by_role("switch", name="Filter").click()
+            remove("192.0.2.2/25")
+            page.locator("#undo").click()
+            expect(row("192.0.2.2/25")).to_be_visible()
+            page.locator("#redo").click()
+            expect(row("192.0.2.2/25")).to_have_count(0)
+            passed("Identity, bridge, and an address added, disabled, edited, found, removed and brought back")
+
+            page.locator("#safe").click()
+            expect(page.locator("#safe")).to_have_attribute("aria-checked", "true")
+            visit("Bridge", tab="Bridge")
+            add("browsersafe", Name="browsersafe")
+            page.locator("#safe").click()
+            page.locator("dialog[open]").get_by_role("button", name="Undo changes").click()
+            expect(row("browsersafe")).to_have_count(0)
+            remove("browserbr")
+            passed("Safe Mode takes a change back")
+
+            visit("Ping", "Tools")
+            fill(Ping_To="127.0.0.1", Packet_Count="2")
+            view.get_by_role("button", name="Start", exact=True).click()
+            expect(view.get_by_text("Finished", exact=True)).to_be_visible()
+            page.evaluate("()=>{location.hash='#Terminal'}")
+            screen = view.locator(".screen")
+            expect(screen).to_contain_text("/>")
+            view.locator(".terminal").click()
+            page.keyboard.type(":put (40 + 2)")
+            page.keyboard.press("Enter")
+            expect(screen).to_contain_text("\n42")
+            passed("A command with an end, and the terminal")
+
+            page.set_viewport_size({"width": 390, "height": 820})
+            page.get_by_role("button", name="Menu", exact=True).click()
+            page.locator("#nav").get_by_role("button", name="Search").click()
+            page.get_by_label("Search configuration").fill("Addresses")
+            page.locator("dialog.finder a").filter(has_text="Addresses").first.click()
+            view.locator("tbody tr").first.wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
             if args.screenshot:
-                overview.wait_for_function("()=>!document.querySelector('.legend').textContent.includes('Sampling')")
-                overview.screenshot(path=str(args.screenshot))
+                page.set_viewport_size({"width": 1400, "height": 900})
+                visit("Interfaces")
+                page.wait_for_timeout(3000)
+                page.screenshot(path=str(args.screenshot))
+            page.get_by_role("button", name="More", exact=True).click()
+            page.get_by_role("button", name="Logout").click()
+            page.get_by_label("Password").wait_for()
+            assert not context.cookies() and not errors
+            passed("Mobile navigation, sign-out and no JavaScript errors")
         finally:
             browser.close()
 

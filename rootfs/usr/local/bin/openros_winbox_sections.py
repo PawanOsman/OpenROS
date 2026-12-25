@@ -8,7 +8,6 @@ Unimplemented providers return an explanatory read-only object. Configuration
 drafts have their own storage and never run a command supplied by a client.
 """
 import json
-import socket
 from functools import lru_cache
 
 import openros_sections as sections
@@ -17,8 +16,7 @@ from openros_winbox_codec import M2, T_STRING as S, T_DWORD as U, T_BOOL as B, T
 PREFIX = "section/"
 DISABLED, COMMENT, DYNAMIC, NAME = 0xfe000a, 0xfe0009, 0xfe0007, 0xfe0010
 ADD, SET, REMOVE, ITEM_SET = 0xfe0005, 0xfe0003, 0xfe0006, 0xfe000e
-# Existing object bindings are retained for their strongly typed fields, status
-# bar dependencies and saved WinBox workspaces.
+# Menus that only their own windows show.
 TYPED = {
     "interface", "ip/address", "ip/route", "ip/dns", "ip/pool", "ip/service", "ip/neighbor",
     "ip/firewall/filter", "ip/firewall/nat", "ip/firewall/address-list",
@@ -82,10 +80,9 @@ OPS = {
     "disk/check-file-system": {0x8135:"verify"},
     "disk/repair-file-system": {0x8135:"verify"},
     "disk/copy": {0x8135:"verify"},
-    "ip/proxy": {0x812a: "clear-cache", 0x812f: "reset-html"},
-    "ip/proxy/access": {0x8106: "reset-counters", 0x812c: "reset-all-counters"},
-    "ip/proxy/cache": {0x8106: "reset-counters", 0x812c: "reset-all-counters"},
-    "ip/proxy/direct": {0x8106: "reset-counters", 0x812c: "reset-all-counters"},
+    **{"ip/proxy" + kind: {0x812a: "clear-cache", 0x812f: "reset-html"} for kind in ("", "-https")},
+    **{f"ip/proxy{kind}/{part}": {0x8106: "reset-counters", 0x812c: verb} for part in ("access", "cache", "direct")
+       for kind, verb in (("", "reset-counters-all"), ("-https", "reset-all-counters"))},
     "system/figman/generate-id": {0x8120: "generate-id", 0x8135: "verify"},
     "system/figman/connect": {0x8104: "refresh"},
     "system/figman/peer": {0x8135: "verify", 0x8106: "reset-counters"},
@@ -185,19 +182,12 @@ JOB_FIELDS = {
 }
 
 
-def interface_actions():
-    actions = sections.registry().get("interface/ethernet", {}).get("actions", ())
-    result = {cmd: op for cmd, op in OPS["interface/ethernet"].items() if op in actions}
-    if "reset-counters" in actions:
-        result[10] = "reset-counters"
-    return result
-
-
 def _references(target, cache):
     """Index one response only. Duplicate names or object IDs are ambiguous."""
     if target not in cache:
         if target == "interface":
-            pairs = socket.if_nameindex()
+            from openros_winbox_forms import interfaces
+            pairs = [(number, name) for name, number in interfaces().items()]
         else:
             from openros_management import rows_for
             from openros_winbox_objects import number
@@ -215,17 +205,15 @@ def _references(target, cache):
 def paths():
     # Prefer public object tables only for live providers. Keep transfer,
     # terminal, typed and legacy client handlers separate from generated ones.
-    from openros_winbox_dhcp import PATHS as dhcp
-    from openros_winbox_links import PATHS as links
-    from openros_winbox_jobs import PATHS as jobs
-    from openros_winbox_network import PATHS as network
-    used = {*dhcp, *links, *jobs, *network, *FIXED.values(), (2, 2), (48, 5),
-            (20, 0), (20, 1), (44, 21), (20, 3), (20, 5), (20, 35),
-            (24, 0), (24, 1), (24, 2), (13, 1), (24, 24), (14, 2), (68, 1), (10, 1), (3, 4),
-            *((24, slot) for slot in range(33, 44))}
+    import openros_winbox_forms as forms
+    typed = forms.bound()
+    used = {*forms.tables(), *FIXED.values(), (2, 2), (48, 5), *((24, slot) for slot in range(33, 44))}
     result = {}
     for idx, (key, page) in enumerate(sections.registry().items(), 1):
         if key in TYPED or key in SPECIAL:
+            continue
+        if key in typed:
+            result[key] = typed[key]
             continue
         address = tuple(page.get("_wire", ([], {}))[0])
         if key in FIXED:
@@ -239,7 +227,8 @@ def paths():
 
 
 def tables():
-    return {wire: PREFIX + base for base, wire in paths().items()}
+    import openros_winbox_forms as forms
+    return {wire: PREFIX + base for base, wire in paths().items() if base not in forms.bound()}
 
 
 def singles():
@@ -308,7 +297,7 @@ def commands(path):
             if verb in p["actions"] and verb not in result.values():
                 result[cmd] = verb
     if "move" in p["actions"]:
-        result[0xfe0009] = "move"
+        result[0xfe0007] = "move"
     for verb, cmd in (("add", ADD), ("set", ITEM_SET if p["single"] else SET), ("remove", REMOVE)):
         if path == "certificate/otp" and verb == "add":
             # WinBox table-add replies carry only the ID, never the one-use URL.
@@ -353,7 +342,8 @@ def _child(p):
                 "ip/port-mapping", "ip/route/routes", "ipv6/nd/settings",
                 "tool/bandwidth-server/session", "tool/apptraffic/applications", "tool/apptraffic/categories",
                 "iot/lora/traffic", "iot/wiliot/mqtt-traffic", "iot/wiliot/bluetooth-traffic",
-                "ip/proxy/connections", "ip/proxy/cache-contents", "user-manager/session", "certificate/scep-request"):
+                "ip/proxy/connections", "ip/proxy/cache-contents", "ip/proxy-https/connections", "ip/proxy-https/cache-contents",
+                "user-manager/session", "certificate/scep-request"):
         child["autorefresh"] = 5000
     pane = ""
     pane_for = {key:name for name, keys in p["panes"].items() for key in keys}
@@ -402,37 +392,27 @@ def _child(p):
     return child
 
 
-def windows(existing):
-    from openros_winbox_objects import TABLES
-    typed = {TABLES.get(tuple(c.get("path", []))): c for entry in existing for c in entry["c"]}
-    by_name = {entry["name"]:entry for entry in existing}
-    groups = {}
+def windows():
+    import openros_winbox_forms as forms
+    from openros_winbox_shell_menu import arrange
+    ready, groups = set(), {}
+    for window in forms.windows():
+        if window.get("_internal"):
+            continue
+        key = window.get("group", ""), window["name"]
+        ready.add(key)
+        # Two windows of one name are for different hardware.
+        groups[*key, str(window.get("pred", ""))] = window
     for p in sections.sections("winbox"):
         if p.get("hiddenInMenu"):
             continue
         path = p["path"]
         if not p["actions"] and p["status"] == "unavailable" and p["hint"].startswith("Package inactive"):
             continue
-        if path == "terminal":
-            groups["", "New Terminal"] = by_name["New Terminal"]
-            continue
-        if path == "tool/telnet":
-            # RouterOS opens its terminal through a helper window. Retain the
-            # local target only and keep remote client types unavailable.
-            groups["Tools", "Console"] = by_name["Console"]
-            continue
         key = p["group"], p["menu"]
-        if path in TYPED:
-            original = typed.get(path)
-            if original is None:
-                continue
-            child = dict(original, title=p["tab"])
-            if path == "interface":
-                child["c"] = [*child["c"], *(
-                    {"name": sections.caption(verb), "type": "doit", "cmd": cmd, "nonglobal": 1}
-                    for cmd, verb in interface_actions().items() if cmd != 1001)]
-        else:
-            child = _child(p)
+        if key in ready or path in TYPED or path in ("terminal", "tool/telnet"):
+            continue
+        child = _child(p)
         target = groups.setdefault(key, {"name": p["menu"], "title": p["menu"], "c": [], "prio": p["priority"]})
         if p["group"]:
             target.update(group=p["group"], groupIcon=p["icon"])
@@ -441,7 +421,7 @@ def windows(existing):
         # The same printed tab can represent multiple hardware variants.
         if not any(c.get("title") == child.get("title") for c in target["c"]):
             target["c"].append(child)
-    return list(groups.values())
+    return forms.public(arrange(groups.values()))
 
 
 def _wire_value(t, value):

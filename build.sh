@@ -195,7 +195,8 @@ else
                CONFIG_NET_SCH_HFSC CONFIG_NET_CLS_U32 CONFIG_BPF_JIT \
                CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_MAC80211_MESH \
                CONFIG_CGROUP_BPF CONFIG_NET_VRF CONFIG_INET_ESP CONFIG_NFT_FLOW_OFFLOAD \
-               CONFIG_OPENVSWITCH CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_EXT4_FS; do
+               CONFIG_OPENVSWITCH CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_EXT4_FS \
+               CONFIG_ZRAM CONFIG_ZRAM_BACKEND_ZSTD CONFIG_LRU_GEN; do
         grep -q "^${opt}=y" "$KSRC/.config" || die "$opt was not enabled in the kernel config"
     done
     grep -q "^CONFIG_MODULES=y" "$KSRC/.config" && die "modules should be disabled for the single-image kernel"
@@ -297,7 +298,7 @@ copy_overlay() {
         case "$rel" in
             usr/share/openros/skins/*|*/__pycache__/*|*.pyc|etc/openros/setup.d/10-default-password) continue ;;
             sbin/init) continue ;; # installed after removing the systemd symlink
-            etc/openros/rc.boot|etc/openros/services.d/*|etc/openros/setup.d/*|etc/openros/udhcpc.script|bin/*|usr/local/bin/openros|usr/local/bin/openros-*) mode=0755 ;;
+            etc/openros/rc.boot|etc/openros/supervise|etc/openros/services.d/*|etc/openros/setup.d/*|etc/openros/udhcpc.script|bin/*|sbin/bridge-stp|usr/local/bin/openros|usr/local/bin/openros-*) mode=0755 ;;
             *) mode=0644 ;;
         esac
         install -D -m "$mode" "$entry" "$dst/$rel"
@@ -452,6 +453,9 @@ fi
 if grep -Eq '^[[:space:]]*(ipv6 (pim|mld)|router pim6)([[:space:]]|$)' /etc/frr/frr.conf 2>/dev/null; then
     pim6d=yes
 fi
+if grep -Eq '^[[:space:]]*(ip router isis|ipv6 router isis|router isis)([[:space:]]|$)' /etc/frr/frr.conf 2>/dev/null; then
+    isisd=yes
+fi
 EOF
     sed -i -E '/^bgpd_options=.*-M rpki/! s/^(bgpd_options="[^"]*)"/\1 -M rpki"/' "$ROOT_STAGE/etc/frr/daemons"
     # FRR is opt-in. Only its local control sockets are configured by default.
@@ -482,10 +486,7 @@ mkdir -p "$ROOT_STAGE/etc/openros/services.d" "$ROOT_STAGE/etc/openros/profile.d
 [ -x "$ROOT_STAGE/bin/busybox" ] || { cp "$BUSYBOX" "$ROOT_STAGE/bin/busybox"; chmod 0755 "$ROOT_STAGE/bin/busybox"; }
 for f in "$ROOT_STAGE"/etc/openros/rc.boot "$ROOT_STAGE"/etc/openros/services.d/* \
          "$ROOT_STAGE"/sbin/init "$ROOT_STAGE"/sbin/sh "$ROOT_STAGE"/bin/openros-console \
-         "$ROOT_STAGE"/usr/local/bin/openros "$ROOT_STAGE"/usr/local/bin/openros-api \
-         "$ROOT_STAGE"/usr/local/bin/openros-console "$ROOT_STAGE"/usr/local/bin/openros-rosapi \
-         "$ROOT_STAGE"/usr/local/bin/openros-mndp "$ROOT_STAGE"/usr/local/bin/openros-winbox \
-         "$ROOT_STAGE"/usr/local/bin/openros-lease-event; do
+         "$ROOT_STAGE"/usr/local/bin/openros "$ROOT_STAGE"/usr/local/bin/openros-*; do
     [ -e "$f" ] && chmod 0755 "$f"
 done
 printf '%s (%s) x86_64\n' "$OPENROS_VERSION" "$OPENROS_CODENAME" > "$ROOT_STAGE/etc/openros/version"
@@ -493,11 +494,28 @@ printf '%s %s (%s)\n' "$OPENROS_NAME" "$OPENROS_VERSION" "$OPENROS_CODENAME" > "
 install -m 0644 "$HERE/LICENSE" "$ROOT_STAGE/etc/openros/LICENSE"
 install -m 0644 "$HERE/config/features.conf" "$ROOT_STAGE/etc/openros/features"
 cp "$ROOT_STAGE/etc/openros/version" "$ROOT_STAGE/www/openros/version"
+# The older names of the time zones, such as Asia/Calcutta. The zone data knows them, Debian ships their files apart.
+ZONES="$ROOT_STAGE/usr/share/zoneinfo"
+if [ -f "$ZONES/tzdata.zi" ]; then
+    while read -r _ target name; do
+        if [ -f "$ZONES/$target" ] && [ ! -e "$ZONES/$name" ]; then
+            mkdir -p "$(dirname "$ZONES/$name")"
+            ln -sr "$ZONES/$target" "$ZONES/$name"
+        fi
+    done < <(grep '^L ' "$ZONES/tzdata.zi")
+fi
 if [ "$ROOTFS_MINIMAL" != "1" ]; then
     # Capture what this image actually contains, including dependencies.
     # Never query host dpkg or use a network package feed on the running router.
     chroot "$ROOT_STAGE" /usr/bin/python3 -B - "$OPENROS_VERSION" "$KERNEL_VERSION" \
         < "$HERE/tools/package-index.py"
+fi
+
+if [ "$ROOTFS_MINIMAL" != "1" ]; then
+    # Every console line starts Python. Compiled modules make that several times faster. The hash of the source is
+    # checked, so a module that was changed on the router is still the one that runs.
+    PYTHONHASHSEED=0 chroot "$ROOT_STAGE" /usr/bin/python3 -m compileall -q --invalidation-mode checked-hash \
+        /usr/local/bin || die "a Python module does not compile"
 fi
 
 if find "$ROOT_STAGE" -xdev \( -type f -perm -0002 -o -type d -perm -0002 ! -perm -1000 \) -print -quit | grep -q .; then

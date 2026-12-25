@@ -7,11 +7,13 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
 SPOOL = Path("/run/openros-lease-events")
 METADATA = Path("/run/openros-lease-state")
+FOLLOWED = Path("/run/openros-dhcp/followed")
 
 
 def observe(data):
@@ -78,6 +80,11 @@ def relay():
             observe(data)
         except (OSError, ValueError):
             pass
+    if FOLLOWED.exists():
+        # Something else on the router follows the leases. It reads the lease file, and nothing of this event.
+        subprocess.Popen(["/usr/bin/python3", "-E", "/usr/local/bin/openros_dhcp.py", "--carry"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
     if data["op"] == "old":
         return
     SPOOL.mkdir(mode=0o700,exist_ok=True)

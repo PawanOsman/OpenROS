@@ -1,0 +1,265 @@
+{
+  "system/console": {
+    "order": ["port", "channel", "vcno", "term"]
+  },
+  "system/resource/irq": {
+    "forms": {
+      "count": "grouped"
+    },
+    "order": ["irq", "users", "cpu", "active-cpu"],
+    "columns": ["irq", "users", "cpu", "active-cpu", "count"]
+  },
+  "system/clock": {
+    "reads": {"gmt-offset": "num", "time": "time"},
+    "defaults": {
+      "time-zone-autodetect": "false"
+    }
+  },
+  "system/leds": {
+    "heads": "number",
+    "factory": {},
+    "flags": [
+      [1, "*:default", "X:disabled"]
+    ],
+    "columns": ["interface", "leds", "type"],
+    "order": ["interface", "leds", "type", "modem-signal-threshold", "color"]
+  },
+  "system/license": {
+    "readonly": {
+      "software": "raw",
+      "license": "raw",
+      "status": "raw"
+    },
+    "order": ["software", "license", "status"]
+  },
+  "system/ntp/client": {
+    "readonly": {
+      "synced-server": "raw",
+      "synced-stratum": "num",
+      "system-offset": "raw"
+    },
+    "order": ["enabled", "mode", "servers", "vrf", "freq-drift", "status", "synced-server", "synced-stratum", "system-offset"]
+  },
+  "system/ntp/client/servers": {
+    "defaults": {
+      "auth-key": "none"
+    }
+  },
+  "disk": {
+    "name": "slot",
+    "style": "brief",
+    "kinds": {
+      "type": "raw",
+      "parent": "raw",
+      "raid-type": "raw",
+      "raid-max-component-size": "raw",
+      "raid-chunk-size": "raw",
+      "raid-master": "raw",
+      "raid-role": "raw",
+      "media-interface": "raw",
+      "nfs-address": "raw",
+      "iscsi-address": "raw",
+      "nvme-tcp-address": "raw",
+      "smb-address": "raw",
+      "crypted-backend": "raw",
+      "file-size": "raw",
+      "partition-offset": "raw",
+      "partition-size": "raw",
+      "slot": "str",
+      "mount-point-template": "str",
+      "file-path": "str",
+      "nfs-share": "str",
+      "smb-share": "str",
+      "smb-user": "str",
+      "sshfs-address": "str",
+      "sshfs-user": "str",
+      "sshfs-path": "str",
+      "sshfs-local-user": "str",
+      "iscsi-iqn": "str",
+      "iscsi-server-iqn": "str",
+      "nvme-tcp-nqn": "str",
+      "nvme-tcp-host-name": "str",
+      "nvme-tcp-server-nqn": "str",
+      "nvme-tcp-server-allow-host-name": "str",
+      "partition-number": "num",
+      "ramdisk-size": "num",
+      "tmpfs-max-size": "num"
+    },
+    "readonly": {
+      "fs": "raw",
+      "slot-default": "str",
+      "model": "str",
+      "serial": "str",
+      "fw-version": "str",
+      "mount-point": "str",
+      "interface": "str",
+      "state": "str",
+      "raid-uuid": "str",
+      "fs-label": "str",
+      "fs-uuid": "str",
+      "raid-member-state": "str",
+      "size": "num",
+      "free": "num",
+      "total-inodes": "num",
+      "free-inodes": "num",
+      "sector-size": "num",
+      "temperature": "num",
+      "power-cycles": "num",
+      "read-ops": "num",
+      "write-ops": "num",
+      "read-bytes": "num",
+      "write-bytes": "num",
+      "io-ops": "num",
+      "use": "num",
+      "guid-partition-table": "bool",
+      "block-device": "bool",
+      "empty": "bool",
+      "raid-member": "bool",
+      "self-encrypted-and-locked": "bool",
+      "self-encryption-enabled": "bool",
+      "acquired": "bool",
+      "swap-enabled": "bool",
+      "partition": "bool",
+      "encrypted": "bool",
+      "formatting": "bool",
+      "self-encryption-supported": "bool",
+      "mounted": "bool"
+    },
+    "forms": {
+      "size": "grouped",
+      "free": "grouped",
+      "total-inodes": "grouped",
+      "free-inodes": "grouped",
+      "use": "%",
+      "temperature": "C"
+    },
+    "defaults": {
+      "compress": "false",
+      "disabled": "false",
+      "iscsi-export": "false",
+      "media-interface": "none",
+      "media-sharing": "false",
+      "mount-filesystem": "true",
+      "mount-read-only": "false",
+      "nfs-sharing": "false",
+      "nvme-tcp-export": "false",
+      "raid-max-component-size": "none",
+      "raid-chunk-size": "1M",
+      "raid-member-failed": "false",
+      "smb-user": "guest",
+      "smb-encryption": "false",
+      "sshfs-port": "22",
+      "sshfs-user": "admin",
+      "sshfs-path": "",
+      "iscsi-port": "3260",
+      "iscsi-iqn": "",
+      "nvme-tcp-port": "4420",
+      "nvme-tcp-nqn": "",
+      "iscsi-server-port": "3260",
+      "nvme-tcp-server-port": "4420",
+      "nvme-tcp-server-allow-host-name": "",
+      "parent": "",
+      "raid-master": "none",
+      "smb-sharing": "false",
+      "swap": "false"
+    },
+    "columns": ["slot", "mount-point", "model", "serial", "interface", "size", "free", "use", "fs", "raid-master"],
+    "cut": ["interface", "use"],
+    "order": ["type", "slot", "slot-default", "parent", "fs", "fs-label", "fs-uuid", "model", "serial", "fw-version", "size", "free", "total-inodes", "free-inodes", "use", "mount-point", "mount-point-template", "mount-filesystem", "mount-read-only", "compress", "partition-number", "partition-offset", "partition-size", "sector-size", "interface", "interface-speed", "raid-type", "raid-device-count", "raid-max-component-size", "raid-chunk-size", "raid-master", "raid-role", "raid-member-failed", "raid-member-state", "state", "raid-uuid", "temperature", "nvme-tcp-export", "nvme-tcp-address", "nvme-tcp-nqn", "nvme-tcp-host-name", "nvme-tcp-port", "nvme-tcp-server-port", "nvme-tcp-server-nqn", "nvme-tcp-server-allow-host-name", "iscsi-export", "iscsi-server-port", "iscsi-server-iqn", "iscsi-port", "iscsi-address", "iscsi-iqn", "nfs-sharing", "nfs-address", "nfs-share", "smb-sharing", "smb-address", "smb-share", "smb-user", "smb-encryption", "media-sharing", "media-interface", "sshfs-address", "sshfs-port", "sshfs-user", "sshfs-path", "sshfs-local-user", "crypted-backend", "ramdisk-size", "tmpfs-max-size", "file-path", "file-size", "file-offset", "swap"],
+    "export": {
+      "verbose": "*",
+      "unset": ["mount-point-template"],
+      "always": []
+    },
+    "flags": [
+      [1, "X:disabled"],
+      [1, "A:acquired"],
+      [1, "E:empty", "B:block-device"],
+      [1, "M:mounted", "F:formatting"],
+      [1, "S:swap-enabled"],
+      [1, "f:raid-member-failed"],
+      [1, "r:raid-member"],
+      [1, "c:encrypted"],
+      [1, "g:guid-partition-table", "p:partition"],
+      [1, "t:nvme-tcp-export"],
+      [1, "i:iscsi-export"],
+      [1, "s:smb-sharing"],
+      [1, "n:nfs-sharing"],
+      [1, "m:media-sharing"],
+      [1, "O:self-encryption-enabled", "L:self-encrypted-and-locked", "o:self-encryption-supported"]
+    ],
+    "heads": "_head",
+    "factory": {},
+    "empty": ["slot-default", "parent"]
+  },
+  "system/resource/hardware": {
+    "order": ["location", "parent", "type", "vendor", "name", "category", "vendor-id", "device-id", "serial-number", "usb-version", "manufacturer-reported-max-power", "ports", "speed", "irq", "memory", "io", "owner", "device-path", "about"],
+    "readonly": {
+      "location": "str",
+      "vendor": "str",
+      "name": "str",
+      "category": "str",
+      "vendor-id": "str",
+      "device-id": "str",
+      "owner": "str",
+      "serial-number": "str",
+      "usb-version": "str",
+      "parent": "raw",
+      "type": "raw",
+      "memory": "raw",
+      "io": "raw",
+      "device-path": "raw",
+      "speed": "raw",
+      "manufacturer-reported-max-power": "raw",
+      "irq": "num",
+      "ports": "num"
+    },
+    "empty": ["owner", "device-path"]
+  },
+  "system/keymat-provider": {
+    "defaults": {
+      "hkdf-hash": "sha256",
+      "key-size": "0",
+      "qkd-cache-size": "0",
+      "type": "qkd",
+      "qkd-certificate": "*0",
+      "qkd-address": "",
+      "qkd-kme-id": "",
+      "qkd-peer-sae-id": ""
+    },
+    "readonly": {
+      "port": "num"
+    },
+    "explicit": ["key-size", "qkd-cache-size", "qkd-certificate", "type"],
+    "export": {
+      "never": ["hkdf-secret"],
+      "given": ["key-size", "qkd-cache-size", "qkd-certificate", "type"],
+      "verbose": ["disabled", "hkdf-hash", "key-size", "name", "qkd-address", "qkd-cache-size", "qkd-certificate", "qkd-kme-id", "qkd-peer-sae-id", "type"]
+    }
+  },
+  "system/backup/cloud": {
+    "readonly": {
+      "name": "str",
+      "size": "num",
+      "date": "raw",
+      "status": "raw",
+      "ros-version": "raw",
+      "secret-download-key": "str"
+    },
+    "forms": {
+      "size": "size"
+    },
+    "order": ["name", "size", "ros-version", "date", "status", "secret-download-key"]
+  },
+  "disk/btrfs/filesystem": {
+    "order": ["label", "uuid", "default-subvolume", "devs", "total-devs", "missing-devs", "spaces", "balance-status", "replace-status", "scrub-status", "write-errors", "read-errors", "flush-errors", "corruption-errors", "generation-errors"],
+    "columns": ["label", "default-subvolume", "devs", "balance-status", "replace-status", "scrub-status"]
+  },
+  "disk/btrfs/subvolume": {
+    "order": ["name", "fs", "parent", "top-level", "path", "fullname", "read-only", "mounted", "subvolume-id", "uuid", "creation-time", "snapshots", "generation", "send-time", "recv-time", "send-trans-id", "recv-trans-id"],
+    "columns": ["name", "fs", "parent", "read-only", "path", "creation-time"]
+  },
+  "port": {"reads": {"line-state": "array"}},
+  "system/clock/manual": {"reads": {"dst-delta": "num", "time-zone": "num"}},
+  "system/resource": {"reads": {"uptime": "time"}}
+}

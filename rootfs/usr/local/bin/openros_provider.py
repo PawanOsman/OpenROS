@@ -14,9 +14,14 @@ import subprocess
 import sys
 
 import openros_storage as storage
+import openros_workers as workers
 
 EDIT = "add set remove enable disable"
 LABEL = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}")
+# Saved tables and their boot-scoped lock files. Tests point both at a private folder.
+ETC = Path("/etc/openros")
+RUN = Path("/run")
+workers.begin()
 
 
 def label(value):
@@ -25,9 +30,16 @@ def label(value):
     return value
 
 
+def title(value):
+    """A name that is shown and compared, and is never part of a path or a command."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 128 or value != value.strip() or not value.isprintable():
+        raise ValueError("Expected a name of up to 128 printable characters")
+    return value
+
+
 @contextmanager
 def locked(name, wait=True):
-    fd = os.open("/run/openros-" + label(name) + ".lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    fd = os.open(RUN / ("openros-" + label(name) + ".lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
@@ -36,30 +48,42 @@ def locked(name, wait=True):
 
 
 def worker(script, service):
-    """Launch a single serialized worker, passing ownership of the lock."""
-    fd = os.open("/run/openros-" + label(service) + "-worker.lock",
+    """Launch a single serialized worker, passing ownership of the lock. openros_workers starts it again if it dies."""
+    fd = os.open(RUN / ("openros-" + label(service) + "-worker.lock"),
                  os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        os.ftruncate(fd, 0)
+        os.write(fd, service.encode() + b"\n")
         subprocess.Popen([sys.executable, "-B", str(Path(script).resolve()), "--worker"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+                         env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", workers.VARIABLE: str(fd)},
                          pass_fds=(fd,), start_new_session=True)
+    except OSError:
+        os.ftruncate(fd, 0)
+        raise
     finally:
         os.close(fd)
 
 
 class Database:
-    def __init__(self, name, schemas, defaults, singles, validate, *, secrets_map=None, initial=None):
+    def __init__(self, name, schemas, defaults, singles, validate, *, secrets_map=None, initial=None, named=label, retired=None):
         self.name = label(name)
-        self.path = Path("/etc/openros") / (name + ".json")
+        # The properties by table that an earlier release had. A file may still hold them, and nothing uses them.
+        self.retired = retired or {}
+        # What the names of the entries may look like.
+        self.named = named
         self.schemas, self.defaults, self.singles = schemas, defaults, singles
         self.validate = validate
         self.private = secrets_map or {}
         self.initial = initial or {}
+
+    @property
+    def path(self):
+        return ETC / (self.name + ".json")
 
     def empty(self):
         tables = {}
@@ -82,7 +106,7 @@ class Database:
             for row in rows:
                 if not isinstance(row, dict) or not isinstance(row.get(".id"), str) or not re.fullmatch(r"\*[0-9A-F]{1,8}", row[".id"]):
                     raise ValueError("Invalid record identifier")
-                attrs = {k:v for k,v in row.items() if k != ".id"}
+                attrs = {k:v for k,v in row.items() if k != ".id" and k not in self.retired.get(path, ())}
                 norm = _validate(schema, attrs, creating=True)
                 if any(type(v) != type(attrs[k]) for k,v in norm.items()) or self.defaults[path].keys() - attrs.keys():
                     raise ValueError("Invalid or missing property in " + path)
@@ -90,7 +114,7 @@ class Database:
                     raise ValueError("Duplicate name or record ID")
                 seen.add(row[".id"])
                 if "name" in row:
-                    names.add(label(row["name"]))
+                    names.add(self.named(row["name"]))
             if rows and path in self.singles and rows[0][".id"] != "*1":
                 raise ValueError("Invalid settings identifier")
         self.validate(data["tables"])
@@ -101,6 +125,10 @@ class Database:
         except FileNotFoundError:
             data = self.empty()
         self.validate_settings(data)
+        for path, keys in self.retired.items():
+            for row in data["tables"][path]:
+                for key in keys:
+                    row.pop(key, None)
         return data["tables"]
 
     def public(self, path, row):
@@ -130,7 +158,7 @@ class Database:
             elif row is None:
                 raise ValueError("No such entry")
             if verb in ("add", "set"):
-                if not attrs:
+                if not attrs and (verb == "set" or any(field.startswith("*") for field in self.schemas[path][1].split())):
                     raise ValueError("Specify at least one change")
                 if prepare:
                     prepare(path, attrs)

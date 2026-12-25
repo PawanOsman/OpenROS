@@ -1,0 +1,237 @@
+{
+  "ip/cloud": {
+    "backend": {
+      "names": {
+        ".about": "about"
+      }
+    }
+  },
+  "ip/cloud/advanced": {
+    "backend": {
+      "menu": "ip/cloud"
+    }
+  },
+  "ip/dns/adlist": {
+    "kinds": {"file": "raw"},
+    "style": "detail",
+    "order": ["file", "url", "ssl-verify", "match-count", "name-count"]
+  },
+  "ip/dns/cache": {
+    "readonly": {
+      "ttl": "time",
+      "static": "bool"
+    }
+  },
+  "ip/dns/cache/all": {
+    "readonly": {
+      "ttl": "time",
+      "static": "bool",
+      "negative": "bool"
+    },
+    "flags": [[2, "S:static", "N:negative"]]
+  },
+  "ip/dns/forwarders": {
+    "backend": {
+      "names": {
+        "verify-doh-cert": "verify-doh-certificate"
+      }
+    },
+    "defaults": {
+      "doh-servers": ""
+    }
+  },
+  "ip/kid-control": {
+    "flags": [[2, "X:disabled", "P:paused", "B:blocked", "L:rate-limited"]],
+    "backend": {
+      "names": {
+        "tur-sun": "unlimited-rate-sun",
+        "tur-mon": "unlimited-rate-mon",
+        "tur-tue": "unlimited-rate-tue",
+        "tur-wed": "unlimited-rate-wed",
+        "tur-thu": "unlimited-rate-thu",
+        "tur-fri": "unlimited-rate-fri",
+        "tur-sat": "unlimited-rate-sat"
+      }
+    },
+    "defaults": {
+      "rate-limit": "",
+      "tur-sun": "",
+      "tur-mon": "",
+      "tur-tue": "",
+      "tur-wed": "",
+      "tur-thu": "",
+      "tur-fri": "",
+      "tur-sat": "",
+      "paused": "false"
+    }
+  },
+  "ip/kid-control/device": {
+    "readonly": {"idle-time": "time"},
+    "flags": [[2, "X:disabled", "D:dynamic", "B:blocked", "L:limited"], [1, "I:inactive"]],
+    "export": {"always": ["user"], "verbose": "*"},
+    "defaults": {
+      "disabled": "false",
+      "dynamic": "false"
+    }
+  },
+  "ip/media": {
+    "defaults": {
+      "allowed-hostname": "",
+      "path": "",
+      "dynamic": "false",
+      "friendly-name": "OpenROS"
+    }
+  },
+  "ip/nat-pmp/interfaces": {
+    "backend": {
+      "names": {
+        "forced-ip": "forced-external-ip"
+      }
+    },
+    "defaults": {
+      "dynamic": "false"
+    }
+  },
+  "ip/neighbor": {
+    "backend": {
+      "names": {
+        "address4": "ip-address",
+        "address6": "ipv6-address",
+        "board": "board-name"
+      }
+    }
+  },
+  "ip/neighbor/discovery-settings": {
+    "backend": {
+      "names": {
+        "discover-interface-list": "discovery-interface-list"
+      }
+    }
+  },
+  "ip/pool/used": {
+    "as-listed": true
+  },
+  "ip/reverse-proxy": {
+    "defaults": {
+      "dynamic": "false"
+    }
+  },
+  "ip/service/webserver": {
+    "backend": {
+      "menu": "ip/service/web-server",
+      "names": {
+        "index-plain": "home-page",
+        "index-secure": "secure-home-page",
+        "webfig-plain": "webfig",
+        "webfig-secure": "secure-webfig",
+        "graphs-plain": "graphs",
+        "graphs-secure": "secure-graphs",
+        "rest-plain": "rest-api",
+        "rest-secure": "secure-rest-api",
+        "crl-plain": "crl",
+        "scep-plain": "scep",
+        "acme-plain": "acme-challenge"
+      }
+    }
+  },
+  "ip/settings": {
+    "backend": {
+      "names": {
+        "ipv4-high-fragment-thresh": "ipv4-fragment-threshold-bytes",
+        "ipv4-fragment-time": "ipv4-fragment-timeout"
+      }
+    }
+  },
+  "ip/smb": {
+    "backend": {
+      "names": {
+        "enabled": "enable"
+      }
+    }
+  },
+  "ip/smb/shares": {
+    "defaults": {
+      "directory": "",
+      "valid-users": "",
+      "invalid-users": "",
+      "default": "false",
+      "dynamic": "false",
+      "require-encryption": "true"
+    }
+  },
+  "ip/smb/users": {
+    "defaults": {
+      "default": "false",
+      "dynamic": "false"
+    }
+  },
+  "ip/proxy/connections": {
+    "flags": [[2, "S:server", "C:client"]],
+    "order": ["src-address", "last-protocol", "state", "tx-bytes", "rx-bytes"]
+  },
+  "ip/socks": {
+    "backend": {
+      "names": {
+        "auth-method": "authentication-method"
+      }
+    }
+  },
+  "ip/socksify": {
+    "defaults": {
+      "dynamic": "false",
+      "socks5-user": ""
+    }
+  },
+  "ip/tftp": {
+    "defaults": {
+      "hits": "0",
+      "ip-addresses": "",
+      "req-filename": "",
+      "real-filename": ""
+    }
+  },
+  "ip/traffic-flow": {
+    "backend": {
+      "names": {
+        "sampling-interval": "packet-sampling-interval",
+        "sampling-space": "packet-sampling-space"
+      }
+    }
+  },
+  "ip/upnp": {
+    "backend": {
+      "names": {
+        "allow-disable-external-interface": "allow-to-disable-external-interface"
+      }
+    }
+  },
+  "ip/upnp/interfaces": {
+    "backend": {
+      "names": {
+        "forced-ip": "forced-external-ip"
+      }
+    },
+    "defaults": {
+      "dynamic": "false"
+    }
+  },
+  "snmp": {
+    "reads": {"src-address": "str", "trap-generators": "array", "trap-target": "array"},
+    "backend": {
+      "names": {
+        "contact": "contact-info"
+      }
+    }
+  },
+  "snmp/community": {
+    "words": {"authentication-protocol": ["MD5", "SHA1", "SHA256"]},
+    "reads": {"addresses": "array"},
+    "defaults": {
+      "name": "",
+      "default": "false"
+    }
+  },
+  "ipv6/pool": {
+    "order": ["name", "prefix", "from-pool", "prefix-length", "actual-prefix", "valid-lifetime", "preferred-lifetime"]
+  }
+}

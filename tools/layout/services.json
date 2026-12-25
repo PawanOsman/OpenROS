@@ -1,0 +1,504 @@
+{
+  "ip/dhcp-client": {
+    "backend": {
+      "names": {
+        ".about": "about"
+      }
+    },
+    "kinds": {
+      "default-route-distance": "raw",
+      "dscp": "num",
+      "use-peer-dns": "bool",
+      "use-peer-ntp": "bool",
+      "vlan-priority": "num"
+    },
+    "readonly": {
+      "expires-after": "time",
+      "gateway": "raw",
+      "dhcp-server": "raw",
+      "primary-dns": "raw",
+      "secondary-dns": "raw",
+      "primary-ntp": "raw",
+      "secondary-ntp": "raw",
+      "address": "raw",
+      "status": "raw"
+    },
+    "defaults": {
+      "dynamic": "false",
+      "invalid": "false"
+    }
+  },
+  "ip/dhcp-client/option": {
+    "backend": {
+      "names": {
+        "default": "preset"
+      }
+    },
+    "defaults": {
+      "value": "",
+      "raw-value": ""
+    },
+    "as-listed": true
+  },
+  "ip/dhcp-server": {
+    "backend": {
+      "names": {
+        ".about": "about"
+      }
+    },
+    "kinds": {
+      "add-arp": "bool",
+      "add-dns-entries": "bool",
+      "always-broadcast": "bool",
+      "conflict-detection": "bool"
+    },
+    "defaults": {
+      "address-lists": "",
+      "lease-script": "",
+      "dynamic": "false",
+      "invalid": "false"
+    },
+    "export": {
+      "always": [
+        "allow-dual-stack-queue"
+      ]
+    }
+  },
+  "ip/dhcp-server/alert": {
+    "readonly": {
+      "unknown-server": "raw"
+    },
+    "defaults": {
+      "invalid": "false"
+    }
+  },
+  "ip/dhcp-server/lease": {
+    "kinds": {
+      "always-broadcast": "bool",
+      "block-access": "bool",
+      "allow-dual-stack-queue": "bool",
+      "use-src-mac": "bool"
+    },
+    "readonly": {
+      "expires-after": "time",
+      "last-seen": "time",
+      "age": "time",
+      "radius": "bool"
+    },
+    "defaults": {
+      "agent-circuit-id": "",
+      "agent-remote-id": "",
+      "address-lists": "",
+      "dhcp-option": "",
+      "active-agent-circuit-id": "",
+      "active-agent-remote-id": "",
+      "blocked": "false",
+      "dynamic": "false",
+      "last-seen": "never",
+      "radius": "false",
+      "status": "waiting"
+    },
+    "backend": {
+      "names": {
+        "class-id": "active-class-id"
+      }
+    },
+    "export": {
+      "always": [
+        "allow-dual-stack-queue"
+      ]
+    }
+  },
+  "ip/dhcp-server/network": {
+    "backend": {
+      "names": {
+        "dns-none": "no-dns",
+        "ntp-none": "no-ntp",
+        "dns-server": "dns"
+      }
+    },
+    "defaults": {
+      "caps-manager": "",
+      "dhcp-option": "",
+      "dns-server": "",
+      "gateway": "",
+      "ntp-server": "",
+      "wins-server": "",
+      "dynamic": "false"
+    }
+  },
+  "ip/dhcp-server/option": {
+    "kinds": {
+      "force": "bool"
+    },
+    "defaults": {
+      "value": "",
+      "raw-value": ""
+    }
+  },
+  "ip/hotspot": {
+    "backend": {
+      "names": {
+        ".about": "about"
+      }
+    },
+    "defaults": {
+      "proxy-status": "",
+      "HTTPS": "false",
+      "invalid": "false"
+    }
+  },
+  "ip/hotspot/profile": {
+    "kinds": {
+      "http-proxy": "raw"
+    },
+    "defaults": {
+      "dns-name": "",
+      "html-directory-override": "",
+      "login-by": "https",
+      "mac-auth-mode": "mac-as-username",
+      "ssl-certificate": "none",
+      "trial-uptime-limit": "30m",
+      "trial-uptime-reset": "1d",
+      "trial-user-profile": "default",
+      "radius-accounting": "true",
+      "radius-interim-update": "received",
+      "nas-port-type": "wireless-802.11",
+      "radius-mac-format": "XX:XX:XX:XX:XX:XX"
+    },
+    "sparse": [
+      "http-cookie-lifetime",
+      "mac-auth-mode",
+      "ssl-certificate",
+      "trial-uptime-limit",
+      "trial-uptime-reset",
+      "trial-user-profile",
+      "radius-accounting",
+      "radius-interim-update",
+      "nas-port-type",
+      "radius-mac-format"
+    ],
+    "empty": [
+      "dns-name",
+      "html-directory-override",
+      "login-by"
+    ],
+    "order": [
+      "name",
+      "hotspot-address",
+      "dns-name",
+      "html-directory",
+      "html-directory-override",
+      "install-hotspot-queue",
+      "rate-limit",
+      "http-proxy",
+      "smtp-server",
+      "login-by",
+      "mac-auth-mode",
+      "mac-auth-password",
+      "http-cookie-lifetime",
+      "ssl-certificate",
+      "split-user-domain",
+      "trial-uptime-limit",
+      "trial-uptime-reset",
+      "trial-user-profile",
+      "use-radius",
+      "radius-accounting",
+      "radius-interim-update",
+      "nas-port-type",
+      "radius-default-domain",
+      "radius-location-id",
+      "radius-location-name",
+      "radius-mac-format"
+    ]
+  },
+  "ip/hotspot/user": {
+    "defaults": {
+      "dynamic": "false",
+      "bytes-in": "0",
+      "bytes-out": "0",
+      "packets-in": "0",
+      "packets-out": "0",
+      "uptime": "0s"
+    },
+    "readonly": {
+      "uptime": "time",
+      "bytes-in": "num",
+      "bytes-out": "num",
+      "packets-in": "num",
+      "packets-out": "num"
+    },
+    "forms": {
+      "bytes-in": "",
+      "bytes-out": "",
+      "packets-in": "",
+      "packets-out": ""
+    }
+  },
+  "ip/hotspot/user/profile": {
+    "defaults": {
+      "address-list": "",
+      "add-mac-cookie": "true"
+    }
+  },
+  "ip/hotspot/walled-garden": {
+    "defaults": {
+      "dynamic": "false",
+      "hits": "0"
+    }
+  },
+  "ip/hotspot/walled-garden/ip": {
+    "defaults": {
+      "invalid": "false"
+    }
+  },
+  "ip/hotspot/ip-binding": {
+    "readonly": {
+      "bypassed": "bool",
+      "blocked": "bool"
+    }
+  },
+  "ip/hotspot/host": {
+    "readonly": {
+      "authorized": "bool",
+      "bypassed": "bool",
+      "DHCP": "bool",
+      "static": "bool",
+      "dynamic": "bool",
+      "uptime": "time",
+      "idle-time": "time",
+      "idle-timeout": "time",
+      "keepalive-timeout": "time",
+      "host-dead-time": "time"
+    },
+    "order": ["mac-address", "address", "to-address", "server", "uptime", "idle-timeout", "keepalive-timeout", "found-by", "about",
+      "bridge-port", "http-proxy", "static", "vlan-id"]
+  },
+  "ip/hotspot/active": {
+    "readonly": {
+      "radius": "bool",
+      "blocked": "bool",
+      "uptime": "time",
+      "idle-time": "time",
+      "session-time-left": "time",
+      "idle-timeout": "time",
+      "keepalive-timeout": "time",
+      "bytes-in": "num",
+      "bytes-out": "num",
+      "packets-in": "num",
+      "packets-out": "num",
+      "limit-bytes-in": "num",
+      "limit-bytes-out": "num",
+      "limit-bytes-total": "num"
+    }
+  },
+  "ip/hotspot/cookie": {
+    "readonly": {
+      "mac-cookie": "bool",
+      "expires-in": "time"
+    }
+  },
+  "certificate": {
+    "defaults": {"subject-alt-name": "", "key-type": "rsa", "trust-store": "all"},
+    "readonly": {
+      "smart-card-key": "bool",
+      "issued": "bool",
+      "expired": "bool",
+      "expires-after": "raw",
+      "scep-url": "str",
+      "req-fingerprint": "str",
+      "ca-fingerprint": "str",
+      "status": "str"
+    },
+    "order": [
+      "name",
+      "trust-store",
+      "digest-algorithm",
+      "country",
+      "state",
+      "locality",
+      "organization",
+      "unit",
+      "trusted",
+      "common-name",
+      "subject-alt-name",
+      "issuer",
+      "key-type",
+      "key-size",
+      "key-usage",
+      "days-valid",
+      "invalid-before",
+      "invalid-after",
+      "serial-number",
+      "akid",
+      "skid",
+      "ca",
+      "ca-crl-host",
+      "scep-url",
+      "fingerprint",
+      "req-fingerprint",
+      "ca-fingerprint",
+      "expires-after"
+    ],
+    "export": {
+      "none": true
+    }
+  },
+  "certificate/builtin": {
+    "columns": [
+      "organization",
+      "common-name",
+      "skid"
+    ]
+  },
+  "certificate/crl": {
+    "defaults": {
+      "akid": "",
+      "fingerprint": "",
+      "signature": "",
+      "dynamic": "false",
+      "invalid": "false"
+    },
+    "readonly": {
+      "expired": "bool"
+    }
+  },
+  "certificate/settings": {
+    "defaults": {
+      "crl-store": "system"
+    },
+    "backend": {
+      "names": {
+        "crl-use": "use-crl"
+      }
+    }
+  },
+  "certificate/scep-server": {
+    "backend": {
+      "names": {
+        "ca-cert": "ca-certificate",
+        "next-ca-cert": "next-ca-certificate"
+      }
+    }
+  },
+  "certificate/scep-server/requests": {
+    "readonly": {
+      "common-name": "str",
+      "country": "str",
+      "locality": "str",
+      "organization": "str",
+      "req-fingerprint": "str",
+      "serial-number": "str",
+      "state": "str",
+      "subject-alt-name": "str",
+      "unit": "str"
+    },
+    "empty": ["subject-alt-name"],
+    "order": ["authority", "status", "created", "req-fingerprint", "country", "state", "locality", "organization", "unit", "common-name", "subject-alt-name"]
+  },
+  "user-manager/attribute": {
+    "ids": {
+      "first": "406"
+    },
+    "defaults": {
+      "vendor-id": "standard",
+      "default": "false"
+    }
+  },
+  "user-manager/user/group": {
+    "ids": {
+      "first": "3"
+    },
+    "defaults": {
+      "attributes": "",
+      "inner-auths": "",
+      "outer-auths": "",
+      "default": "false"
+    }
+  },
+  "user-manager/user-profile": {
+    "defaults": {}
+  },
+  "radius": {
+    "defaults": {
+      "called-id": "",
+      "domain": "",
+      "realm": "",
+      "service": "",
+      "status": ""
+    }
+  },
+  "user-manager/user": {
+    "defaults": {
+      "attributes": ""
+    },
+    "empty": [
+      "attributes"
+    ]
+  },
+  "user-manager/router": {
+    "empty": []
+  },
+  "tr069-client": {
+    "kinds": {
+      "periodic-inform-interval": "time"
+    },
+    "readonly": {
+      "last-session-error": "str"
+    },
+    "empty": [
+      "last-session-error"
+    ]
+  },
+  "interface/dot1x/server": {
+    "kinds": {
+      "auth-timeout": "time",
+      "interim-update": "time",
+      "reauth-period": "time",
+      "reauth-timeout": "time",
+      "retrans-timeout": "time"
+    },
+    "defaults": {
+      "disabled": "false",
+      "accounting": "true",
+      "interim-update": "0s",
+      "auth-types": "dot1x",
+      "auth-timeout": "1m",
+      "retrans-timeout": "30s"
+    },
+    "order": [
+      "interface",
+      "accounting",
+      "interim-update",
+      "auth-types",
+      "auth-timeout",
+      "retrans-timeout",
+      "reauth-period",
+      "guest-vlan-id",
+      "reject-vlan-id",
+      "server-fail-vlan-id"
+    ],
+    "columns": [
+      "interface",
+      "auth-types"
+    ],
+    "export": {
+      "unset": [
+        "guest-vlan-id",
+        "reauth-period",
+        "reject-vlan-id",
+        "server-fail-vlan-id"
+      ]
+    }
+  },
+  "interface/dot1x/client": {
+    "defaults": {
+      "anon-identity": ""
+    }
+  },
+  "ip/hotspot/service-port": {
+    "kinds": {
+      "name": "str"
+    }
+  }
+}

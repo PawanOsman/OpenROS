@@ -47,6 +47,14 @@ def boot():
             _start(DB.load())
 
 
+def transceive(unit, function, data):
+    """One request of an administrator to a device on the serial port."""
+    packages.require("iot")
+    with provider.locked("iot"):
+        cfg = DB.load()[modbus.BASE][0]
+        return modbus.exchange(cfg, unit, function, data)
+
+
 def change(path, verb, attrs):
     packages.require("iot")
     if path == ble.DEVICE and verb == "reset-counters":

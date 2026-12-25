@@ -20,6 +20,7 @@ import openros_capsman as cm
 import openros_lte as lte
 import openros_provider as provider
 import openros_quick_network as gateway
+import openros_switching as switching
 import openros_wifi as wifi
 import openros_wifi_ports as ports
 
@@ -681,6 +682,25 @@ def _sync_neighbors(data):
 
 
 def change(path, verb, attrs):
+    """A bridge that is made here gets the policy of every new bridge, after the locks are free. It goes with the bridge."""
+    def made():
+        plan = (gateway._json(gateway.WIFI) or {}).get("gateways", {}).get(path)
+        return plan["bridge"] if plan and plan["created"] else None
+    old = made()
+    kept = switching.release(old) if old and attrs.get("enabled") is False else None
+    try:
+        result = _change(path, verb, attrs)
+    except Exception:
+        if kept:
+            switching.begin(old, **kept)
+        raise
+    new = made()
+    if new and new != old:
+        switching.begin(new)
+    return result
+
+
+def _change(path, verb, attrs):
     attrs = attrs.copy()
     if path not in SCHEMAS or verb != "set" or attrs.pop(".id", "*1") != "*1":
         raise ValueError("Select a Quick Set preset")

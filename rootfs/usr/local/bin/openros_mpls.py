@@ -4,6 +4,7 @@
 """Linux MPLS label space, interface input, static LFIB and IP imposition routes."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import ipaddress as ip
 import json
@@ -11,7 +12,9 @@ from pathlib import Path
 import re
 import socket
 import struct
+import subprocess
 import sys
+import time
 
 import openros_network as net
 import openros_provider as provider
@@ -22,26 +25,28 @@ import openros_mpls_vpls_bgp as bgp
 SETTINGS, INTERFACE = "mpls/settings", "mpls/interface"
 LOCAL, REMOTE, FORWARD = "mpls/local-mapping", "mpls/remote-mapping", "mpls/forwarding-table"
 SCHEMAS = {
-    SETTINGS: ("set", "#platform-labels ?propagate-ttl #default-ttl !available !active-platform-labels !static-protocol"),
-    INTERFACE: (provider.EDIT, "*interface ?input ?disabled comment !mtu !mpls-mtu !active !managed"),
-    LOCAL: (provider.EDIT, "*#label *interface nexthop out-labels ?disabled comment !action !active !managed !dst-address !peer !used-afi"),
-    REMOTE: (provider.EDIT, "*dst-address *#label *nexthop *interface additional-labels vrf ?disabled comment !active !managed !peer !used-afi !path"),
-    FORWARD: ("", "!label !type !vrf !prefix !nexthops !interface !protocol !out-label !managed"),
+    SETTINGS: ("set", "#platform-labels #first-label dynamic-label-range ?propagate-ttl #default-ttl !available !active-platform-labels !static-protocol"),
+    INTERFACE: (provider.EDIT + " move", "*interface ?input ?disabled comment #mpls-mtu !interfaces !mtu !active !managed !limited"),
+    LOCAL: (provider.EDIT, "*#label dst-address vrf interface nexthop out-labels ?disabled comment !action !active !managed "
+                            "!peer !used-afi"),
+    REMOTE: (provider.EDIT, "*dst-address *#label *nexthop interface additional-labels vrf ?disabled comment !active !managed !peer !used-afi !path"),
+    FORWARD: ("", "!label !type !action !vrf !prefix !nexthops !interface !protocol !out-label !managed"),
     **pw.SCHEMAS,
     **bgp.SCHEMAS,
 }
 SINGLE = {SETTINGS}
 HINTS = {
-    SETTINGS: "Set platform-labels to the Linux incoming label table size. The highest usable label is one less. Set this before enabling MPLS input or LDP.",
-    INTERFACE: "Enable input only on trusted MPLS links. MPLS MTU shows payload capacity for one 4-byte label.",
-    LOCAL: "Static incoming label. Supply a directly reachable nexthop. Empty out-labels pops, a slash-separated stack swaps. Use lo without a nexthop to decapsulate locally. LDP rows are read-only.",
-    REMOTE: "Push a label on a new IPv4 or IPv6 prefix via a directly connected next hop. Optional additional-labels follow the first label, outermost first. Select main or a managed VRF.",
+    SETTINGS: "Incoming labels the kernel has room for, as dynamic-label-range=FIRST-LAST or as the table size platform-labels. LDP and BGP give out labels of that range, and start again when it moves. The first interface or label that needs the table gives it full size unless this is set.",
+    INTERFACE: "Name an interface, a list of interfaces, or one of the built-in lists all, static, dynamic and none. The first entry that fits an interface counts. Enable input only on trusted MPLS links. Linux holds packets with labels to the MTU of the interface, so a larger MPLS MTU needs a larger MTU there.",
+    LOCAL: "Static incoming label. With a dst-address the label is removed and the packet follows the routing table of its VRF. Or supply a directly reachable nexthop: empty out-labels pops, a slash-separated stack swaps. Use lo without a nexthop to decapsulate locally. LDP rows are read-only.",
+    REMOTE: "Push a label on a new IPv4 or IPv6 prefix via a directly connected next hop. The interface follows from the next hop unless you give one. Optional additional-labels follow the first label, outermost first. Select main or a managed VRF.",
     FORWARD: "Kernel incoming label routes. Static IP push routes appear under remote mappings.",
     **pw.HINTS,
     **bgp.HINTS,
 }
 SYS = Path("/proc/sys/net/mpls")
 LINKS = Path("/sys/class/net")
+WATCH = "/usr/lib/frr/watchfrr.sh"
 KNOBS = {"platform-labels": "platform_labels", "propagate-ttl": "ip_ttl_propagate", "default-ttl": "default_ttl"}
 DEFAULTS = {
     SETTINGS: {}, INTERFACE: {"input": True, "disabled": False},
@@ -51,6 +56,15 @@ DEFAULTS = {
 }
 AF_MPLS = 28
 PROTO = 242
+LAST = 1048575
+# The lists that every router has.
+LISTS = ("all", "static", "dynamic", "none")
+# The interfaces that have MPLS input now. One that left its list, or lost its entry, must lose it again.
+GIVEN = "openros-mpls-inputs.json"
+# The interfaces that LDP works on. The routing menus say which.
+SPOKEN = "openros-mpls-ldp.json"
+# Who installed a label route, by the kernel's route protocol number.
+OWNERS = {186: "vpn", 193: "ldp", 194: "traffic-eng"}
 
 
 def _id(*key):
@@ -61,6 +75,43 @@ def _dev(value):
     if value.lower() in ("all", "default", "any"):
         raise ValueError("Select a specific MPLS interface")
     return net.name(value)
+
+
+def _wide(value):
+    """The name of an interface or of a list."""
+    if not isinstance(value, str) or not value or len(value) > 128 or value != value.strip() or not value.isprintable():
+        raise ValueError("Select an interface or an interface list")
+    return value
+
+
+def _ports_of(names):
+    """The interfaces that each name stands for: the interface itself, or what is in the list now."""
+    from openros_firewall_rules import members
+    from openros_interfaces import FALLBACK
+    here = {path.name for path in (SYS / "conf").glob("*")} if (SYS / "conf").is_dir() else set()
+    lists = {name for name in names if name not in here}
+    found = members(lists) if lists else {}
+    # Devices that come with the drivers of the kernel, and those of a daemon, are no interfaces of the router.
+    listed = {name for name in here - (FALLBACK - net.load()["links"].keys()) if not name.startswith(("pimreg", "pim6reg"))} if lists else ()
+    return {name: {name} if name in here else found[name] & listed for name in names}
+
+
+def reach(rows, reserved=()):
+    """The entry that counts for each interface that is there: the first one that is on and names it or its list.
+    reserved: interfaces that work without an entry for all of them, such as the uplink of a pseudowire."""
+    rows = [row for row in rows if not row["disabled"]]
+    ports, result = _ports_of({row["interface"] for row in rows}), {}
+    for row in rows:
+        for dev in ports[row["interface"]]:
+            if dev == row["interface"] or dev not in reserved:
+                result.setdefault(dev, row)
+    return result
+
+
+def inputs(tables):
+    """The interfaces that take packets with labels: as their entry says, and without one those that LDP works on."""
+    entries = reach(tables[INTERFACE], pw.reserved(tables))
+    return {dev for dev, row in entries.items() if row["input"]} | _kept(SPOKEN) - entries.keys()
 
 
 def _stack(value, limit):
@@ -83,22 +134,74 @@ def _gateway(value):
     return addr
 
 
+def _span(value):
+    """The first label of a range, and the size of the table that has room for the last one."""
+    match = re.fullmatch(r"([0-9]{1,7})-([0-9]{1,7})", value.replace(" ", ""))
+    first, last = map(int, match.groups()) if match else (0, 0)
+    if not 16 <= first <= last <= LAST:
+        raise ValueError(f"Use a range of labels from 16 to {LAST}, such as 1000-3000")
+    if last - first < 1024:
+        raise ValueError("The range needs room for more than 1024 labels")
+    return first, min(last + 1, LAST)
+
+
+def _range(settings):
+    """The first and the last label that a daemon may give out."""
+    size = settings.get("platform-labels") or LAST
+    return settings.get("first-label", 16), LAST if size == LAST else size - 1
+
+
+def tell(settings=None):
+    """Give FRR the range of labels. A daemon that took others before starts again, since it keeps what it has.
+    FRR forgets this when it ends, so the service says it again after each start."""
+    import openros_routing as routing
+    started = settings is None
+    if started:
+        settings = DB.load()[SETTINGS][0] if DB.path.exists() else {}
+    wanted = _range(settings)
+    if started and wanted == (16, LAST) or not routing._running("zebra"):
+        return
+    line = f"mpls label dynamic-block {wanted[0]} {wanted[1]}" if wanted != (16, LAST) else "no mpls label dynamic-block"
+    for _ in range(20):
+        try:
+            reply = subprocess.run(["/usr/bin/vtysh", "-d", "zebra", "-c", "configure terminal", "-c", line],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("FRR does not answer") from None
+        if not reply.returncode or "outside the new dynamic label block" in reply.stdout:
+            break
+        time.sleep(.25)  # it has just started
+    else:
+        raise ValueError("FRR did not take the range of labels")
+    for name in sorted(set(re.findall(r"chunk \[[0-9-]+\] for (ldp|bgp) outside", reply.stdout))):
+        if routing._running(name + "d"):
+            try:
+                # What it starts keeps the output open, so there is none.
+                subprocess.run([WATCH, "restart", name + "d"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=25, check=True)
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError(f"{name}d did not start again with the new range of labels") from None
+
+
 def _validate(tables):
     settings = tables[SETTINGS][0]
     maximum = settings.get("platform-labels", 0)
     if maximum != 0 and not 17 <= maximum <= 1048575:
         raise ValueError("The platform label table must be 0 or 17 to 1048575")
+    if settings.get("first-label", 16) != 16 and not 16 < settings["first-label"] < maximum:
+        raise ValueError("The first label must be from 16, and below platform-labels")
     if not 1 <= settings.get("default-ttl", 255) <= 255:
         raise ValueError("MPLS default TTL must be 1–255")
     labels = set()
     for path in (INTERFACE, LOCAL, REMOTE):
         keys = set()
         for row in tables[path]:
-            dev = _dev(row["interface"])
+            dev = (_wide if path == INTERFACE else _dev)(row.get("interface", ""))
             if len(row.get("comment", "")) > 255:
                 raise ValueError("Comment too long")
             if path == INTERFACE:
-                key = dev
+                key = row[".id"]  # the first entry for an interface counts, and another one may follow it
+                net.number(row.get("mpls-mtu", 512), 512, 65535)
                 if not maximum and row["input"] and not row["disabled"]:
                     raise ValueError("Allocate the platform label table before enabling input")
             elif path == LOCAL:
@@ -107,7 +210,11 @@ def _validate(tables):
                 if not row["disabled"] and key >= maximum:
                     raise ValueError("Incoming label must be below platform-labels")
                 stack = _stack(row["out-labels"], 7)
-                if dev == "lo":
+                if row.get("dst-address"):
+                    prefix = ip.ip_network(row["dst-address"])
+                    if str(prefix) != row["dst-address"] or stack or row["nexthop"]:
+                        raise ValueError("A label for a destination takes a canonical CIDR, and no next hop or label stack")
+                elif dev == "lo":
                     if stack or row["nexthop"]:
                         raise ValueError("Local decapsulation uses lo without a next hop or label stack")
                 else:
@@ -217,7 +324,8 @@ def _routes(family):
                 yield key, (proto, *_hop(sub), False)
                 hops = hops[(length + 3) & ~3:]
         else:
-            yield key, (proto, *_hop(attrs), typ == 1 and 30 not in attrs)
+            # FRR gives its routes a next hop object. The kernel tells the way of one that is no group with the route.
+            yield key, (proto, *_hop(attrs), typ == 1 and (30 not in attrs or 4 in attrs))
 
 
 def _table(name, cfg):
@@ -297,8 +405,78 @@ def _write(file, value):
         raise ValueError("Kernel rejected the MPLS setting") from None
 
 
-def _port(row):
-    return bool(row and row["input"] and not row["disabled"])
+def _ranged(tables, previous, *, booting=False):
+    """Give FRR its labels before the table of the kernel shrinks, so that none of them is lost."""
+    old, new = previous[SETTINGS][0], tables[SETTINGS][0]
+    moved = booting or _range(old) != _range(new)
+    if moved:
+        tell(new)
+        end = time.monotonic() + 6
+        while time.monotonic() < end and any(proto in OWNERS and key[2] > _range(new)[1] for key, (proto, *_) in _routes(AF_MPLS)):
+            time.sleep(.2)
+    try:
+        _apply(tables, previous, booting=booting)
+    except Exception:
+        if moved and not booting:
+            tell(old)
+        raise
+
+
+def _kept(file):
+    """The names of interfaces in a file of this start."""
+    try:
+        found = json.loads((provider.RUN / file).read_text())
+        return {dev for dev in found if isinstance(dev, str)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _turned(tables, before=()):
+    """What to write so that the interfaces of the entries take packets with labels, and those that had an entry do not."""
+    wanted, result = inputs(tables), []
+    for dev in sorted(wanted | _kept(GIVEN) | set(before)):
+        file = SYS / "conf" / dev / "input"
+        if file.exists() and (current := _sys(file)) != (dev in wanted):
+            result.append((file, current, int(dev in wanted)))
+    return wanted, result
+
+
+def carry(devices, held=False):
+    """LDP works on these interfaces from now on. They take packets with labels, unless an entry says something else.
+    held: whether the caller has the network lock."""
+    if not (SYS / "conf").is_dir() or devices == _kept(SPOKEN):
+        return
+    net.atomic(provider.RUN / SPOKEN, json.dumps(sorted(devices)))
+    refresh(held)
+
+
+def refresh(held=False):
+    """Follow interfaces that came or went, and lists that changed. True when an interface changed its state."""
+    if not DB.path.exists():
+        return False
+    tables = DB.load()
+    if not (tables[INTERFACE] or _kept(GIVEN) or _kept(SPOKEN)) or not (SYS / "conf").is_dir() or not _turned(tables)[1]:
+        return False
+    with nullcontext() if held else provider.locked("network"):
+        tables = DB.load()
+        wanted, turned = _turned(tables)
+        for file, _, desired in turned:
+            _write(file, desired)
+        net.atomic(provider.RUN / GIVEN, json.dumps(sorted(wanted)))
+        from openros_mpls_mangle import refresh as marks
+        marks(tables)
+    return bool(turned)
+
+
+def follow_list(old, new):
+    """An interface list has another name, or is gone, or has other members."""
+    if not DB.path.exists():
+        return
+    with provider.locked("network"):
+        for row in DB.load()[INTERFACE]:
+            if old and old != new and row["interface"] == old:
+                DB.change(INTERFACE, "set", {".id": row[".id"], "interface": new}, apply=_with_mangle)
+    refresh()
 
 
 def _apply(tables, previous, *, booting=False):
@@ -319,7 +497,7 @@ def _apply(tables, previous, *, booting=False):
         if existing[key] != [before.get(key)]:
             raise ValueError("A route or other label owner already uses this destination")
     settings, old = tables[SETTINGS][0], previous[SETTINGS][0]
-    knobs, decreases, inputs = [], [], []
+    knobs, decreases = [], []
     for key, filename in KNOBS.items():
         if key not in settings or not booting and old.get(key) == settings[key]:
             continue
@@ -332,22 +510,13 @@ def _apply(tables, previous, *, booting=False):
             # must be no affected route, including FRR/LDP and foreign ones.
             if any(k[2] >= desired and k[2] >= 16 for k, _ in _routes(AF_MPLS)):
                 raise ValueError("Remove labels above the new limit first")
-            if any(Path("/run/frr").glob("ldpd.pid")):
-                raise ValueError("Stop LDP before shrinking the platform label table")
             decreases.append((file, current, desired))
         else:
             knobs.append((file, current, desired))
-    was = {r["interface"]: r for r in previous[INTERFACE]}
-    want = {r["interface"]: r for r in tables[INTERFACE]}
-    for dev in was.keys() | want.keys():
-        if not booting and was.get(dev) == want.get(dev):
-            continue
-        file = SYS / "conf" / dev / "input"
-        if not file.exists() and dev not in want:
-            continue
-        current, desired = _sys(file), int(_port(want.get(dev)))
-        if current != desired:
-            inputs.append((file, current, desired))
+    # One that is not there yet gets its input when it comes.
+    before_all = inputs(previous) if previous[INTERFACE] else ()
+    ports, turned = (_turned(tables, before_all) if tables[INTERFACE] or before_all or _kept(GIVEN) or _kept(SPOKEN)
+                     else (set(), []))
     undo = []
     try:
         for file, current, desired in knobs:
@@ -364,10 +533,12 @@ def _apply(tables, previous, *, booting=False):
         observed = _snapshot(changes)
         if any(observed[k] != ([after[k]] if k in after else []) for k in changes):
             raise ValueError("The kernel did not install the requested MPLS route")
-        for file, current, desired in inputs + decreases:
+        for file, current, desired in turned + decreases:
             _write(file, desired)
             undo.append((_write, file, current))
         pw.apply(tables, previous, undo)
+        if ports != _kept(GIVEN):
+            net.atomic(provider.RUN / GIVEN, json.dumps(sorted(ports)))
     except Exception as exc:
         failed = False
         for operation, *args in reversed(undo):
@@ -380,10 +551,34 @@ def _apply(tables, previous, *, booting=False):
         raise
 
 
+def _limit(row, sizes):
+    """What Linux holds packets with labels to when the entry asks for something else. sizes: the MTUs it reaches."""
+    if "mpls-mtu" not in row or row["disabled"] or not sizes or sizes == {row["mpls-mtu"]}:
+        return ""
+    sizes = sorted(sizes)
+    found = f"{sizes[0]} to {sizes[-1]}" if len(sizes) > 1 else sizes[0]
+    return f"Linux holds packets with labels to the MTU of the interface, {found} here"
+
+
 def _interfaces(tables):
-    saved = {row["interface"]: row for row in tables[INTERFACE]}
-    entries = []
+    """The entries in their order, and after them the interfaces that none of them names."""
+    counts, entries, named = reach(tables[INTERFACE], pw.reserved(tables)), [], set()
+    for row in tables[INTERFACE]:
+        named.add(row["interface"])
+        found = sorted(dev for dev, first in counts.items() if first is row)
+        sizes = {}
+        for dev in found:
+            try:
+                sizes[dev] = _sys(LINKS / dev / "mtu"), bool(_sys(SYS / "conf" / dev / "input"))
+            except ValueError:
+                continue
+        entries.append({**row, "interfaces": ",".join(found), "managed": True,
+                        "active": bool(sizes) and all(on for _, on in sizes.values()),
+                        **({"mtu": sizes[row["interface"]][0]} if row["interface"] in sizes else {}),
+                        "limited": _limit(row, {size for _, size in ((dev, size) for dev, (size, _) in sizes.items() if dev != "lo")})})
     for _, dev in socket.if_nameindex():
+        if dev in named:
+            continue
         file = SYS / "conf" / dev / "input"
         if not file.exists():
             continue
@@ -392,10 +587,13 @@ def _interfaces(tables):
             mtu = _sys(LINKS / dev / "mtu")
         except ValueError:
             continue
-        row = saved.pop(dev, {})
         entries.append({".id": _id(dev), "interface": dev, "input": enabled, "disabled": not enabled,
-                        **row, "active": enabled, "managed": bool(row), "mtu": mtu, "mpls-mtu": max(0, mtu - 4)})
-    return entries + [{**r, "managed": True, "active": False} for r in saved.values()]
+                        "active": enabled, "managed": False, "mtu": mtu})
+    return entries
+
+
+def _label_range(size, first=16):
+    return f"{first}-{LAST if size == LAST else size - 1}" if size > first else ""
 
 
 def _settings(tables):
@@ -405,8 +603,25 @@ def _settings(tables):
         if file.is_file():
             value = _sys(file)
             actual[name] = bool(value) if name == "propagate-ttl" else value
+    # Without a choice of the administrator the first MPLS entry gives the kernel the whole table.
+    actual["dynamic-label-range"] = _label_range(actual.get("platform-labels", 0), tables[SETTINGS][0].get("first-label", 16)) or (
+        "" if "platform-labels" in tables[SETTINGS][0] else _label_range(LAST))
     return {**actual, **tables[SETTINGS][0], "available": "platform-labels" in actual,
             "active-platform-labels": actual.get("platform-labels", ""), "static-protocol": PROTO}
+
+
+def _bound(tables):
+    """The destinations that labels stand for, as the static table, LDP and RSVP know them."""
+    import openros_routing as routing
+    import openros_rsvp as rsvp
+    result = {"static": {row["label"]: row["dst-address"] for row in tables[LOCAL] if row.get("dst-address")}, "ldp": {}, "te": ()}
+    try:
+        result["ldp"] = {int(row["label"]): row["dst-address"] for row in routing._ldp("local") if row["label"].isdecimal()}
+        if rsvp.DB.path.exists():
+            result["te"] = {row["local-label"] for row in rsvp.DB.load()[rsvp.TUNNEL] if "local-label" in row}
+    except (OSError, ValueError):
+        pass  # The kernel's table is complete without the names of its owners.
+    return result
 
 
 def read(path):
@@ -425,11 +640,14 @@ def read(path):
         if not available:
             return []
         owned = dict(_spec(LOCAL, row, cfg) for row in tables[LOCAL] if not row["disabled"])
-        rows = []
+        rows, prefixes = [], _bound(tables)
         for key, shape in _routes(AF_MPLS):
             proto, dev, gateway, labels, _ = shape
-            rows.append({".id": _id(key, shape), "label": key[2], "type": "swap" if labels else "pop",
-                         "vrf": "main", "nexthops": gateway, "interface": dev, "protocol": proto,
+            rows.append({".id": _id(key, shape), "label": key[2], "action": "swap" if labels else "pop",
+                         "type": OWNERS.get(proto, "traffic-eng" if key[2] in prefixes["te"] else ""),
+                         "prefix": prefixes["ldp"].get(key[2], "") if proto != PROTO else prefixes["static"].get(key[2], ""),
+                         "vrf": dev if cfg["links"].get(dev, {}).get("kind") == "vrf" else "main",
+                         "nexthops": gateway, "interface": dev, "protocol": proto,
                          "out-label": "/".join(map(str, labels)), "managed": owned.get(key) == shape})
         return rows
     if path not in (LOCAL, REMOTE):
@@ -448,11 +666,110 @@ def read(path):
     return rows
 
 
+def _complete(path, attrs, old):
+    """Work out the interface of a mapping that names a destination or a next hop alone."""
+    if path == SETTINGS and "dynamic-label-range" in attrs:
+        first, size = _span(attrs.pop("dynamic-label-range"))
+        if attrs.setdefault("platform-labels", size) != size or attrs.setdefault("first-label", first) != first:
+            raise ValueError("Set dynamic-label-range or platform-labels, not both")
+    if path == LOCAL and (attrs.get("dst-address") or old.get("dst-address")) and attrs.get("dst-address") != "":
+        if attrs.get("dst-address"):
+            attrs["dst-address"] = str(ip.ip_network(attrs["dst-address"]))
+        table = attrs.get("vrf", old.get("vrf", "main")) or "main"
+        if attrs.get("interface", "lo") not in ("", "lo", table):
+            raise ValueError("Give a destination or an interface with a next hop, not both")
+        attrs.update({"interface": "lo" if table == "main" else table, "nexthop": "", "out-labels": ""})
+    elif path == LOCAL and attrs.get("vrf"):
+        raise ValueError("A VRF belongs to a destination")
+    if path == REMOTE and attrs.get("nexthop", old.get("nexthop")) and not attrs.get("interface") and (
+            "nexthop" in attrs or "interface" in attrs):
+        hop = str(_gateway(attrs.get("nexthop", old.get("nexthop"))))
+        table = attrs.get("vrf", old.get("vrf", "main"))
+        try:
+            found = json.loads(net.command("ip", "-j", "route", "get", hop,
+                                           *(("vrf", _dev(table)) if table != "main" else ())))
+        except ValueError:
+            found = []
+        if len(found) != 1 or "gateway" in found[0] or not found[0].get("dev") or found[0]["dev"] == "lo":
+            raise ValueError("The next hop is not on a connected network")
+        attrs["interface"] = found[0]["dev"]
+
+
+def _room(path, verb, attrs):
+    if (path in (INTERFACE, LOCAL) and verb in ("add", "set", "enable") and attrs.get("disabled") is not True
+            and not (path == INTERFACE and attrs.get("input") is False)):
+        allot()
+
+
+def allot():
+    """Give the kernel its label table when the first entry needs it. An administrator who set a size keeps it.
+    Called with the network lock held."""
+    if "platform-labels" not in DB.load()[SETTINGS][0]:
+        size = _sys(SYS / "platform_labels")
+        DB.change(SETTINGS, "set", {"platform-labels": size if size > 16 else LAST}, apply=_apply)
+
+
+def _with_mangle(tables, previous):
+    """Traffic class rules for all MPLS interfaces move with the interfaces."""
+    from openros_mpls_mangle import refresh
+    _apply(tables, previous)
+    try:
+        refresh(tables)
+    except Exception:
+        _apply(previous, tables)
+        raise
+
+
+def known(name):
+    """Whether an interface or an interface list has this name."""
+    if name in LISTS or name in {dev for _, dev in socket.if_nameindex()}:
+        return True
+    from openros_sections import _load
+    return any(row["name"] == name for row in _load()["tables"].get("interface/list", ()))
+
+
+def _fits(old, attrs):
+    """Refuse an entry for something that is not there, or with a limit that Linux would not keep."""
+    row = {**old, **attrs}
+    name, size = row.get("interface", ""), row.get("mpls-mtu")
+    if name != old.get("interface") and not known(name):
+        raise ValueError("There is no interface or interface list of this name")
+    if name not in {dev for _, dev in socket.if_nameindex()}:
+        return
+    if (SYS / "conf").is_dir() and not (SYS / "conf" / name).is_dir():
+        raise ValueError("Linux takes no packets with labels on this kind of interface")
+    if size not in ("", None) and int(size) < _sys(LINKS / name / "mtu"):
+        raise ValueError("Linux cannot hold packets with labels to less than the MTU of the interface. Change that one")
+
+
+def _place(rows, row, destination):
+    if row[".id"] == destination:
+        return
+    rows.remove(row)
+    at = next((place for place, other in enumerate(rows) if other[".id"] == destination), None)
+    if at is None and destination != "end":
+        raise ValueError("Select an entry and a destination or end")
+    rows.insert(len(rows) if at is None else at, row)
+
+
 def change(path, verb, attrs):
     if path in bgp.SCHEMAS:
         return bgp.change(path, verb, attrs)
     with provider.locked("network"):
         attrs = dict(attrs)
+        if verb == "move":
+            row = next((row for row in DB.load()[INTERFACE] if row[".id"] == attrs.get(".id")), None)
+            if path != INTERFACE or row is None or attrs.keys() != {".id", "destination"}:
+                raise ValueError("Select an entry and a destination or end")
+            return DB.change(path, "set", {".id": row[".id"], "disabled": row["disabled"]}, apply=_with_mangle,
+                             linked=lambda tables, _, moved: _place(tables[path], moved, attrs["destination"]))
+        if verb in ("add", "set") and path in (SETTINGS, LOCAL, REMOTE):
+            old = next((row for row in DB.load()[path] if row[".id"] == attrs.get(".id")), {})
+            _complete(path, attrs, old)
+        _room(path, verb, attrs)
+        if path == INTERFACE and verb in ("add", "set") and {"interface", "mpls-mtu"} & attrs.keys():
+            shown = next((row for row in _interfaces(DB.load()) if row[".id"] == attrs.get(".id")), {})
+            _fits({key: shown[key] for key in ("interface", "mpls-mtu") if key in shown}, attrs)
         if path == INTERFACE and verb in ("set", "enable", "disable"):
             row = next((r for r in _interfaces(DB.load()) if r[".id"] == attrs.get(".id")), None)
             if row and not row["managed"]:
@@ -467,17 +784,17 @@ def change(path, verb, attrs):
                 verb = "add"
             elif row and verb == "enable":
                 verb, attrs = "set", {".id": row[".id"], "input": True, "disabled": False}
-        return DB.change(path, verb, attrs, apply=_apply)
+        return DB.change(path, verb, attrs, apply={INTERFACE: _with_mangle, SETTINGS: _ranged}.get(path, _apply))
 
 
-def check_detach(devices):
+def check_detach(devices, *, port_only=False):
     bgp.check_detach(devices)
-    vpls.check_detach(devices)
+    vpls.check_detach(devices, port_only=port_only)
     tables = DB.load()
     if any(row["interface"] in devices or row.get("vrf") in devices
            for path in (INTERFACE, LOCAL, REMOTE) for row in tables[path]):
         raise ValueError("Remove dependent MPLS interfaces and mappings first")
-    pw.check_detach(tables, devices)
+    pw.check_detach(tables, devices, port_only=port_only)
 
 
 def check_bridge_policy(bridge, vlan_filtering):
@@ -500,5 +817,5 @@ def check_route(prefix, table=254):
 def boot():
     if DB.path.exists():
         with provider.locked("network"):
-            _apply(DB.load(), DB.empty()["tables"], booting=True)
+            _ranged(DB.load(), DB.empty()["tables"], booting=True)
     bgp.boot()

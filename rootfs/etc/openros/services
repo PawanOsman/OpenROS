@@ -1,7 +1,6 @@
 # OpenROS service table. One service name per line.
 # Each name maps to /etc/openros/services.d/<name>.
 # Services check for their binary and exit quietly if it is absent.
-rsyslogd
 cron
 openros-scheduler
 openros-api
@@ -10,6 +9,9 @@ openros-winbox
 openros-mndp
 # DNS and DHCP are started by network replay. Discovery is opt-in.
 ssh
+telnetd
+openros-ftp
+# One daemon owns /dev/log. It writes the file that /log and its rules read, so rsyslogd is not started.
 syslogd
 klogd
 # Open vSwitch replays its managed interfaces before network addresses.

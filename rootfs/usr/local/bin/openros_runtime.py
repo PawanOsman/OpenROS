@@ -96,11 +96,13 @@ import openros_home as home
 import openros_volumes as volumes
 import openros_fans as fans
 import openros_webcache as webcache
+import openros_webproxy as webproxy
 import openros_routing_switch as routing_switch
 import openros_routing_l2tp as routing_l2tp
 import openros_iot_lora as iot_lora
 import openros_iot_wiliot as iot_wiliot
 import openros_apptraffic as apptraffic
+import openros_routing_rules as rules
 
 TUNNELS = {"interface/ipip": "ipip", "interface/gre": "gre", "interface/gre6": "ip6gre",
            "interface/6to4": "sit", "interface/ipipv6": "ip6tnl"}
@@ -111,32 +113,38 @@ LINKS = {
     "interface/macvlan": ("macvlan", "*interface mode"),
     **{k: ("tunnel", "*remote-address local-address") for k in TUNNELS},
     "interface/vxlan": ("vxlan", "*#vni interface local-address #port"),
-    "ip/vrf": ("vrf", "*#table"),
+    "ip/vrf": ("vrf", "#table interfaces comment"),
 }
 SYSCTLS = {
-    "ip/settings": {"ip-forward": "ipv4/ip_forward", "send-redirects": "ipv4/conf/all/send_redirects",
-                    "accept-redirects": "ipv4/conf/all/accept_redirects",
-                    "tcp-syncookies": "ipv4/tcp_syncookies", "rp-filter": "ipv4/conf/all/rp_filter"},
+    "ip/settings": {"ip-forward": "ipv4/ip_forward", "send-redirects": "ipv4/conf/default/send_redirects",
+                    "accept-redirects": "ipv4/conf/default/accept_redirects",
+                    "tcp-syncookies": "ipv4/tcp_syncookies", "rp-filter": "ipv4/conf/default/rp_filter",
+                    "secure-redirects": "ipv4/conf/default/secure_redirects",
+                    "accept-source-route": "ipv4/conf/default/accept_source_route",
+                    "ipv4-multipath-hash-policy": "ipv4/fib_multipath_hash_policy", "tcp-timestamps": "ipv4/tcp_timestamps",
+                    "max-neighbor-entries": "ipv4/neigh/default/gc_thresh3", "icmp-rate-limit": "ipv4/icmp_ratelimit",
+                    "icmp-rate-mask": "ipv4/icmp_ratemask", "arp-timeout": "ipv4/neigh/default/base_reachable_time_ms",
+                    "icmp-errors-use-inbound-interface-address": "ipv4/icmp_errors_use_inbound_ifaddr",
+                    "ipv4-fragment-threshold-bytes": "ipv4/ipfrag_high_thresh", "ipv4-fragment-timeout": "ipv4/ipfrag_time"},
     "ipv6/settings": {"forward": "ipv6/conf/all/forwarding", "accept-redirects": "ipv6/conf/all/accept_redirects",
                       "accept-router-advertisements": "ipv6/conf/all/accept_ra"},
-    "ip/firewall/connection/tracking": {"tcp-established-timeout": "netfilter/nf_conntrack_tcp_timeout_established",
-                                        "udp-timeout": "netfilter/nf_conntrack_udp_timeout",
-                                        "udp-stream-timeout": "netfilter/nf_conntrack_udp_timeout_stream"},
 }
 DIAGNOSTICS = {"tool/ping", "tool/traceroute"}
 SINGLE = {*DIAGNOSTICS, "system/about", "system/license", "system/routerboard", "system/note",
           "quick-set", "system/ntp/client", *SYSCTLS}
-PERSIST = {"interface/list", "interface/list/member", "routing/table", "routing/rule",
+# What a member names after its list was removed: the number the list had.
+GONE = re.compile(r"\*[0-9A-F]{1,8}")
+PERSIST = {"interface/list", "interface/list/member", "routing/table", "routing/rule", rules.ORDER,
            "ip/arp", "ipv6/neighbor", *SYSCTLS, *switching.PERSIST}
 HINTS = {
     "tool/ping": "Set one unicast IP address to send 1–5 ICMP echo requests. Only the latest result is kept until reboot.",
     "tool/traceroute": "Set one unicast IP address to trace a route. One probe per hop, maximum 16 hops. No reverse lookups.",
     "quick-set": "Manage the local hostname and upstream DNS. Use IP and Interfaces for addressing and links.",
-    "ip/arp": "Only static entries created here can be removed.",
+    "ip/arp": "Only static entries created here can be removed. For a published address the router answers with its own MAC address "
+              "on the interface when its route to that address goes through another one.",
     "ipv6/neighbor": "Only static entries created here can be removed.",
-    "routing/table": "Named Linux routing tables. Use a distinct table number from 100 to 252.",
-    "routing/rule": "IPv4 or IPv6 lookup rules require a managed table or main. Priority range 1000–29999.",
-    "queue/simple": "Target is a Linux interface. Max limit is the pair of transmit/receive rates.",
+    "routing/table": "Named Linux routing tables. The table number is optional. Rules use a table while it is enabled and in the FIB.",
+    "routing/rule": "Rules are tried in order. A rule without an address applies to IPv4 and IPv6. An optional priority from 1000 to 29999 fixes its place.",
     "interface/list": "Use the Interface List tab to assign member interfaces.",
     "interface/vxlan": "IPv4 unicast VXLAN with a VNI from 1 to 16777215. UDP port defaults to 4789.",
     "system/note": "Local system note. Does not change authentication.",
@@ -150,33 +158,30 @@ SCHEMAS = {
     "quick-set": ("set", "name servers !interfaces !default-route !uptime"),
     "system/about": ("", "!name !version !kernel !architecture"),
     "system/license": ("", "!software !license !status"),
-    "system/note": ("set", "~note"),
+    "system/note": ("set", "?show-at-login ?show-at-cli-login ~note"),
     "system/watchdog": ("", "!name !state !identity !timeout"),
     "system/console": ("", "!name !type !enabled"),
-    "interface/list": ("add set remove", "*name comment !members"),
-    "interface/list/member": ("add remove", "*list *interface !?dynamic"),
-    "ip/arp": ("add remove", "*address *mac-address *interface !dynamic !status"),
-    "ipv6/neighbor": ("add remove", "*address *mac-address *interface !dynamic !status"),
+    "interface/list": ("add set remove", "*name comment include exclude !members"),
+    "interface/list/member": ("add set remove", "*list *interface ?disabled comment !?dynamic"),
+    "ip/arp": ("add set remove enable disable", "*address mac-address *interface ?published ?disabled comment !dynamic !status"),
+    "ipv6/neighbor": ("add set remove enable disable", "*address *mac-address *interface ?disabled comment !dynamic !status"),
     "ip/pool/used": ("", "!pool !address !owner !info"),
-    "ip/settings": ("set", "?ip-forward ?send-redirects ?accept-redirects ?tcp-syncookies rp-filter"),
+    "ip/settings": ("set", "?ip-forward ?send-redirects ?accept-redirects ?tcp-syncookies rp-filter ?secure-redirects "
+                    "?accept-source-route ipv4-multipath-hash-policy tcp-timestamps #max-neighbor-entries #icmp-rate-limit "
+                    "#icmp-rate-mask #arp-timeout "
+                    "?icmp-errors-use-inbound-interface-address #ipv4-fragment-threshold-bytes #ipv4-fragment-timeout"),
     "ipv6/settings": ("set", "?forward ?accept-redirects accept-router-advertisements"),
-    "ip/firewall/connection/tracking": ("set", "#tcp-established-timeout #udp-timeout #udp-stream-timeout !total-entries !max-entries"),
     "ip/firewall/connection": ("", "!protocol !src-address !dst-address !src-port !dst-port !timeout !state"),
     "ipv6/firewall/connection": ("", "!protocol !src-address !dst-address !src-port !dst-port !timeout !state"),
-    "routing/table": ("add remove", "*name *#table !fib !routes comment"),
-    "routing/rule": ("add remove enable disable", "*#priority *table src-address dst-address interface action ?disabled comment"),
-    "queue/type": ("", "!name !kind !instances"),
-    "queue/interface": ("", "!interface !queue !handle !parent !bytes !packets !drops"),
-    "queue/tree": ("", "!name !parent !interface !kind !rate !bytes !packets !drops"),
-    "queue/simple": ("add set remove", "*name *+target *max-limit"),
-    "ppp/active": ("", "!name !interface !profile !local-address !address !uptime !service"),
+    **rules.SCHEMAS,
+    "ppp/active": ("", "!name !interface !profile !local-address !address !uptime !service !caller-id !session-id !radius"),
     "ppp/interface": ("", "!name !mtu !state !address"),
     "ip/ipsec/policy": ("", "!src-address !dst-address !direction !priority !action !interface"),
     "ip/ipsec/installed-sa": ("", "!src-address !dst-address !spi !protocol !mode !state"),
     "tool/profile": ("", "!name !pid !cpu-time !memory"),
     "tool/torch": ("", "!interface !rx-bytes !tx-bytes !rx-packets !tx-packets !rx-errors !tx-errors"),
     "tool/graphing/interface-graphs": ("", "!interface !rx-bytes !tx-bytes !rx-packets !tx-packets"),
-    **{path: ("add remove enable disable", "*name " + spec + " ?disabled !running") for path, (_, spec) in LINKS.items()},
+    **{path: ("add remove enable disable" + (" set move" if path == "ip/vrf" else ""), "*name " + spec + " ?disabled !running") for path, (_, spec) in LINKS.items()},
     **switching.SCHEMAS,
 }
 # All providers have the same typed menu boundary. Later entries can replace
@@ -191,7 +196,7 @@ for module in (extras, routing, detect, ipv6, access, wifi, dhcp6, clock, ipsec,
                switch_devlink, switch_buffer, observer, site_settings, resolver, policy, iot, lines, quick,
                apps, flow, switch_rules, lte, exchange, fabric, shares, display, reverse, ovpn, crl,
                gateway, media, mail, figman, home, routing_switch, routing_l2tp, iot_lora, iot_wiliot, apptraffic,
-               volumes, fans, webcache, presentation, link_measure, scep, routing_sstp, client_keys,
+               volumes, fans, webcache, webproxy, presentation, link_measure, scep, routing_sstp, client_keys,
                serial_access, wireless_status,
                keymat,
                traces, lab, instruments,
@@ -224,7 +229,8 @@ def _routes():
 
 
 def _ifaces():
-    for interface in _json("ip", "-j", "address", "show"):
+    from openros_interfaces import shown
+    for interface in shown(_json("ip", "-j", "address", "show")):
         name = interface["ifname"]
         base = Path("/sys/class/net") / name
         yield {".id": _id(name), "name": name, "mtu": interface["mtu"], "state": interface.get("operstate", "").lower(),
@@ -237,7 +243,7 @@ def _ifaces():
 def _links(path):
     kind = LINKS[path][0]
     cfg = net.load()
-    for dev, item in cfg["links"].items():
+    for dev, item in [(dev, cfg["links"][dev]) for dev in net.vrf_names(cfg)] if kind == "vrf" else cfg["links"].items():
         if item["kind"] != kind or kind == "tunnel" and item.get("proto", "gre") != TUNNELS[path]:
             continue
         row = {".id": _id(dev), "name": dev, "running": value(Path("/sys/class/net")/dev/"operstate") == "up",
@@ -245,6 +251,9 @@ def _links(path):
         for key in LINKS[path][1].split():
             key = key.lstrip("*#")
             row[key] = item.get({"interface": "link", "local-address": "local", "remote-address": "remote"}.get(key, key), "")
+        if kind == "vrf":
+            row["comment"] = cfg.get("vrf-comments", {}).get(dev, "")
+            row["interfaces"] = ",".join(sorted(port for port, master in cfg["ports"].items() if master == dev))
         yield row
 
 
@@ -255,9 +264,10 @@ def _neighbors(path, saved):
         addr, dev = item.get("dst"), item.get("dev")
         owned = managed.pop((addr, dev), None)
         yield {".id": owned[".id"] if owned else _id(addr, dev), "interface": dev, "address": addr,
-               "mac-address": item.get("lladdr", ""), "dynamic": not owned, "status": item.get("state", "")}
+               "mac-address": item.get("lladdr", ""), "dynamic": not owned, "status": item.get("state", ""),
+               **{key: owned[key] for key in ("disabled", "comment", "published") if owned and key in owned}}
     for row in managed.values():
-        yield {**row, "dynamic": False, "status": "missing"}
+        yield {**row, "dynamic": False, "status": "" if row.get("disabled") or not row.get("mac-address") else "missing"}
 
 
 def _statistics():
@@ -397,13 +407,12 @@ def read(path, tables):
         return detect.members(tables)
     if path == "interface/list":
         members = detect.members(tables)
-        return [{**r, "members": ",".join(m["interface"] for m in members
-                                         if m["list"] == r["name"])} for r in tables.get(path, [])]
-    if path == "routing/table":
-        routes = _routes()
-        return [{".id": "*0", "name": "main", "table": 254, "fib": True, "routes": sum("table" not in r or r["table"] == "main" for r in routes)},
-                *[{**r, "fib": True, "routes": sum(str(d.get("table")) == str(r["table"]) for d in routes)}
-                  for r in tables.get(path, [])]]
+        return [{**r, "members": ",".join(m["interface"] for m in members if m["list"] == r["name"]
+                                         and not m.get("disabled"))} for r in tables.get(path, [])]
+    if path == rules.TABLE:
+        return rules.table_rows(tables, _routes())
+    if path == rules.RULE:
+        return rules.rule_rows(tables)
     if path in PERSIST:
         return tables.get(path, [])
     if path == "quick-set":
@@ -411,14 +420,31 @@ def read(path, tables):
     if path == "ip/pool/used":
         import openros_dhcp as dhcp
         c = net.load()
-        pools = {v["name"]: v["address-pool"] for v in c["servers"].values()}
-        return [{"pool": pools.get(r["server"], ""), "address": r["active-address"], "owner": r["mac-address"],
-                 "info": r.get("host-name", "")} for r in dhcp.lease_rows(c).values() if r.get("active-address")]
+        pools = {v["name"]: net.pool_chain(c, v["address-pool"]) for v in c["servers"].values()}
+        found = []
+        for r in dhcp.lease_rows(c).values():
+            # A reserved address outside the ranges is not taken from a pool.
+            address = ip.IPv4Address(r["active-address"]) if r.get("active-address") else None
+            pool = next((name for name in pools.get(r.get("active-server"), ()) if address and any(
+                first <= address <= last for first, last in net.pool_ranges(c["pools"][name]))), None)
+            if pool:
+                found.append({"pool": pool, "address": str(address), "owner": "DHCP", "info": r.get("active-mac-address") or r["mac-address"]})
+        for address, (hardware, user) in hotspot.pools_in_use().items():
+            pool = next((name for name, value in c["pools"].items() if any(
+                first <= ip.IPv4Address(address) <= last for first, last in net.pool_ranges(value))), None)
+            if pool and not any(row["address"] == address for row in found):
+                found.append({"pool": pool, "address": address, "owner": hardware, "info": user})
+        if c["pools"]:
+            from openros_ppp_follow import in_pools
+            for name, address, owner, user in in_pools():
+                pool = next((part for part in net.pool_chain(c, name) if any(
+                    first <= ip.IPv4Address(address) <= last for first, last in net.pool_ranges(c["pools"][part]))), None) if name in c["pools"] else None
+                if pool:
+                    found.append({"pool": pool, "address": address, "owner": owner, "info": user})
+        return sorted(found, key=lambda row: ip.IPv4Address(row["address"]))
     if path.endswith("/firewall/connection"):
         from itertools import islice
         return list(islice(_connections(path.startswith("ipv6/")), 2048))
-    if path == "queue/simple":
-        return [{**r, ".id": _id(k)} for k,r in net.load()["queues"].items()]
     if path.startswith("queue/"):
         return _qdisc(path)
     if path in ("ppp/active", "ppp/interface"):
@@ -436,7 +462,8 @@ def read(path, tables):
     if path == "system/license":
         return [{"software": "OpenROS", "license": "MIT", "status": "No license tier required"}]
     if path == "system/note":
-        return [{"note": value("/etc/openros/note.txt")}]
+        import openros_note
+        return [openros_note.read()]
     if path == "system/console":
         return [{"name": l.split()[0], "type": l.split()[1], "enabled": "(E" in l}
                 for l in value("/proc/consoles").splitlines() if len(l.split()) > 1]
@@ -445,15 +472,19 @@ def read(path, tables):
                 for p in Path("/sys/class/watchdog").glob("watchdog*")]
     raise ValueError("Unavailable section")
 
-ENUM = {"rp-filter": ("no", "strict", "loose"), "accept-router-advertisements": ("no", "yes", "yes-if-forwarding")}
+ENUM = {"rp-filter": ("no", "strict", "loose"), "accept-router-advertisements": ("no", "yes", "yes-if-forwarding"),
+        "ipv4-multipath-hash-policy": ("l3", "l4", "l3-inner"), "tcp-timestamps": ("disabled", "random-offset", "enabled")}
+NUMBERS = {"max-neighbor-entries": (128, 1 << 20), "icmp-rate-limit": (0, 60000), "icmp-rate-mask": (0, (1 << 19) - 1), "ipv4-fragment-threshold-bytes": (3145728, 1 << 28)}
 
 
 def _decode(key, s):
     if not s.isdecimal():
         return ""
+    if key == "arp-timeout":
+        return int(s) // 1000
     if key in ENUM:
         return ENUM[key][int(s)] if int(s) < len(ENUM[key]) else s
-    return int(s) if key.endswith("-timeout") else s == "1"
+    return int(s) if key in NUMBERS or key.endswith("-timeout") else s == "1"
 
 
 def _encode(key, val):
@@ -461,6 +492,10 @@ def _encode(key, val):
         if val not in ENUM[key]:
             raise ValueError("Expected " + ", ".join(ENUM[key]))
         return str(ENUM[key].index(val))
+    if key in NUMBERS:
+        return str(net.number(val, *NUMBERS[key]))
+    if key == "arp-timeout":
+        return str(net.number(val, 1, 86400) * 1000)
     if key.endswith("-timeout"):
         if type(val) is not int or not 1 <= val <= 604800:
             raise ValueError("Connection timeout must be 1–604800 seconds")
@@ -468,28 +503,6 @@ def _encode(key, val):
     if type(val) is not bool:
         raise ValueError("Expected boolean")
     return str(int(val))
-
-
-def _rule(row, tables):
-    target = {"main": 254, **{r["name"]: r["table"] for r in tables.get("routing/table", [])}}
-    if row["table"] not in target or row.get("action", "lookup") not in ("lookup", "lookup-only-in-table"):
-        raise ValueError("Specify a managed table and lookup action")
-    opts = ["priority", str(net.number(row["priority"], 1000, 29999))]
-    family = None
-    for prop, arg in (("src-address", "from"), ("dst-address", "to")):
-        if row.get(prop):
-            prefix = ip.ip_network(row[prop], strict=False)
-            if family and prefix.version != family:
-                raise ValueError("Mixed rule address families")
-            family = prefix.version
-            opts += [arg, str(prefix)]
-    if row.get("interface"):
-        opts += ["iif", net.name(row["interface"])]
-    if not family:
-        raise ValueError("Provide src-address or dst-address, with prefix length")
-    if row.get("action") == "lookup-only-in-table":
-        raise ValueError("Only Linux lookup with fallback is supported")
-    return "-" + str(family), [*opts, "lookup", str(target[row["table"]])]
 
 
 def validate(tables):
@@ -503,22 +516,14 @@ def validate(tables):
             seen.add(marker)
     unique("interface/list", ["name"])
     unique("interface/list/member", ["list", "interface"])
-    unique("routing/table", ["name"])
-    unique("routing/table", ["table"])
-    unique("routing/rule", ["priority"])
-    for row in tables.get("routing/table", []):
-        if row["name"] in ("local", "main", "default") or not re.fullmatch(r"[\w.-]{1,32}", row["name"]):
-            raise ValueError("Expected non-reserved routing table name")
-        net.number(row["table"], 100, 252)
-    for row in tables.get("routing/rule", []):
-        _rule(row, tables)
+    rules.validate(tables)
     lists = {r["name"] for r in tables.get("interface/list", [])}
     for label in lists:
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,62}", label):
             raise ValueError("Invalid interface list name")
     for row in tables.get("interface/list/member", []):
-        if row["list"] not in lists:
-            raise ValueError("Interface list missing or still referenced")
+        if row["list"] not in lists and not GONE.fullmatch(row["list"]):
+            raise ValueError("Interface list missing")
         net.name(row["interface"])
     for path in ("ip/arp", "ipv6/neighbor"):
         unique(path, ["address", "interface"])
@@ -527,7 +532,9 @@ def validate(tables):
             addr = ip.ip_address(row["address"])
             if (addr.version == 4) != (path == "ip/arp") or addr.is_multicast or addr.is_unspecified or addr.is_loopback:
                 raise ValueError("Invalid unicast neighbor")
-            if not re.fullmatch(r"[0-9a-fA-F][02468aAcCeE](?::[0-9a-fA-F]{2}){5}", row["mac-address"]):
+            if row.get("published") and not row.get("mac-address"):
+                continue
+            if not re.fullmatch(r"[0-9a-fA-F][02468aAcCeE](?::[0-9a-fA-F]{2}){5}", row.get("mac-address") or ""):
                 raise ValueError("Invalid unicast MAC address")
     for path in SYSCTLS:
         for row in tables.get(path, []):
@@ -549,36 +556,148 @@ def apply(path, before, after, tables):
             for key, prop in SYSCTLS[path].items():
                 if after is None or key not in after or (before and before.get(key) == after[key]):
                     continue
-                f = Path("/proc/sys/net") / prop
+                if path == "ip/settings" and key in USUAL4:
+                    spread(key, _encode(key, after[key]), previous)
+                    continue
+                f = PROC / prop
                 old = f.read_text().strip()
+                if key == "ip-forward":
+                    # The kernel changes this one itself. Undone from the last one on, it comes back after the switch.
+                    previous.setdefault(REDIRECTS, REDIRECTS.read_text().strip())
                 f.write_text(_encode(key, after[key])+"\n")
                 previous[f] = old
+                if key == "ip-forward":
+                    settle()
+                if key == "arp-timeout":
+                    # What is there already has a value of its own. A new interface takes the common one.
+                    for other in f.parent.parent.glob("*/" + f.name):
+                        if other != f:
+                            old = other.read_text().strip()
+                            other.write_text(_encode(key, after[key]) + "\n")
+                            previous[other] = old
         except Exception:
             for f, old in reversed(previous.items()):
-                f.write_text(old+"\n")
+                with suppress(FileNotFoundError):  # an interface that went meanwhile
+                    f.write_text(old+"\n")
             raise
+        if path == "ipv6/settings" and Path("/proc/sys/net", SYSCTLS[path]["forward"]) in previous and after["forward"]:
+            unlearned()
         return previous
-    elif path == "routing/rule":
-        was, now = [bool(r and not r.get("disabled")) for r in (before, after)]
-        if was == now:
-            return
-        family, args = _rule(after if now else before, tables)
-        if now and any(str(r.get("priority")) == args[1] for r in _json("ip", family, "-j", "rule", "show")):
-            raise ValueError("Priority already in use")
-        net.command("ip", family, "rule", "add" if now else "del", *args)
+    elif path in rules.PATHS:
+        rules.apply(path, before, after, tables)
     elif path in ("ip/arp", "ipv6/neighbor"):
-        row = after or before
         family = "-4" if path == "ip/arp" else "-6"
-        args = [str(ip.ip_address(row["address"])), "dev", net.name(row["interface"])]
-        if after:
-            args.extend(["lladdr", row["mac-address"], "nud", "permanent"])
-        net.command("ip", family, "neigh", "add" if after else "del", *args)
+
+        def entry(verb, row, *more, proxy=()):
+            run = net.delete if verb == "del" else net.command
+            run("ip", family, "neigh", verb, *proxy, str(ip.ip_address(row["address"])), "dev", net.name(row["interface"]), *more)
+        old = before if before and not before.get("disabled") else None
+        new = after if after and not after.get("disabled") else None
+        moved = old and (not new or any(old[key] != new[key] for key in ("address", "interface")))
+        if new and new.get("mac-address"):
+            # A static entry takes the place of one the router learned.
+            entry("replace", new, "lladdr", new["mac-address"], "nud", "permanent")
+        if new and new.get("published"):
+            entry("replace", new, proxy=("proxy",))
+        if old and old.get("mac-address") and (moved or not new.get("mac-address")):
+            entry("del", old)
+        if old and old.get("published") and (moved or not new.get("published")):
+            entry("del", old, proxy=("proxy",))
     elif path == "interface/list/member" and after:
-        socket.if_nametoindex(after["interface"])
+        from openros_ppp_follow import dialed
+        if after["interface"] not in dialed():  # A link that is not connected has no interface now.
+            socket.if_nametoindex(after["interface"])
+
+
+def follow(path, before, after, left):
+    """Bring what other files say of a list or a table in line with a change that is saved."""
+    import openros_firewall
+    import openros_mpls as mpls
+    whole = path != "interface/list/member"
+    if path == "interface/list" and before and (after["name"] if after else left) != before["name"]:
+        access.follow_list(before["name"], after["name"] if after else left)
+    try:
+        openros_firewall.follow(path if whole else "interface/list", before["name"] if whole and before else "",
+                                (after["name"] if after else left) if whole and before else "")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("OpenROS could not update the firewall:", str(exc)[:120], file=sys.stderr)
+    if path != "routing/table":
+        try:
+            flow.follow_list(before["name"] if whole and before else "", after["name"] if whole and after else "")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print("OpenROS could not update Traffic Flow:", str(exc)[:120], file=sys.stderr)
+        try:
+            mpls.follow_list(before["name"] if whole and before else "", (after["name"] if after else left) if whole and before else "")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print("OpenROS could not update MPLS:", str(exc)[:120], file=sys.stderr)
+        try:
+            routing.follow_list(before["name"] if whole and before else "", (after["name"] if after else left) if whole and before else "")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print("OpenROS could not update the routing protocols:", str(exc)[:120], file=sys.stderr)
+
+
+PROC = Path("/proc/sys/net")
+CONF4 = PROC / "ipv4/conf"
+REDIRECTS = CONF4 / "all/accept_redirects"
+# What counts is the value of the interface, together with the common one. A new interface starts with the value of "default".
+# These are the usual values. The kernel has others.
+USUAL4 = {"send-redirects": "1", "accept-redirects": "0", "secure-redirects": "1", "accept-source-route": "0", "rp-filter": "0"}
+
+
+LINKS4 = Path("/sys/class/net")
+
+
+def apart(key):
+    """The interfaces that never have the filter, or never send a redirect. The kernel and VRRP turn it off there."""
+    import openros_vrrp as vrrp
+    found = set()
+    with suppress(OSError, ValueError):
+        for row in vrrp.rows():
+            if vrrp.own(row):
+                # It has the virtual addresses alone, so the way back to a neighbor never leads through it. Neither it nor
+                # the interface below may tell a host of another router.
+                found |= {row["name"]} if key == "rp-filter" else {row["name"], row["interface"]}
+    # Multicast that arrives through a rendezvous point comes from anywhere. The peers of WireGuard share one interface.
+    file, mark = ("type", "779") if key == "rp-filter" else ("uevent", "DEVTYPE=wireguard")
+    for link in LINKS4.glob("*"):
+        with suppress(OSError):
+            if mark in (link / file).read_text().split():
+                found.add(link.name)
+    return found
+
+
+def spread(key, text, previous=None):
+    """Set one of these on every interface there is, and for those to come. previous: takes what was there before."""
+    knob, own = key.replace("-", "_"), key in ("rp-filter", "send-redirects")
+    kept = apart(key) if own and text != "0" else ()
+    # A common value would count for those as well. VRRP and WireGuard set it to 0 too, whatever it was.
+    common = "0" if own else text
+    first = (CONF4 / "default", CONF4 / "all")
+    for folder in (*first, *(folder for folder in sorted(CONF4.glob("*")) if folder not in first and folder.name not in kept)):
+        try:
+            old = (folder / knob).read_text().strip()
+            (folder / knob).write_text((common if folder.name == "all" else text) + "\n")
+        except FileNotFoundError:
+            if folder.name in ("all", "default"):
+                raise
+            continue  # the interface went meanwhile
+        if previous is not None:
+            previous.setdefault(folder / knob, old)
+
+
+def settle():
+    """The kernel sets the common value for redirects each time forwarding is switched."""
+    REDIRECTS.write_text((CONF4 / "default/accept_redirects").read_text())
 
 
 def boot(tables):
     failures = []
+    for key, text in USUAL4.items():
+        try:
+            spread(key, text)
+        except OSError as exc:
+            print("OpenROS could not apply", key, str(exc)[:120], file=sys.stderr)
+            failures.append("ip/settings")
     for path, rows in tables.items():
         # Bridge-wide policy was loaded before port attachment.
         if path not in PERSIST or path == switching.SETTINGS:
@@ -591,9 +710,44 @@ def boot(tables):
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print("OpenROS could not apply", path, row[".id"], str(exc)[:120], file=sys.stderr)
                 failures.append(path)
+    try:
+        rules.install(rules.compiled(tables))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("OpenROS could not apply the rules of the VRFs", str(exc)[:120], file=sys.stderr)
+        failures.append(rules.RULE)
     if failures:
         raise ValueError("Incomplete section replay: " + ", ".join(sorted(set(failures))))
     detect.boot()
+
+
+CONF6 = Path("/proc/sys/net/ipv6/conf")
+
+
+def unlearned():
+    """A router takes no address of its own from router advertisements, unless its settings say so. What an interface
+    learned before it became a router, such as while it started, goes."""
+    for folder in CONF6.glob("*"):
+        try:
+            if folder.name in ("all", "default") or (folder / "accept_ra").read_text().strip() == "2" or (folder / "forwarding").read_text().strip() == "0":
+                continue
+        except OSError:
+            # The interface went meanwhile.
+            continue
+        dev, kept = folder.name, []
+        with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            # One by one: a flush of the learned addresses takes those of the configuration too, which have no origin.
+            for link in json.loads(net.command("ip", "-j", "-6", "addr", "show", "dev", dev)):
+                for item in link.get("addr_info", ()):
+                    if item.get("protocol") == "kernel_ra":
+                        net.command("ip", "-6", "addr", "del", f"{item['local']}/{item['prefixlen']}", "dev", dev)
+                    elif item.get("family", "inet6") == "inet6":
+                        kept.append(ip.ip_address(item["local"]))
+            # The prefix of an advertisement stays without its address until its time is up.
+            for route in json.loads(net.command("ip", "-j", "-6", "route", "show", "dev", dev, "proto", "kernel") or "[]"):
+                if "expires" in route and "/" in route["dst"] and not any(own in ip.ip_network(route["dst"]) for own in kept):
+                    net.command("ip", "-6", "route", "del", route["dst"], "dev", dev, "proto", "kernel")
+        with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            net.command("ip", "-6", "route", "flush", "dev", dev, "proto", "ra")
 
 
 def forwarding():
@@ -604,14 +758,18 @@ def forwarding():
         for path, key in switches:
             enabled = (tables.get(path) or [{}])[0].get(key, True)
             Path("/proc/sys/net", SYSCTLS[path][key]).write_text(_encode(key, enabled) + "\n")
+        settle()
         # Linux resets certain IPv4 defaults when switching forwarding mode.
         for path, key in switches:
             for row in tables.get(path, []):
                 apply(path, None, {k:v for k,v in row.items() if k != key}, tables)
+        unlearned()
     except Exception:
         for path, key in switches:
             with suppress(OSError):
                 Path("/proc/sys/net", SYSCTLS[path][key]).write_text("0\n")
+        with suppress(OSError):
+            settle()
         raise
 
 
@@ -656,14 +814,11 @@ def change(path, verb, attrs):
         return _diagnostic(path, attrs)
     if path in PROVIDERS:
         return PROVIDERS[path].change(path, verb, attrs)
-    if path == "queue/simple":
-        return _queue(verb, attrs)
     from openros_management import change as native, cli
     ref = attrs.pop(".id", None)
     if path == "system/note":
-        if set(attrs) != {"note"}:
-            raise ValueError("Expected note")
-        net.atomic(Path("/etc/openros/note.txt"), attrs["note"]+"\n")
+        import openros_note
+        openros_note.save(attrs)
         return attrs
     if path == "quick-set":
         if not attrs:
@@ -687,7 +842,7 @@ def change(path, verb, attrs):
             if kind == "tunnel":
                 attrs["proto"] = TUNNELS[path]
                 if attrs["proto"] == "ip6tnl":
-                    attrs["mode"] = "ipip6"
+                    attrs["mode"] = "any"
                 address = ip.IPv6Address if attrs["proto"] in ("ip6gre", "ip6tnl") else ip.IPv4Address
                 for k in ("remote", "local"):
                     raw = attrs.pop(k+"-address", "")
@@ -713,6 +868,17 @@ def change(path, verb, attrs):
         dev = matches[0]["name"]
         if verb == "remove":
             cli("interface", "remove", dev)
+        elif path == "ip/vrf" and verb == "move":
+            target = next((r["name"] for r in read(path, {}) if r[".id"] == attrs["destination"]), None)
+            if target is None and attrs["destination"] != "end":
+                raise ValueError("Choose an existing VRF or the end")
+            cli("ip", "vrf", "move", dev, "before=" + (target or ""))
+        elif path == "ip/vrf" and verb == "set":
+            if str(attrs.get("table", "")) in ("", str(matches[0]["table"])):
+                attrs.pop("table", None)
+            words = [f"{k}={'yes' if v is True else 'no' if v is False else v}" for k, v in attrs.items() if k != "name"]
+            if words:
+                cli("ip", "vrf", "set", dev, *words)
         else:
             native("interface", verb, {"name": dev, **{k:str(v).lower() for k,v in attrs.items() if k != "name"}})
         return {".id": _id(dev)}

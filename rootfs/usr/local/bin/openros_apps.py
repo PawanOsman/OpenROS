@@ -19,17 +19,19 @@ APP, SETTINGS, NETWORK = "app", "app/settings", "app/network"
 SINGLE = {SETTINGS}
 SCHEMAS = {
     APP: ("add set remove enable disable setup cleanup start stop restart update",
-          "*name *image description environment required-mounts #memory-max ?start-on-boot "
+          "name image description environment required-mounts #memory-max ?start-on-boot ~yaml "
           "!disabled !status !state !app-size !memory-current !swap-current !cpu-usec !cpu-usage !data-size "
           "!network-usage !update-image !update-status !auto-update !network !default-network !network-outgoing-access "
-          "!variables-to-use-in-environment !configs !project-page !category !app-store-url !image-title !version"),
+          "!variables-to-use-in-environment !configs !project-page !category !app-store-url !image-title !version !?installed"),
     SETTINGS: ("set", "#memory-max ?start-on-boot environment required-mounts update-app update-image "
                "download-path !old-download-path !assumed-download-path !assumed-media-path "
                "?auto-update ?show-in-webfig !update-status !pull-policy !network !max-running !memory-cap !disk !app-store-urls !disk-free"),
     NETWORK: ("set", "!name ?allow-outgoing-access !network !ip !status !interface !cmds !network-usage !rx-bytes !tx-bytes"),
 }
 HINTS = {
-    APP: "Applications share the OpenROS Container definitions. Add a pinned approved local image. "
+    APP: "Applications share the OpenROS Container definitions. Every approved image on this router that no application uses is "
+         "listed as not installed. Enable or Setup installs and starts it. Add takes a pinned approved local image, or yaml "
+         "with name and one service that uses an image on this router. "
          "Environment and Required Mounts are list names. Setup starts, Cleanup stops and drops temporary data. "
          "Disable pauses. Update replaces the stopped definition with the local image selected in App Settings. "
          "CPU usage is percent of one core since the last reading. Data size is charged shared memory including tmpfs.",
@@ -162,9 +164,35 @@ def change(path, verb, attrs):
         ref = attrs.get(".id")
         row = next((r for r in rows if r[".id"] == ref), None)
         if verb != "add" and row is None:
-            raise ValueError("Select a managed application")
+            offer = next((r for r in _offers(rows) if r[".id"] == ref), None)
+            if offer is None:
+                raise ValueError("Select a managed application")
+            if verb not in ("enable", "setup", "start") or attrs.keys() != {".id"}:
+                raise ValueError("This app is not installed. Enable it first")
+            title = _metadata({offer["image"]}).get(offer["image"], {}).get("image-title")
+            new = containers._edit(containers.MAIN, "add", {**_options(defaults), "name": offer["name"], "image": offer["image"],
+                                                            **({"comment": title} if title else {})}, state)
+            row = next(r for r in rows if r[".id"] == new[".id"])
+            verb, ref, attrs = "setup", row[".id"], {".id": row[".id"]}
         options = {ALIASES.get(k, k): v for k, v in attrs.items()}
         previous_image = None
+        if verb in ("add", "set") and options.get("yaml"):
+            described = _definition(options.pop("yaml"))
+            if verb == "set":
+                # What the definition leaves out goes back to its default.
+                missing = {k: "" for k in containers.OPTIONS & row.keys() if k not in described}
+                image = {"remote-image": described.pop("remote-image", "")}
+                if image["remote-image"] not in ("", row["image"]):
+                    containers._image(image)
+                    if image["image"] != row["image"]:
+                        described["image"] = image["image"]
+                if described.get("name") == row["name"]:
+                    del described["name"]
+                described = {**missing, **described}
+            options = {**described, **options}
+        options.pop("yaml", None)
+        if verb == "add" and not options.get("name"):
+            raise ValueError("Enter a name and an image, or a definition as yaml")
         if verb == "add":
             options = {**_options(defaults), **options}
         if (verb in ("start", "setup") and defaults.get("auto-update") and row["name"] == defaults["update-app"]
@@ -212,7 +240,118 @@ def change(path, verb, attrs):
 
 def _public(row):
     fields = {value: key for key, value in ALIASES.items()}
-    return {fields.get(k, k): v for k, v in row.items()}
+    return {fields.get(k, k): v for k, v in containers._public(containers.MAIN, row).items() if k != "env"}
+
+
+def _document(text):
+    """Read an application definition. Only plain values are accepted: no tags, no references."""
+    import yaml
+    if len(text.encode()) > 32768:
+        raise ValueError("The application definition is too long")
+    try:
+        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(event, yaml.AliasEvent) or getattr(event, "tag", None):
+                raise ValueError("Tags and references are not supported in an application definition")
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, RecursionError):
+        raise ValueError("The application definition is not valid YAML") from None
+    if not isinstance(data, dict) or not isinstance(data.get("services"), dict) or len(data["services"]) != 1:
+        raise ValueError("An application definition needs a name and one service")
+    name, service = next(iter(data["services"].items()))
+    if not isinstance(service, dict):
+        raise ValueError("Describe the service with its image and options")
+    return data, str(name), service
+
+
+def _pairs(value):
+    items = [f"{k}={'' if v is None else v}" for k, v in value.items()] if isinstance(value, dict) else value
+    if not isinstance(items, list) or not all(isinstance(v, (str, int, float)) for v in items):
+        raise ValueError("Expected a list in the application definition")
+    return [str(v) for v in items]
+
+
+def _megabytes(value):
+    match = re.fullmatch(r"(\d{1,12})([bkmg]?)b?", str(value).lower())
+    if not match:
+        raise ValueError("Expected a size such as 64m in the application definition")
+    size = int(match[1]) * {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[match[2]]
+    return -(-size >> 20)
+
+
+SERVICE = {"image": "remote-image", "hostname": "hostname", "domainname": "domain-name", "working_dir": "workdir",
+           "stop_signal": "stop-signal", "cpuset": "cpu-list"}
+SIZES = {"mem_limit": "memory-max", "shm_size": "shm-size"}
+
+
+def _definition(text):
+    """Container properties of an application definition."""
+    data, name, service = _document(text)
+    if data.keys() - {"name", "descr", "services", "page", "category"}:
+        raise ValueError("Not supported in an application definition: " + ", ".join(sorted(map(str, data.keys() - {
+            "name", "descr", "services", "page", "category"})))[:120])
+    options = {"name": str(data.get("name") or name)}
+    if data.get("descr"):
+        options["comment"] = str(data["descr"])
+    for key, value in service.items():
+        if key in SERVICE:
+            options[SERVICE[key]] = str(value)
+        elif key in SIZES:
+            options[SIZES[key]] = _megabytes(value)
+        elif key == "environment":
+            options["env"] = "\n".join(_pairs(value))
+        elif key in ("extra_hosts", "dns", "tmpfs"):
+            items = _pairs([value] if isinstance(value, str) else value)
+            if key == "tmpfs":
+                # path, or path:size=8m,mode=0700
+                items = [_scratch(item) for item in items]
+            options["hosts" if key == "extra_hosts" else key] = ",".join(items)
+        elif key == "stop_grace_period":
+            options["stop-time"] = str(value).removesuffix("s")
+        elif key == "restart":
+            policy, _, limit = str(value).partition(":")
+            policy = {"unless-stopped": "always", "False": "no", "True": "always"}.get(policy, policy)
+            options.update({"restart-policy": policy, **({"restart-max-count": limit} if limit else {})})
+        elif key == "network_mode" and value in ("none", "slirp4netns"):
+            options["allow-outgoing-access"] = value != "none"
+        else:
+            raise ValueError(f"OpenROS does not support {str(key)[:40]} in an application definition"
+                             + (". Containers have no published ports" if key == "ports" else ""))
+    return options
+
+
+def _scratch(item):
+    path, _, options = item.partition(":")
+    given = dict(part.partition("=")[::2] for part in options.split(",") if part)
+    if given.keys() - {"size", "mode"}:
+        raise ValueError("Temporary storage takes a size and a mode")
+    return f"{path}:{_megabytes(given.get('size', '8m'))}:{given.get('mode', '')}".rstrip(":")
+
+
+def _written(row, labels, tag):
+    """The definition of an existing application. Environment values stay private."""
+    import yaml
+    service = {"image": tag or row["image"], "mem_limit": f"{row['memory-max']}m",
+               "network_mode": "slirp4netns" if row.get("allow-outgoing-access") else "none"}
+    service.update({key: row[name] for key, name in SERVICE.items() if key != "image" and row.get(name)})
+    if row.get("shm-size"):
+        service["shm_size"] = f"{row['shm-size']}m"
+    if row.get("env"):
+        service["environment"] = [line.partition("=")[0] + "=" for line in row["env"].split("\n")]
+    if row.get("hosts"):
+        service["extra_hosts"] = row["hosts"].split(",")
+    if row.get("dns"):
+        service["dns"] = row["dns"].split(",")
+    if row.get("tmpfs"):
+        service["tmpfs"] = [f"{m['dst']}:size={m['size']}m,mode={m['mode']}" for m in containers._tmpfs(row)]
+    if "stop-time" in row:
+        service["stop_grace_period"] = f"{row['stop-time']}s"
+    policy = row.get("restart-policy", "no")
+    if policy != "no":
+        service["restart"] = policy + (f":{row['restart-max-count']}" if policy == "on-failure" and row.get("restart-max-count") else "")
+    data = {"name": row["name"], **({"descr": row["comment"]} if row.get("comment") else {}),
+            **({"page": labels["project-page"]} if labels.get("project-page") else {}),
+            **({"category": labels["category"]} if labels.get("category") else {}), "services": {row["name"]: service}}
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
 
 
 def _counters(cid, pid, mode):
@@ -325,6 +464,20 @@ def _metadata(images):
     return result
 
 
+def _offers(rows, images=None):
+    """Images on this router that can become an app: approved ones that no definition uses, named after their tag."""
+    names, found = {row["name"].lower() for row in rows}, []
+    used = {row["image"] for row in rows}
+    for image in containers._images({containers.MAIN: rows}) if images is None else images:
+        name = image["tag"].rsplit("/", 1)[-1].partition(":")[0].partition("@")[0]
+        name = re.sub(r"[^A-Za-z0-9_-]", "-", name)[:32]
+        if not image["approved"] or image["name"] in used or not re.match("[A-Za-z]", name) or name.lower() in names:
+            continue
+        names.add(name.lower())
+        found.append({".id": "*" + image["name"][:16].upper(), "name": name, "image": image["name"]})
+    return found
+
+
 def _manifest(row, tables):
     selected = containers._selected(row,tables,containers.MOUNTS)
     mounts = [{"dst":m["dst"],"size-mib":m["size"]} for m in selected if m.get("src","tmpfs")=="tmpfs"]
@@ -368,11 +521,13 @@ def read(path):
         raise ValueError("Unknown application view")
     with containers._locked():
         tables = containers._load()["tables"]
-        if not tables[containers.MAIN]:
+        if path == NETWORK and not tables[containers.MAIN]:
             return []
-        live, _ = containers._instances(tables)
-        sizes = {r["name"]: r["size"] for r in containers._images(tables) if r["approved"]} if path == APP else {}
-        labels = _metadata({r["image"] for r in tables[containers.MAIN]} & sizes.keys())
+        live = containers._instances(tables)[0] if tables[containers.MAIN] else {}
+        images = [r for r in containers._images(tables) if r["approved"]] if path == APP else []
+        sizes, tags = {r["name"]: r["size"] for r in images}, {r["name"]: r["tag"] for r in images}
+        offers = _offers(tables[containers.MAIN], images)
+        labels = _metadata({r["image"] for r in (*tables[containers.MAIN], *offers)} & sizes.keys())
         try:
             values = json.loads(storage._read(METRICS, 4096))
             cache = {cid: values[cid] for cid, _ in live.values() if cid in values}
@@ -401,14 +556,21 @@ def read(path):
                     stage = "image unavailable"
                 if ref in live:
                     _usage(cache, live[ref][0], metrics)
-                row = {**_public(definition), "state": state, "status": state, "disabled": state == "paused",
+                row = {**_public(definition), "state": state, "status": state, "disabled": state == "paused", "installed": True,
                        "network": mode, "update-image": candidate, "app-size": sizes.get(definition["image"], ""),
                        "update-status": stage, "auto-update": bool(stage == "staged" and settings.get("auto-update")),
                        "default-network": "none", "app-store-url": STORE, **_manifest(definition, tables),
                        **labels.get(definition["image"], {}), **{k:v for k, v in metrics.items() if k not in ("rx-bytes", "tx-bytes")}}
                 row["network-outgoing-access"] = outgoing
+                row["yaml"] = _written(definition, labels.get(definition["image"], {}), tags.get(definition["image"]))
             result.append(row)
-        if path == APP:
+        for offer in offers:
+            public = labels.get(offer["image"], {})
+            result.append({**offer, "description": public.get("image-title", ""), "state": "stopped", "status": "not installed",
+                           "disabled": True, "installed": False, "app-size": sizes[offer["image"]], "app-store-url": STORE,
+                           "network": "none", "network-outgoing-access": False, "memory-max": settings["memory-max"],
+                           "yaml": _written({**offer, "memory-max": settings["memory-max"]}, public, tags[offer["image"]]), **public})
+        if path == APP and tables[containers.MAIN]:
             try:
                 storage._write(METRICS, json.dumps(cache).encode())
             except OSError:

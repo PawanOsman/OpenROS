@@ -27,7 +27,7 @@ SCHEMAS = {
 }
 SINGLE = set(SCHEMAS)
 HINTS = {
-    WEB: "Independent HTTP and HTTPS controls. Graphs require authentication. CRL and ACME expose public downloads only when explicitly enabled. SCEP gates the separate enrollment listener. Keep console access.",
+    WEB: "Independent HTTP and HTTPS controls. Graphs require authentication. CRL and ACME expose public downloads only when explicitly enabled. SCEP gates the servers of certificate/scep-server, at their paths and on a listener of their own. Keep console access.",
     USER: "Choose a minimum of 12–128 characters and up to four categories among lowercase, uppercase, digits and other characters. Passwords also have a 128-byte limit. Existing credentials are unchanged.",
     WOL: "Send one local wake frame to one unicast MAC. Omit interface only for an unambiguous neighbor. Delivery and power state are unknown.",
 }
@@ -65,7 +65,7 @@ def web_allowed(path, secure):
         return row["acme-challenge"] and not secure
     if path.startswith("/crl/"):
         return row["crl"]
-    if path == "/scep":
+    if path == "/scep" or path.startswith("/scep/"):
         return row["scep"]
     prefix = "secure-" if secure else ""
     if path in ("/graphs", "/graphs/", "/api/graphs"):

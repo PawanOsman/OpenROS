@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+# MVRP. The bridges that use it start this service, and it ends without an error when there are none.
+[ -x /usr/bin/python3 ] || exit 0
+/usr/bin/python3 -B /usr/local/bin/openros_mvrpd.py
+# A program that was told to stop is started again too. Only the last bridge that leaves the protocol ends it.
+[ $? = 0 ] || exit 1

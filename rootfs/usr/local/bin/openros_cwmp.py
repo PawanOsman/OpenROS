@@ -25,7 +25,7 @@ import openros_storage as storage
 
 PATH = "tr069-client"
 SINGLE = {PATH}
-SCHEMAS = {PATH: ("set", "?enabled acs-url username password ?periodic-inform-enabled "
+SCHEMAS = {PATH: ("set reset-tr069-config", "?enabled acs-url username password ?periodic-inform-enabled "
                   "?connection-request-enabled connection-request-url connection-request-address "
                   "connection-request-username connection-request-password !request-key-set !parameter-key "
                   "#periodic-inform-interval provisioning-code client-certificate serial-number "
@@ -35,7 +35,7 @@ HINTS = {PATH: "HTTPS CWMP. Optional connection requests use the router's HTTPS 
                "Set its advertised HTTPS URL, a single ACS source IP and separate Digest credentials. "
                "Use a unique random password of at least 16 characters. Requests trigger an outbound Inform only."}
 DEFAULTS = {PATH: {"enabled": False, "acs-url": "", "username": "", "password": "",
-                   "periodic-inform-enabled": False, "periodic-inform-interval": 86400,
+                   "periodic-inform-enabled": True, "periodic-inform-interval": 86400,
                    "provisioning-code": "", "client-certificate": "", "serial-number": ""}}
 STATUS = Path("/run/openros-cwmp.json")
 REQUEST = Path("/run/openros-cwmp-request.json")
@@ -147,6 +147,12 @@ def _apply(t, old):
 
 def change(path, verb, attrs):
     packages.require(PATH)
+    if verb == "reset-tr069-config":
+        # Everything goes at once, so no secret can end up at another server.
+        with provider.locked("cwmp"):
+            for file in (DB.path, STATUS, REQUEST):
+                file.unlink(missing_ok=True)
+        return None
     def prepare(_, values):
         before = DB.load()[PATH][0]
         field = "connection-request-password"

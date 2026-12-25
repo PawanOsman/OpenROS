@@ -15,6 +15,7 @@ import re
 import secrets
 from contextlib import contextmanager
 
+from openros_firewall_rules import schema
 from openros_network import atomic
 import openros_packages as packages
 
@@ -29,9 +30,12 @@ CUSTOM = {"make-static", "check-status", "reset-alert", "install", "uninstall", 
           "onboard", "resume", "cancel", "pause", "reload", "activate", "flush-cache", "wake-on-lan",
           "setup", "cleanup", "update", "display", "backlight", "send-email", "generate", "generate-id", "pair",
           "forget", "upload", "download", "close-session", "reset-status", "force-update",
-          "save-config-to", "restore-config-from", "generate-key", "import-key", "export-public-key", "copy-to", "restore-previous", "verify", "clear-cache", "reset-html", "save", "load", "reset-all-counters", "grant", "recalibrate", "flush", "accept-upload", "discard-upload", "revoke", "preview", "beep"}
-GLOBAL_ACTIONS = {("ip/dns/cache", "flush-cache"), ("iot/bluetooth/advertising-reports", "clear"),
-                  ("certificate/crl","generate"),
+          "save-config-to", "restore-config-from", "generate-key", "import-key", "export-public-key", "copy-to", "restore-previous", "verify", "clear-cache", "reset-html", "save", "load", "reset-all-counters", "reset-counters-all", "grant",
+          "eject-drive", "trim", "scan", "scrub", "scrub-cancel", "reset-drift",
+          "sign", "import", "export-certificate", "create-certificate-request", "sign-certificate-request", "add-acme", "acme-renew", "add-scep", "scep-renew", "issued-revoke", "recalibrate", "flush", "accept-upload", "discard-upload", "revoke", "preview", "beep"}
+GLOBAL_ACTIONS = {("mpls/mangle", "reset-counters-all"), ("ip/ipsec/active-peers", "kill-connections"),
+                  ("ip/ipsec/installed-sa", "flush"), ("ip/dns/cache", "flush-cache"), ("iot/bluetooth/advertising-reports", "clear"),
+                  ("certificate/crl","generate"), ("disk", "scan"),
                   ("tool/ip-scan", "refresh"), ("tool/romon/discovery", "refresh"),
                   ("interface/wifi/scan", "refresh"), ("interface/wifi/flat-snoop", "refresh"),
                   ("caps-man/caps-scanner", "refresh"), ("interface/wireless/scanner", "refresh"),
@@ -41,52 +45,66 @@ GLOBAL_ACTIONS = {("ip/dns/cache", "flush-cache"), ("iot/bluetooth/advertising-r
                   ("interface/lte/esim", "provision"),
                   ("iot/lora/traffic", "clear"), ("iot/wiliot", "clear"),
                   ("iot/wiliot/bluetooth-traffic", "clear"), ("iot/wiliot/mqtt-traffic", "clear"),
-                  ("ip/proxy/access", "reset-all-counters"), ("ip/proxy/cache", "reset-all-counters"),
-                  ("ip/proxy/direct", "reset-all-counters"),
+                  *((f"ip/proxy{menu}", verb) for part in ("access", "cache", "direct")
+                    for menu, verb in ((f"/{part}", "reset-counters-all"), (f"-https/{part}", "reset-all-counters"))),
                   ("tool/apptraffic/applications", "clear"), ("tool/apptraffic/categories", "clear")}
 # Providers already implemented by the native management adapters. ! read-only,
 # ? boolean, # unsigned integer, * required on creation, + creation only.
 NATIVE = {
-    "interface": ("set enable disable", "!name !type #mtu !mac-address !state ?disabled"),
+    "interface": ("set enable disable", "name !type #mtu !mac-address !state ?disabled"),
     "interface/bridge": ("add remove", "*name !running !mtu ?disabled"),
     "interface/bridge/port": ("add remove", "*interface *bridge"),
     "interface/vlan": ("add remove", "*name *#vlan-id *interface !running ?disabled"),
     "interface/wireguard": ("add remove", "*name #listen-port !public-key ?disabled"),
-    "interface/wireguard/peers": ("add remove", "*interface *allowed-address endpoint *public-key #persistent-keepalive"),
+    "interface/wireguard/peers": ("add remove", "*interface allowed-address endpoint *public-key #persistent-keepalive"),
     "ip/address": ("add remove", "*address !network *interface !dynamic"),
-    "ipv6/address": ("add remove", "*address *interface !dynamic"),
-    "ip/route": ("add set remove enable disable", "*dst-address gateway interface routing-table pref-source #distance #metric ?blackhole ?disabled comment !immediate-gateway !scope !belongs-to !afi !?dynamic !?active !?managed !detail !status !vrf-interface !nexthops !weight !local-address"),
-    "ipv6/route": ("add set remove enable disable", "*dst-address gateway interface routing-table pref-source #distance #metric ?blackhole ?disabled comment !immediate-gateway !scope !belongs-to !afi !?dynamic !?active !?managed !detail !status !vrf-interface !nexthops !weight !local-address"),
-    "ip/dns": ("set", "servers ?allow-remote-requests"),
-    "ip/neighbor": ("", "!interface !address !mac-address !identity !version !platform !board-name !interface-name !age !uptime !discovered-by !ip-address !ipv6-address !software-id"),
-    "ip/pool": ("add remove", "*name *ranges"),
-    "ip/firewall/address-list": ("add set enable disable remove", "*list *address ?disabled comment"),
-    "ip/service": ("", "!service !state"),
+    "ipv6/address": ("add set remove enable disable", "address from-pool from-pool-policy *interface ?eui-64 ?advertise ?no-dad "
+                     "?auto-link-local ?disabled comment !?dynamic !?invalid !?deprecated !?slave !vrf !actual-interface !?global "
+                     "!?link-local !valid !preferred"),
+    "ip/route": ("add set remove enable disable", "*dst-address gateway interface routing-table pref-source #distance #metric ?blackhole check-gateway ?disabled comment #scope #target-scope !immediate-gateway !belongs-to !afi !?dynamic !?active !?managed !detail !status !vrf-interface !nexthops !weight !local-address"),
+    "ipv6/route": ("add set remove enable disable", "*dst-address gateway interface routing-table pref-source #distance #metric ?blackhole check-gateway ?disabled comment #scope #target-scope !immediate-gateway !belongs-to !afi !?dynamic !?active !?managed !detail !status !vrf-interface !nexthops !weight !local-address"),
+    "ip/dns": ("set", "servers ?allow-remote-requests #max-udp-packet-size query-server-timeout query-total-timeout"
+                      " #max-concurrent-queries #max-concurrent-tcp-sessions #cache-size cache-max-ttl address-list-extra-time"
+                      " use-doh-server ?verify-doh-cert #doh-max-server-connections #doh-max-concurrent-queries doh-timeout vrf"
+                      " !#cache-used"),
+    "ip/neighbor": ("", "!interface !address !mac-address !identity !version !platform !board-name !interface-name !age !uptime !discovered-by !ip-address !ipv6-address !software-id"
+                    " !?ipv6 !unpacking !ports !system-description !system-caps !system-caps-enabled"),
+    "ip/pool": ("add set remove", "*name *ranges next-pool comment"),
+    "ip/firewall/address-list": ("add set enable disable remove", "*list *address timeout ?disabled comment ?dynamic"),
+    "ip/service": ("set enable disable", "!name !proto #port available-from certificate tls-version #max-sessions vrf ?disabled "
+                   "!?dynamic !?invalid !?connection !local !remote"),
     "ip/dhcp-client": ("add set remove enable disable renew release",
-        "*+interface name ?add-default-route #default-route-distance ?use-peer-dns use-broadcast dhcp-options ~script "
+        "*+interface name add-default-route #default-route-distance default-route-tables check-gateway ?use-peer-dns ?use-peer-ntp "
+        "use-broadcast dhcp-options ~script #dscp #vlan-priority "
         "?disabled comment !status !address !gateway !dhcp-server !expires-after !primary-dns !secondary-dns "
-        "!primary-ntp !secondary-ntp"),
-    "ip/dhcp-client/option": ("add set remove", "*name *#code *value !raw-value !preset comment"),
+        "!primary-ntp !secondary-ntp !?invalid !?dynamic"),
+    "ip/dhcp-client/option": ("add set remove", "*name *#code value !raw-value !?preset comment"),
     "ip/dhcp-server": ("add set remove enable disable",
         "*name *+interface *address-pool lease-time gateway dns dhcp-option dhcp-option-set "
-        "?always-broadcast authoritative ?conflict-detection ~lease-script ?disabled comment !status !running"),
-    "ip/dhcp-server/setup": ("add", "*interface *ranges gateway dns name address-pool lease-time ?disabled comment"),
+        "?always-broadcast authoritative ?conflict-detection relay bootp-support dynamic-lease-identifiers "
+        "?add-arp ?add-dns-entries add-dns-entries-suffix address-lists server-address delay-threshold bootp-lease-time "
+        "insert-queue-before parent-queue ?allow-dual-stack-queue ~lease-script ?disabled comment !status !running !?invalid"),
+    "ip/dhcp-server/setup": ("add", "*interface *ranges network gateway dns ?no-dns name address-pool lease-time relay authoritative "
+        "?conflict-detection dynamic-lease-identifiers ?disabled comment"),
     "ip/dhcp-server/config": ("set", "store-leases-disk !last-stored !status"),
     "ip/dhcp-server/network": ("add set remove",
-        "*+address gateway dns domain #netmask ?no-dns ?no-ntp wins-server ntp-server caps-manager "
+        "+address gateway dns domain #netmask ?no-dns ?no-ntp wins-server ntp-server caps-manager "
         "next-server boot-file-name dhcp-option dhcp-option-set comment"),
     "ip/dhcp-server/lease": ("add set remove enable disable make-static check-status",
-        "*address *+mac-address client-id server !active-address !active-mac-address !active-host-name "
+        "address *+mac-address client-id server !active-address !active-mac-address !active-host-name "
         "agent-circuit-id agent-remote-id !active-agent-circuit-id !active-agent-remote-id !active-class-id !age !last-seen "
-        "!active-client-id !active-server !expires-after !status !host-name !dynamic lease-time "
-        "?block-access ?always-broadcast dhcp-option dhcp-option-set ?disabled comment"),
-    "ip/dhcp-server/option": ("add set remove", "*name *#code *value !raw-value ?force comment"),
+        "!active-client-id !active-server !expires-after !status !host-name !?dynamic !?blocked lease-time "
+        "?block-access ?always-broadcast dhcp-option dhcp-option-set address-lists rate-limit queue-type insert-queue-before "
+        "parent-queue ?allow-dual-stack-queue routes ?disabled comment"),
+    "ip/dhcp-server/option": ("add set remove", "*name *#code value !raw-value ?force comment"),
     "ip/dhcp-server/option/sets": ("add set remove", "*name *options comment"),
     "ip/dhcp-server/matcher": ("add set remove enable disable",
         "*name server *#code *value matching-type option-set address-pool ?disabled comment"),
     "ip/dhcp-server/alert": ("add set remove enable disable reset-alert",
-        "*+interface valid-server alert-timeout !unknown-server !status on-alert ?disabled comment"),
-    "ip/dns/static": ("add set remove enable disable", "*name address type forward-to ?match-subdomain ttl ?disabled comment"),
+        "*+interface valid-server alert-timeout !unknown-server !status !?invalid on-alert ?disabled comment"),
+    "ip/dns/static": ("add set remove enable disable move",
+                      "name regexp type address cname forward-to #mx-preference mx-exchange ns #srv-priority #srv-weight #srv-port"
+                      " srv-target text ttl ?match-subdomain address-list ?disabled comment"),
     "system/identity": ("set", "*name"),
     "system/resource": ("", "!uptime !version !board-name !cpu !memory !storage"),
     "system/script": ("add set remove run", "*name !owner policy !run-count !last-started !dont-require-permissions *~source comment"),
@@ -98,10 +116,8 @@ NATIVE = {
     "user": ("", "!name !uid"),
     "log": ("", "!time !topics !message !action"),
 }
-RULE = "*chain *action protocol src-address dst-address src-port dst-port in-interface out-interface " \
-       "connection-state src-address-list dst-address-list comment"
-NATIVE["ip/firewall/filter"] = ("add set enable disable remove move", RULE + " ?disabled")
-NATIVE["ip/firewall/nat"] = ("add set enable disable remove move", RULE + " to-addresses to-ports ?disabled")
+for kind in ("filter", "nat"):
+    NATIVE["ip/firewall/" + kind] = ("add set enable disable remove move reset-counters reset-counters-all", schema(4, kind))
 FILES = {
     "file": ("add set remove get-contents", "*name !type !size !creation-time !last-modified ~contents"),
     "system/sup-output": ("add", "name !size !creation-time !format"),
@@ -123,6 +139,7 @@ _PREVIOUS = {}
 REFERENCES = {
     "system/ptp/port": {"ptp": "system/ptp"},
     "routing/bgp/vpn": {"instance": "routing/bgp/instance", "vrf": "ip/vrf"},
+    "routing/bgp/evpn": {"instance": "routing/bgp/instance"},
     "interface/vpls": {"bridge": "interface/bridge"},
     "interface/vpls/ldp": {"bridge": "interface/bridge"},
     "interface/wifi/capsman/routeros/cap": {"controller":"interface/wifi/capsman/routeros"},
@@ -134,16 +151,15 @@ REFERENCES = {
     "interface/l2tp-ether": {"bridge": "interface/bridge"},
     **{"interface/ethernet/switch/" + key: {"switch": "interface/ethernet/switch"}
        for key in ("acl", "rule", "host", "vlan", "fdb/unicast-fdb", "fdb/multicast-fdb")},
-    "ip/hotspot": {"profile": "ip/hotspot/profile"},
-    "ip/hotspot/profile": {"ssl-certificate": "certificate"},
+    "ip/hotspot": {"profile": "ip/hotspot/profile", "address-pool": "ip/pool"},
+    "ip/hotspot/profile": {"ssl-certificate": "certificate", "trial-user-profile": "ip/hotspot/user/profile"},
+    "ip/hotspot/user/profile": {"address-pool": "ip/pool", "queue-type": "queue/type", "parent-queue": "queue/simple"},
     "ip/reverse-proxy": {"certificate": "certificate", "interface": "interface"},
     "ip/upnp/interfaces": {"interface": "interface"},
     "ip/nat-pmp/interfaces": {"interface": "interface"},
     "ip/media": {"interface": "interface"},
-    "ip/proxy": {"interface": "interface", "certificate": "certificate"},
-    "ip/proxy/access": {"layer7-protocol": "ip/firewall/layer7-protocol"},
-    "ip/proxy/direct": {"layer7-protocol": "ip/firewall/layer7-protocol"},
-    "ip/proxy/cache": {"layer7-protocol": "ip/firewall/layer7-protocol"},
+    "ip/proxy-https": {"interface": "interface", "certificate": "certificate"},
+    **{"ip/proxy-https/" + key: {"layer7-protocol": "ip/firewall/layer7-protocol"} for key in ("access", "direct", "cache")},
     "interface/l2tp-client": {"ipsec-peer": "ip/ipsec/peer", "profile": "ppp/profile"},
     "interface/l2tp-server/server": {"ipsec-peer": "ip/ipsec/peer", "default-profile": "ppp/profile"},
     "interface/ppp-client": {"profile": "ppp/profile"},
@@ -172,7 +188,7 @@ REFERENCES = {
                           "remote-key": "ip/ipsec/key", "keymat-provider": "system/keymat-provider"},
     "system/keymat-provider": {"certificate": "certificate", "ca-certificate": "certificate"},
     "ppp/pppoe-scan": {"interface": "interface"},
-    "ip/ipsec/policy/group": {"proposal": "ip/ipsec/proposal"},
+    "ip/ipsec/policy": {"peer": "ip/ipsec/peer", "proposal": "ip/ipsec/proposal", "group": "ip/ipsec/policy/group"},
     "interface/wifi/configuration": {"channel": "interface/wifi/channel", "security": "interface/wifi/security",
                                      "datapath": "interface/wifi/datapath", "rate": "caps-man/rates"},
     "caps-man/configuration": {"channel": "caps-man/channel", "security": "caps-man/security",
@@ -193,9 +209,12 @@ REFERENCES = {
     "routing/rip/static-neighbor": {"instance": "routing/rip/instance"},
     "routing/rip/interface-template": {"instance": "routing/rip/instance"},
     "ppp/secret": {"profile": "ppp/profile"},
+    "ppp/profile": {"queue-type": "queue/type", "parent-queue": "queue/simple", "insert-queue-before": "queue/simple",
+                    "remote-ipv6-prefix-pool": "ipv6/pool", "dhcpv6-pd-pool": "ipv6/pool"},
     "port/remote-access": {"port": "port", "interface": "interface/wireguard"},
     "ip/socks/access": {"user": "ip/socks/users"},
     "ip/socksify": {"socks5-user": "ip/socks/users"},
+    "ip/firewall/nat": {"socksify-service": "ip/socksify"},
     "tool/netwatch": {"up-script":"system/script","down-script":"system/script","test-script":"system/script",
                       "certificate":"certificate"},
     "special-login": {"port": "port"},
@@ -210,7 +229,7 @@ REFERENCES = {
     "interface/pptp-server": {"user": "ppp/secret"},
     "interface/l2tp-server": {"user": "ppp/secret"},
     "interface/pppoe-server": {"user": "ppp/secret"},
-    "queue/tree": {"parent": "queue/tree", "queue-type": {"path": "queue/type", "key": "type-name"}},
+    "queue/tree": {"queue": "queue/type"},
     "ipv6/dhcp-server": {"address-pool": "ipv6/pool", "prefix-pool": "ipv6/pool"},
     "system/logging": {"action": "system/logging/action"},
     "iot/mqtt/subscriptions": {"broker": "iot/mqtt/brokers"},
@@ -245,6 +264,10 @@ for _path in ("interface/wifi/configuration", "caps-man/configuration"):
     REFERENCES[_path].update({key: "interface/wifi/" + key for key in ("aaa", "steering", "interworking")})
 REFERENCES["interface/wifi/network"] = REFERENCES["interface/wifi/configuration"]
 CHOICES = {
+    "ip/service": {"tls-version": ["any", "only-1.2"]},
+    "ip/ssh": {"forwarding-enabled": ["both", "local", "remote", "no"], "password-authentication": ["no", "yes", "yes-if-no-key"],
+               "publickey-authentication-options": ["none", "touch-required", "verify-required"],
+               "host-key-size": ["2048", "4096", "8192"], "host-key-type": ["ed25519", "rsa"]},
     "user/skin": {"client": ["all","webfig","winbox"]},
     "user/aaa": {"default-group": ["read", "health"]},
     "interface/ppp-client": {"modem-init": ["ATE0","ATZ"], "dial-command": ["ATD","ATDT"]},
@@ -257,8 +280,7 @@ CHOICES = {
     "interface/wifi/capsman/routeros/cap": {"discovery":["address","dhcp","dns"]},
     "interface/wifi/capsman/routeros/ap": {"family":["wifi","wireless"]},
     "interface/vpls/bgp-vpls": {"bundle-mode":["access","aggregator"]},
-    "tool/traffic-monitor": {"traffic":["received","transmitted"],"trigger":["above","below","always"],
-                             "policy":["read","read,write"]},
+    "tool/traffic-monitor": {"traffic":["received","transmitted"],"trigger":["above","below","always"]},
     "mpls/traffic-eng/tunnel": {"role":["ingress","transit","egress"]},
     "mpls/traffic-eng/tunnel-path": {"topology-source":["manual","ospf"]},
     "system/routerboard/settings": {"cpu-mode":["regular","power-save"],"boot-protocol":["bootp","dhcp"],
@@ -270,12 +292,12 @@ CHOICES = {
     "system/routerboard/peer/settings": {"cpu-mode":["regular","power-save"],"boot-protocol":["bootp","dhcp"],
                                           "enter-setup-on":["any-key","delete-key"]},
     "caps-man/security": {"authentication-types": ["wpa2-psk", "wpa3-psk", "wpa2-psk,wpa3-psk", "wpa2-eap"]},
-    "mpls/mangle": {"chain": ["prerouting", "postrouting"], "exp": list(range(8)), "set-exp": list(range(8))},
+    "mpls/mangle": {"chain": ["forward", "output"], "exp": list(range(8)), "set-exp": list(range(8))},
     "system/routerboard/usb": {"power-control": ["auto", "on"]},
     "port": {"baud-rate": [1200,2400,4800,9600,19200,38400,57600,115200,230400,460800,921600],
              "data-bits": [5, 6, 7, 8], "parity": ["none", "odd", "even"], "stop-bits": [1, 2],
              "flow-control": ["none", "hardware", "software"]},
-    "ip/neighbor/discovery-settings": {"mode": ["tx-and-rx", "rx-only", "tx-only"], "protocol": ["mndp"]},
+    "ip/neighbor/discovery-settings": {"mode": ["tx-and-rx", "rx-only", "tx-only"]},
     "interface/l2tp-ether": {"encapsulation": ["udp", "ip"]},
     "interface/ethernet": {"duplex": ["full", "half"], "wake-on-lan": ["disabled", "magic"],
                            "fec-mode": ["auto", "off", "rs", "baser", "llrs"],
@@ -286,26 +308,28 @@ CHOICES = {
     "interface/ethernet/switch/rule": {"mac-protocol": ["ip", "ipv6", "arp"], "action": ["accept", "drop"]},
     "interface/ethernet/switch/qos/port": {"trust-l2":["ignore","trust","keep"], "trust-l3":["ignore","trust","keep"]},
     "interface/ethernet/switch/qos/tx-queue": {"schedule":["strict-priority","low-priority-group","high-priority-group"]},
-    "ip/hotspot/ip-binding": {"type": ["blocked", "bypassed"]},
-    "interface/dot1x/client": {"eap-methods": ["eap-tls", "eap-peap", "eap-ttls"]},
+    "ip/hotspot/profile": {"nas-port-type": ["wireless-802.11", "ethernet", "cable"], "mac-auth-mode": ["mac-as-username", "mac-as-username-and-password"]},
+    "ip/hotspot/user/profile": {"open-status-page": ["always", "http-login"]},
+    "ip/hotspot/ip-binding": {"type": ["regular", "blocked", "bypassed"]},
+    "ip/hotspot/walled-garden": {"action": ["allow", "deny"]},
+    "ip/hotspot/walled-garden/ip": {"action": ["accept", "drop", "reject"]},
+    "interface/dot1x/client": {"eap-methods": ["eap-tls", "eap-peap", "eap-ttls", "eap-mschapv2"]},
     "interface/wifi/security": {"authentication-types": ["wpa2-psk", "wpa3-psk", "wpa2-psk,wpa3-psk", "wpa2-eap"],
                                 "eap-methods": ["eap-tls", "eap-peap", "eap-ttls"]},
     "interface/wireless/security-profiles": {"authentication-types": ["wpa2-psk", "wpa3-psk", "wpa2-psk,wpa3-psk", "wpa2-eap"],
                                              "eap-methods": ["eap-tls", "eap-peap", "eap-ttls"]},
     "ipv6/dhcp-client": {"request": ["info", "address", "prefix", "address,prefix"]},
     "snmp/community": {"security": ["none", "private"]},
-    "system/logging/action": {"type": ["memory", "remote"]},
+    "system/logging/action": {"type": ["memory", "disk", "echo", "email", "remote", "script"]},
     "system/gps": {"coordinate-format": ["dd","ddmm","dm","dms"]},
     "system/ups": {"alarm-setting":["immediate","delayed","low-battery","none"]},
-    "user-manager/user/group": {"outer-auths":["pap","chap","pap,chap","eap-ttls","pap,eap-ttls","chap,eap-ttls","pap,chap,eap-ttls"],
-                                "inner-auths":["pap","chap","pap,chap"]},
     "container/mounts":{"mode":["rw","ro"]},
-    "openflow/switch":{"version":["1.3","1.4","1.5"]},
-    "user-manager/attribute":{"value-type":["string","integer","ipaddr"],"packet-types":["Access-Accept"]},
+    "openflow/switch":{"version":["default","1","1.3","1.4","1.5"],"verify-peer":["if-cert-present","required","none"]},
+    "user-manager/attribute":{"value-type":["hex","ip-address","ip6-prefix","string","uint32"],"packet-types":["access-accept"]},
     "routing/ospf/instance": {"version": [2, 3]},
     "routing/ospf/area": {"type": ["default", "stub", "nssa"]},
     "routing/rip/instance": {"afi": ["ipv4", "ipv6"]},
-    "queue/type": {"kind": ["pfifo", "sfq", "fq-codel"]},
+    "queue/type": {"kind": ["bfifo", "cake", "codel", "fq-codel", "mq-pfifo", "none", "pcq", "pfifo", "red", "sfq"]},
     "iot/mqtt/brokers": {"qos": [0, 1, 2], "will-message-qos": [0, 1, 2]},
     "iot/mqtt/subscriptions": {"qos": [0, 1, 2]},
     "dude/probes": {"condition": ["above", "below"]},
@@ -319,6 +343,8 @@ CHOICES = {
     "port/remote-access": {"protocol": ["rfc2217", "raw"]},
     "ip/socks": {"authentication-method": ["password"], "version": ["5"], "vrf": ["main"]},
     "ip/socks/access": {"action": ["allow", "deny"]},
+    "ip/proxy/access": {"action": ["allow", "deny", "redirect", "url-append"]},
+    **{"ip/proxy/" + key: {"action": ["allow", "deny"]} for key in ("direct", "cache")},
     "iot/bluetooth/scanners": {"filter-duplicates": ["off", "keep-newest", "keep-oldest", "keep-unique", "recent"]},
     "interface/macsec": {"hardware-offload": ["off", "phy", "mac"]},
     "interface/macsec/profile": {"cipher": ["gcm-aes-128", "gcm-aes-256"]},
@@ -330,14 +356,17 @@ CHOICES = {
     "dude/links/link-type": {"style":["solid","dashed","dotted"]},
     "dude/snmp-profiles": {"version":["2c","3"]},
     "ip/traffic-flow/target": {"version": ["1", "5", "9", "ipfix", "10"]},
-    "ip/dns/static": {"type": ["A", "AAAA", "FWD"]},
-    "tool/netwatch": {"script-policy":["read","read,write"],
-                      "type": ["simple", "icmp", "tcp-conn", "http-get", "https-get", "dns"],
+    "ip/route": {"check-gateway": ["none", "arp", "ping", "bfd"]},
+    "ip/dhcp-client": {"check-gateway": ["none", "arp", "ping"]},
+    "ipv6/route": {"check-gateway": ["none", "arp", "ping", "bfd"]},
+    "ip/dns/static": {"type": ["A", "AAAA", "CNAME", "FWD", "MX", "NS", "NXDOMAIN", "SRV", "TXT"]},
+    "tool/netwatch": {"type": ["simple", "icmp", "tcp-conn", "http-get", "https-get", "dns"],
                       "record-type": ["A", "AAAA", "NS", "MX"]},
     "lcd": {"color-scheme": ["dark", "light"]},
     "ipv6/nd/settings": {"ra-ignored-options": ["none", "mtu", "dns", "dns,mtu"]},
     "interface/lte/apn": {"ip-type": ["ipv4", "ipv6", "ipv4v6"], "authentication": ["none","pap","chap","mschapv2"]},
     "ip/ipsec/key": {"algorithm": ["ecdsa-p256", "ecdsa-p384", "rsa"]},
+    "ppp/profile": {"only-one": ["default", "no", "yes"], "use-ipv6": ["default", "no", "yes"], "use-encryption": ["default", "no", "yes", "required"]},
     "certificate/settings": {"crl-store": ["system", "ram"], "builtin-trust-store-group": ["default", "all", "custom", "untrusted"]},
     "certificate/scep-ra": {"fingerprint-algorithm": ["sha256", "sha384", "sha512"]},
     "ip/cloud/back-to-home-user": {"file-access-mode": ["none", "read", "read-write"]},
@@ -390,12 +419,27 @@ def fields(spec):
     return result
 
 
+# Values a command on a certificate takes. No certificate keeps them.
+CERTIFICATE_ACTIONS = {"ca": "sign", "ca-crl-host": "sign", "reason": "issued-revoke", "file-name": "import", "passphrase": "import",
+                       "no-key-export": "import", "type": "export-certificate", "export-passphrase": "export-certificate",
+                       "key-passphrase": "create-certificate-request", "challenge-password": "create-certificate-request",
+                       **dict.fromkeys(("directory-url", "domain-names", "eab-kid", "eab-key-b64"), "add-acme"),
+                       **dict.fromkeys(("scep-url", "ca-identity", "refresh"), "add-scep")}
+
+
+# What the original has on its console and in no window.
+UNSEEN = [["Routing", "IS-IS", 112, 22, [[title, "routing/isis/" + menu, "routeros", kind, "", {}, []] for title, menu, kind in (
+    ("Instance", "instance", "table"), ("Interface Template", "interface-template", "table"),
+    ("Interface", "interface", "view"), ("Neighbor", "neighbor", "view"), ("LSP", "lsp", "view"))]],
+    ["Routing", "EVPN", 112, 22, [["EVPN", "routing/bgp/evpn", "routeros", "table", "", {}, []]]]]
+
+
 @lru_cache(maxsize=1)
 def registry():
     import openros_runtime as runtime
     bindings = {**NATIVE, **FILES, **PACKAGE_VIEWS, **CATALOG_VIEW, **JOBS, **runtime.SCHEMAS}
     result = {}
-    for group, menu, priority, icon, tabs in json.loads(CATALOG.read_text()):
+    for group, menu, priority, icon, tabs in [*json.loads(CATALOG.read_text()), *UNSEEN]:
         if any(t[1] == "interface/vpls" for t in tabs):
             tabs.append(["LDP VPLS", "interface/vpls/ldp", "routeros", "table", "", {}, []])
         if any(t[1] == "interface/ethernet/switch" for t in tabs):
@@ -405,6 +449,12 @@ def registry():
                                               ("Buffer Pools","pool"),("Port Buffers","port-pool"),("Class Buffers","tc-bind"))])
         if any(t[1] == "interface/ethernet/switch/qos/port" for t in tabs):
             tabs.append(["Local DCB", "interface/ethernet/switch/qos/dcb", "routeros", "table", "", {}, []])
+        if any(t[1] == "ip/proxy" for t in tabs):
+            tabs.extend([[title,"ip/proxy"+suffix,"routeros","table","",{},[]]
+                         for title,suffix in (("Inserts","/inserts"),("Lookups","/lookups"),("Refreshes","/refreshes"),
+                                              ("HTTPS Cache","-https"),("HTTPS Access","-https/access"),
+                                              ("HTTPS Cache Rules","-https/cache"),("HTTPS Direct","-https/direct"),
+                                              ("HTTPS Connections","-https/connections"),("HTTPS Contents","-https/cache-contents"))])
         if any(t[1] == "interface/vpls/bgp-vpls" for t in tabs):
             tabs.extend([[title,"interface/vpls/bgp-vpls/"+suffix,"routeros","table","",{},[]]
                          for title,suffix in (("BGP Peers","peer"),("BGP Routes","route"),("LACP Members","lag"))])
@@ -526,6 +576,8 @@ def registry():
                     entry["actionOnly"] = "copy-to"
                 if path == "file/cloud-backup" and entry["key"] == "secret-download-key":
                     entry.update(secret=True,actionOnly="download")
+                if path=="certificate" and key in CERTIFICATE_ACTIONS:
+                    entry["actionOnly"] = CERTIFICATE_ACTIONS[key]
                 if path=="certificate/crl" and key in ("serial-number","reason","days-valid"):
                     entry["actionOnly"] = "generate" if key=="days-valid" else "revoke"
                 if path=="system/figman/generate-id" and key=="days-valid":
@@ -583,7 +635,8 @@ def require(path):
     return p
 
 
-def _validate(page, values, *, creating=False):
+def _validate(page, values, *, creating=False, clears=False, waits=False):
+    """clears: the menu takes an empty number or switch as "not set". waits: also one that a row cannot run without."""
     options = {f["key"]: f for f in page["fields"] if not f["ro"]}
     if set(values) - options.keys():
         raise ValueError("Unknown or read-only setting")
@@ -599,7 +652,9 @@ def _validate(page, values, *, creating=False):
             raise ValueError("Property too long")
         if any(not c.isprintable() and not (field["type"] == "multilinestring" and c in "\r\n\t") for c in val):
             raise ValueError("Invalid character")
-        if field["type"] == "bool":
+        if val == "" and clears and not creating and (waits or not field.get("required")):
+            pass
+        elif field["type"] == "bool":
             if val.lower() not in BOOL:
                 raise ValueError("Expected yes or no")
             val = BOOL[val.lower()]
@@ -618,6 +673,8 @@ def validate_settings(data):
         raise ValueError("Section settings exceed limits")
     import openros_runtime as runtime
     for path, rows in data["tables"].items():
+        if path == runtime.rules.ORDER:
+            continue  # No menu. The policy rules check it.
         p = registry().get(path)
         if path in _PREVIOUS:
             p = dict(_PREVIOUS[path], status="configuration-only")
@@ -665,6 +722,9 @@ def _stored(path, page, verb, attrs):
             raise ValueError("Entry missing")
         if verb == "add" and ref:
             raise ValueError("Unexpected object selector")
+        left = attrs.pop("left-as", ref if verb == "remove" else "") if verb in ("remove", "set") and path in ("interface/list", "routing/table") else ""
+        if left and not runtime.GONE.fullmatch(left):
+            raise ValueError("Expected the number of the list")
         if verb in ("remove", "enable", "disable") and attrs:
             raise ValueError("Unexpected properties")
         if verb in ("enable", "disable"):
@@ -683,6 +743,18 @@ def _stored(path, page, verb, attrs):
                 rows.append(after)
             if any(row is not after and after.get("name") and row.get("name") == after["name"] for row in rows):
                 raise ValueError("Duplicate name")
+        # A list that undo brings back: what kept its number names the list again.
+        was = {**before, "name": left} if after and left else before
+        if path == "interface/list" and was and (not after or after["name"] != was["name"]):
+            # Members follow a list that gets another name, and stay when it goes.
+            now = after["name"] if after else left
+            for member in state["tables"].get("interface/list/member", []):
+                if member["list"] == was["name"]:
+                    member["list"] = now
+            for row in rows:
+                for key in ("include", "exclude"):
+                    if was["name"] in row.get(key, "").split(","):
+                        row[key] = ",".join(now if name == was["name"] else name for name in row[key].split(","))
         validate_settings(state)
         if path in runtime.PERSIST:
             sysctl_snapshot = runtime.apply(path, before, after, state["tables"])
@@ -691,11 +763,14 @@ def _stored(path, page, verb, attrs):
         except OSError:
             if path in runtime.SYSCTLS:
                 for file, value in reversed(sysctl_snapshot.items()):
-                    file.write_text(value + "\n")
+                    with suppress(FileNotFoundError):  # an interface that went meanwhile
+                        file.write_text(value + "\n")
             elif path in runtime.PERSIST:
                 runtime.apply(path, after, before, state["tables"])
             raise
-        return after or {}
+    if path in ("interface/list", "interface/list/member", "routing/table"):
+        runtime.follow(path, was, after, left or ref)
+    return after or {}
 
 
 def _review_values(path, row):
@@ -765,7 +840,22 @@ def read(path):
 
 
 def change(path, verb, attrs):
-    result = _change(path, verb, attrs)
+    from openros_rename import SERVICES, follow, owns, service, unnamed
+    row = None
+    if verb == "set" and "name" in attrs and (path == "interface/ethernet" or path in SERVICES):
+        from openros_management import rows_for
+        row = next((row for row in rows_for(path) if row[".id"] == attrs.get(".id")), None)
+        if row is None:
+            raise ValueError("Select one interface")
+    if verb == "add" and path in SERVICES and owns(path, attrs) and service(attrs.get("name")):
+        raise ValueError(f"failure: already have interface with name {attrs['name']}")
+    if row is not None and owns(path, row) and not owns(path, attrs):
+        unnamed(path, row)
+    if row is not None and owns(path, row) and owns(path, attrs):
+        follow(row, attrs, lambda others: _change(path, verb, {".id": row[".id"], **others}))
+        result = {".id": row[".id"], "name": attrs["name"]}
+    else:
+        result = _change(path, verb, attrs)
     if verb != "get-contents":
         from openros_admin import record
         record(path, verb, "management")
@@ -808,6 +898,9 @@ def _change(path, verb, attrs):
             if set(attrs) not in ({".id"}, {"name"}):
                 raise ValueError("Select one package")
             return packages.command([verb, next(iter(attrs.values()))])
+        if path == "routing/rule" and verb == "move":
+            import openros_routing_rules
+            return openros_routing_rules.move(attrs)
         if page["status"] == "configuration-only" or path in runtime.PERSIST:
             return _stored(path, page, verb, attrs)
         if path in runtime.SCHEMAS:
@@ -815,9 +908,18 @@ def _change(path, verb, attrs):
                 if set(attrs) != {".id", "destination"}:
                     raise ValueError("Select a rule and a destination or end")
                 return runtime.change(path, verb, attrs)
-            clean = _validate(page, {k: v for k, v in attrs.items() if k != ".id"}, creating=verb == "add")
-            if ".id" in attrs:
-                clean[".id"] = attrs[".id"]
+            # A provider names the menus whose numbers and switches it can unset in CLEARS.
+            # What a command takes besides the fields of its menu. The menu itself checks it.
+            own = {".id"} | {("routing/bgp/session", "clear"): {"flag"}, ("container", "kill"): {"signal"}, ("container", "save"): {"file"},
+                              ("ip/socksify", "remove"): {"left-as"},
+                              ("container", "run"): {"cmd", "entrypoint", "user", "workdir"}}.get((path, verb), set())
+            # A provider whose rows can wait for a value has waits(path).
+            waits = getattr(runtime.PROVIDERS.get(path), "waits", None)
+            waits = bool(waits and waits(path))
+            clean = _validate(page, {k: v for k, v in attrs.items() if k not in own}, waits=waits,
+                              creating=verb == "add" and not waits,
+                              clears=path in getattr(runtime.PROVIDERS.get(path), "CLEARS", ()))
+            clean.update({k: attrs[k] for k in own & attrs.keys()})
             result = runtime.change(path, verb, clean)
             if path in runtime.SECRET_FIELDS and isinstance(result, dict):
                 result = {k:v for k,v in result.items() if k not in runtime.SECRET_FIELDS[path]}
@@ -868,6 +970,12 @@ def dispatch(raw):
     p = registry()[path]
     if path == "system/clock" and args[n:] in ([], ["print"]):
         return False
+    # The network keeps an address, the menu everything else about an IPv6 one.
+    if path == "ipv6/address" and args[n:n + 1] == ["add"] and {t.partition("=")[0] for t in args[n + 1:] if "=" in t} - {
+            "interface", "address", "disabled"}:
+        from openros_ipv6_address import change as place
+        print(json.dumps(place("add", dict(t.split("=", 1) for t in args[n + 1:]))))
+        return True
     if path in NATIVE or path in LOCAL or not p["actions"]:
         return False
     if any("/" in s or " " in s for s in args[:n]):
@@ -883,10 +991,9 @@ def dispatch(raw):
     if path == "certificate" and verb == "add":
         tail = ["days-valid=" + a[5:] if a.startswith("days=") else a for a in tail]
     # These paths have pre-existing local forms with positional arguments.
-    if ((path in ("interface/bonding", "interface/macvlan", "interface/veth", "ip/vrf",
-                  "queue/simple") and verb in ("add", "remove", "set", "enable", "disable")
-         and not any(t.startswith(("*", ".id=", "numbers=")) for t in tail) and
-         not (path == "queue/simple" and verb in ("set", "remove"))) or
+    if ((path in ("interface/bonding", "interface/macvlan", "interface/veth", "ip/vrf")
+         and verb in ("add", "remove", "set", "enable", "disable", "move")
+         and not any(t.startswith(("*", ".id=", "numbers=")) for t in tail)) or
             (path == "system/note" and verb in ("set", "clear") and not any(t.startswith("note=") for t in tail))):
         return False
     if verb in ("print", "get", "find") and "print" in p["actions"]:
@@ -936,7 +1043,7 @@ def dispatch(raw):
         if ref.isdecimal() and int(ref) < len(rows):
             attrs[".id"] = rows[int(ref)][".id"]
         else:
-            matches = [r[".id"] for r in rows if r.get("name") == ref]
+            matches = [r[".id"] for r in rows if r.get("interface" if path == "queue/interface" else "name") == ref]
             if len(matches) != 1:
                 raise ValueError("Select one entry")
             attrs[".id"] = matches[0]

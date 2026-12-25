@@ -367,7 +367,8 @@ class Session:
         link, path, seq = self.choices[index]
         path = te.effective(path,self.row)
         if path["use-cspf"]:
-            end = path.get("egress-hop") or self.final
+            # A way over given hops goes on to the end of the tunnel.
+            end = not path.get("hops") and path.get("egress-hop") or self.final
             seq = te.compute(self.src,end,self.rate if rate is None else rate,path,self.links,self.topology,self.ted,self.ident)
             link = next((candidate for candidate in self.links.values() if candidate.peer == seq[0]),None)
         return path,link,seq

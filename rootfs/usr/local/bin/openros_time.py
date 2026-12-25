@@ -1,11 +1,12 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Opt-in Chrony client/server settings and installed time zones for OpenROS."""
+"""Opt-in Chrony client/server settings, the clock and its time zone for OpenROS."""
 import csv
 from contextlib import contextmanager, suppress
 from copy import deepcopy
-from datetime import datetime
+import ctypes
+from datetime import date, datetime, time as daytime, timezone
 import fcntl
 import hashlib
 import ipaddress
@@ -17,6 +18,7 @@ import re
 import secrets
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -34,39 +36,91 @@ SERVER = "system/ntp/server"
 KEYS = SERVER + "/key"
 SECRET_FIELDS = {KEYS: {"key-value"}}
 SCHEMAS = {
-    CLOCK: ("set", "!time !date time-zone-name !gmt-offset !dst-active"),
+    CLOCK: ("set", "time date time-zone-name !gmt-offset !dst-active time-zone dst-delta dst-start dst-end"),
     ZONES: ("", "!name !active"),
-    CLIENT: ("set", "?enabled !mode ntp-servers !status !synchronized !reference !stratum !freq-drift "
+    CLIENT: ("set reset-drift", "?enabled !mode ntp-servers vrf !status !synchronized !reference !stratum !freq-drift "
              "!synced-server !synced-stratum !system-offset"),
     SERVERS: ("add set enable disable remove", "*address !resolved-address #min-poll #max-poll #key-id ?iburst ?disabled comment"),
     KEYS: ("add set remove", "*#key-id *key-value algorithm !key-set !key-bytes !used-by !enabled-sources !status"),
-    PEERS: ("", "!type !address !state !stratum !hpoll !reach !last-rx !offset !dispersion !jitter"),
-    SERVER: ("set", "?enabled allow !status"),
+    PEERS: ("", "!type !address !state !stratum !hpoll !reach !last-rx !offset !dispersion !jitter "
+            "!reference-id !ppoll !root-delay !root-dispersion !delay"),
+    SERVER: ("set", "?enabled ?broadcast ?multicast broadcast-addresses vrf ?use-local-clock #local-clock-stratum #key-id allow !status"),
 }
 SINGLE = {CLOCK, CLIENT, SERVER}
 HINTS = {
-    KEYS: "Chrony SHA256, SHA384 or SHA512 keys. Supply 32 to 64 bytes in hexadecimal. Referenced key IDs cannot be removed. "
+    KEYS: "Symmetric keys. Text without spaces makes an MD5 key, 32 to 64 bytes in hexadecimal a SHA256, SHA384 or SHA512 key. "
+          "Referenced key IDs cannot be removed. "
           "A zero key-id on an upstream disables authentication for that upstream.",
-    CLOCK: "Select an installed time-zone name. The system clock is synchronized through the NTP client.",
-    CLIENT: "Unicast Chrony client. Add servers first or supply a complete comma-separated list here. "
-            "Enabling the client lets Chrony adjust the system clock. Disabling also stops the NTP server.",
-    SERVERS: "Use one IP address or DNS name per entry. Poll intervals are exponents of two seconds, from 4 to 17.",
+    CLOCK: "Select an installed time-zone name, or manual to use time-zone, dst-delta, dst-start and dst-end. "
+           "Set time and date by hand while the NTP client is off.",
+    CLIENT: "Unicast Chrony client. Add servers or supply a complete comma-separated list here. "
+            "Enabling the client lets Chrony adjust the system clock.",
+    SERVERS: "Use one IP address or DNS name per entry. Poll intervals are exponents of two seconds, from 3 to 17.",
     PEERS: "Current Chrony sources and sample statistics. Offset, dispersion and jitter are in seconds.",
-    SERVER: "Unicast UDP 123 is off by default. Enable the NTP client and supply an explicit comma-separated "
-            "list of private IPv4 or IPv6 ULA network prefixes to allow.",
+    SERVER: "UDP 123 is off by default. Allow is a comma-separated list of private IPv4 or IPv6 ULA networks. Without one, "
+            "enabling the server allows all of them. Clients trust the time once the NTP client is synchronized or "
+            "use-local-clock is on. Broadcast sends the time to broadcast-addresses each minute, multicast to 224.0.1.1.",
 }
 STATE = Path("/etc/openros/time.json")
+LEARNED = Path("/run/openros-dhcp/time-servers.json")
 RUN = Path("/run/openros-time")
 CONFIG = RUN / "chrony.conf"
 KEYFILE = RUN / "keys"
 CONTROL = RUN / "daemon"
 PID = CONTROL / "chronyd.pid"
 SOCKET = CONTROL / "chronyd.sock"
+DRIFT = CONTROL / "drift"
 ZONEINFO = Path("/usr/share/zoneinfo")
 LOCALTIME = Path("/etc/localtime")
 TZNAME = Path("/etc/timezone")
 LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 DEFAULTS = {"min-poll": 6, "max-poll": 10, "iburst": True, "disabled": False}
+MANUAL = "manual"
+OFFSETS = {"time-zone": "+00:00", "dst-delta": "+00:00", "dst-start": "1970-01-01 00:00:00", "dst-end": "1970-01-01 00:00:00"}
+SERVING = {"broadcast": False, "multicast": False, "broadcast-addresses": "", "use-local-clock": False,
+           "local-clock-stratum": 5, "key-id": 0}
+NTP_GROUP = "224.0.1.1"
+ALGORITHMS = ("MD5", "SHA1", "SHA256", "SHA384", "SHA512")
+HEX = re.compile(r"(?:[0-9a-fA-F]{2}){32,64}")
+
+
+def _shift(value):
+    """Seconds of a UTC offset such as +02:00."""
+    match = re.fullmatch(r"([+-]?)([0-9]{1,2}):([0-5][0-9])", value) if isinstance(value, str) else None
+    if not match or int(match[2]) > 14:
+        raise ValueError("Expected a UTC offset such as +02:00")
+    return (int(match[2]) * 3600 + int(match[3]) * 60) * (-1 if match[1] == "-" else 1)
+
+
+def _moment(value):
+    """A local date and time as seconds, before any UTC offset is applied."""
+    try:
+        return int(datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    except (TypeError, ValueError):
+        raise ValueError("Expected a date and time such as 2026-03-29 03:00:00") from None
+
+
+def _manual_zone(manual):
+    """A time zone file with one fixed offset and at most one daylight saving period."""
+    base, delta = _shift(manual["time-zone"]), _shift(manual["dst-delta"])
+    # The start is in standard time and the end in daylight saving time, as clocks show them.
+    start, end = _moment(manual["dst-start"]) - base, _moment(manual["dst-end"]) - base - delta
+    moves = [(start, 1), (end, 0)] if delta and start < end else []
+
+    def label(seconds):
+        hours, minutes = divmod(abs(seconds) // 60, 60)
+        return "%s%02d%s" % ("-" if seconds < 0 else "+", hours, "%02d" % minutes if minutes else "")
+    names = [label(base), label(base + delta)]
+    abbreviations = b"".join(n.encode() + b"\0" for n in names)
+    kinds = struct.pack(">iBB", base, 0, 0) + struct.pack(">iBB", base + delta, 1, len(names[0]) + 1)
+
+    def block(form, moments):
+        counts = struct.pack(">6I", 0, 0, 0, len(moments), 2, len(abbreviations))
+        return (b"TZif2" + bytes(15) + counts + b"".join(struct.pack(form, when) for when, _ in moments)
+                + bytes(kind for _, kind in moments) + kinds + abbreviations)
+    hours, minutes = divmod(abs(base) // 60, 60)
+    footer = "\n<%s>%s%d:%02d\n" % (names[0], "" if base <= 0 else "-", hours, minutes)
+    return block(">i", []) + block(">q", moves) + footer.encode()
 
 
 def _zone(name):
@@ -79,6 +133,8 @@ def _zone(name):
 
 
 def _zone_name():
+    if not LOCALTIME.is_symlink() and TZNAME.is_file() and TZNAME.read_text().strip() == MANUAL:
+        return MANUAL
     if LOCALTIME.is_symlink():
         link = LOCALTIME.readlink()
         if not link.is_absolute():
@@ -93,26 +149,44 @@ def _zone_name():
     return ""
 
 
+def _current_zone(name):
+    if name == MANUAL:
+        with LOCALTIME.open("rb") as handle:
+            return ZoneInfo.from_file(handle, key=MANUAL)
+    return ZoneInfo(name) if name else None
+
+
+def _label(name):
+    """A router on which nobody chose a time zone has a manual one with no offset, which is UTC."""
+    if name not in ("", "UTC", "Etc/UTC"):
+        return name
+    saved = json.loads(STATE.read_text()) if STATE.exists() else {"zone": MANUAL}
+    return MANUAL if saved.get("zone") == MANUAL else name
+
+
 def clock():
     name = _zone_name()
-    if name:
-        now = datetime.now(ZoneInfo(name))
-    else:
-        now = datetime.now().astimezone()
+    now = datetime.now(_current_zone(name)) if name else datetime.now().astimezone()
     offset = now.strftime("%z")
     return {"time": now.strftime("%H:%M:%S"), "date": now.date().isoformat(),
-            "time-zone-name": name or now.tzname(), "gmt-offset": offset[:3] + ":" + offset[3:],
+            "time-zone-name": _label(name) or now.tzname(), "gmt-offset": offset[:3] + ":" + offset[3:],
             "dst-active": bool(now.dst()) if name else time.localtime().tm_isdst > 0}
 
 
-def _install_zone(name):
-    _zone(name)
-    if _zone_name() == name:
-        return
+def _install_zone(name, manual=None):
+    content = _manual_zone({**OFFSETS, **(manual or {})}) if name == MANUAL else None
+    if content is None:
+        _zone(name)
+        if _zone_name() == name:
+            return
     # Keep both files on their native filesystem for atomic replacement.
     pending = LOCALTIME.with_name(".openros-zone-" + secrets.token_hex(8))
     previous = TZNAME.read_text() if TZNAME.exists() else None
-    pending.symlink_to(ZONEINFO / name)
+    if content is None:
+        pending.symlink_to(ZONEINFO / name)
+    else:
+        pending.write_bytes(content)
+        pending.chmod(0o644)
     try:
         atomic(TZNAME, name + "\n")
         TZNAME.chmod(0o644)
@@ -127,6 +201,31 @@ def _install_zone(name):
     finally:
         pending.unlink(missing_ok=True)
     time.tzset()
+
+
+def _instant(values, zone):
+    """The moment that a local time and date name, each defaulting to now."""
+    now = datetime.now(zone) if zone else datetime.now().astimezone()
+    try:
+        day = date.fromisoformat(values["date"]) if "date" in values else now.date()
+        at = daytime.fromisoformat(values["time"]) if "time" in values else now.time().replace(microsecond=0)
+    except (TypeError, ValueError):
+        raise ValueError("Expected a date such as 2026-12-31 and a time such as 23:59:59") from None
+    if not 2000 <= day.year <= 2099 or at.tzinfo:
+        raise ValueError("Set a year from 2000 to 2099")
+    return datetime.combine(day, at, zone or now.tzinfo).timestamp()
+
+
+def _set_clock(when):
+    if _running():
+        raise ValueError("Turn the NTP client off to set the time by hand")
+    time.clock_settime(time.CLOCK_REALTIME, when)
+    # Keep the hardware clock in step where there is one, so a restart starts from this time.
+    with suppress(OSError):
+        utc = time.gmtime(when)
+        with open("/dev/rtc0", "wb", buffering=0) as rtc:
+            fcntl.ioctl(rtc, 0x4024700A, struct.pack("9i", utc.tm_sec, utc.tm_min, utc.tm_hour, utc.tm_mday,
+                                                     utc.tm_mon - 1, utc.tm_year - 1900, 0, 0, 0))
 
 
 def _address(value):
@@ -165,26 +264,51 @@ def _allow(value):
     return networks
 
 
+def _vrf(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", name):
+        raise ValueError("Invalid VRF name")
+    return name
+
+
+def _addresses(value):
+    found = [str(ipaddress.IPv4Address(part.strip())) for part in value.split(",") if part.strip()]
+    if len(found) > 16 or len(set(found)) != len(found):
+        raise ValueError("Use at most 16 distinct broadcast addresses")
+    for address in map(ipaddress.IPv4Address, found):
+        if address.is_multicast or address.is_unspecified or address.is_loopback:
+            raise ValueError("Expected the broadcast address of a network")
+    return found
+
+
 def validate_settings(data):
-    if (not isinstance(data, dict) or set(data) - {"keys"} != {"schema", "zone", "enabled", "servers", "server"}
+    if (not isinstance(data, dict) or set(data) - {"keys", "manual", "vrf"} != {"schema", "zone", "enabled", "servers", "server"}
             or type(data["schema"]) is not int or data["schema"] != 1 or type(data["enabled"]) is not bool
             or not isinstance(data["servers"], list) or len(data["servers"]) > 32
-            or not isinstance(data["server"], dict) or set(data["server"]) != {"enabled", "allow"}
-            or type(data["server"]["enabled"]) is not bool):
+            or not isinstance(data["server"], dict)
+            or set(data["server"]) - SERVING.keys() - {"vrf"} != {"enabled", "allow"}
+            or type(data["server"]["enabled"]) is not bool
+            or any(type(data["server"].get(k, v)) is not type(v) for k, v in SERVING.items())):
         raise ValueError("Invalid OpenROS time settings")
-    if data["zone"] != "":
+    manual = data.get("manual", {})
+    if not isinstance(manual, dict) or manual.keys() - OFFSETS.keys():
+        raise ValueError("Invalid manual time zone")
+    _manual_zone({**OFFSETS, **manual})
+    if data["zone"] not in ("", MANUAL):
         _zone(data["zone"])
+    for name in (data.get("vrf", "main"), data["server"].get("vrf", "main")):
+        _vrf(name)
     ids, addresses, keys = set(), set(), set()
     if not isinstance(data.get("keys", []), list) or len(data.get("keys", [])) > 64:
         raise ValueError("Use up to 64 symmetric NTP keys")
     for key in data.get("keys", []):
         if (not isinstance(key, dict) or set(key) - {"algorithm"} != {".id", "key-id", "key-value"}
-                or key.get("algorithm", "SHA256") not in ("SHA256", "SHA384", "SHA512")
+                or key.get("algorithm", _digest(key.get("key-value"))) not in ALGORITHMS
                 or not isinstance(key[".id"], str) or not re.fullmatch(r"\*[0-9A-F]{8}", key[".id"])
                 or key[".id"] in ids or type(key["key-id"]) is not int
                 or not 1 <= key["key-id"] <= 0xffffffff or key["key-id"] in keys
-                or not isinstance(key["key-value"], str) or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){32,64}", key["key-value"])):
-            raise ValueError("Use a unique positive NTP key ID and 32–64 bytes of hex key data")
+                or not isinstance(key["key-value"], str) or not re.fullmatch(r"[!-~]{1,128}", key["key-value"])
+                or key.get("algorithm") in ALGORITHMS[2:] and not HEX.fullmatch(key["key-value"])):
+            raise ValueError("Use a unique positive NTP key ID with key text without spaces, or 32–64 bytes in hexadecimal")
         ids.add(key[".id"])
         keys.add(key["key-id"])
     for row in data["servers"]:
@@ -198,16 +322,27 @@ def validate_settings(data):
             raise ValueError("Duplicate NTP server")
         addresses.add(addr)
         ids.add(row[".id"])
-        if not 4 <= row["min-poll"] <= row["max-poll"] <= 17:
-            raise ValueError("NTP poll exponents must satisfy 4 ≤ min-poll ≤ max-poll ≤ 17")
+        if not 3 <= row["min-poll"] <= row["max-poll"] <= 17:
+            raise ValueError("NTP poll exponents must satisfy 3 ≤ min-poll ≤ max-poll ≤ 17")
         comment = row.get("comment", "")
         if not isinstance(comment, str) or len(comment) > 256 or not comment.isprintable():
             raise ValueError("Invalid NTP server comment")
-    if data["enabled"] and not any(not row["disabled"] for row in data["servers"]):
-        raise ValueError("An enabled NTP client requires an active upstream server")
-    networks = _allow(data["server"]["allow"])
-    if data["server"]["enabled"] and (not data["enabled"] or not networks):
-        raise ValueError("Enable the NTP client and specify allowed LAN networks first")
+    server = {**SERVING, **data["server"]}
+    networks = _allow(server["allow"])
+    if not 1 <= server["local-clock-stratum"] <= 15:
+        raise ValueError("The local clock stratum is a number from 1 to 15")
+    _addresses(server["broadcast-addresses"])
+    if server["key-id"] and server["key-id"] not in keys:
+        raise ValueError("Choose an existing NTP key")
+    if server["key-id"] and (server["broadcast"] or server["multicast"]):
+        raise ValueError("Broadcasts of the time cannot be signed. A client that asks may use any key")
+    if server["enabled"] and not networks:
+        raise ValueError("Specify the private networks that may ask for the time")
+
+
+def _digest(value):
+    """The algorithm of a key for which none was chosen."""
+    return "SHA256" if HEX.fullmatch(str(value)) else "MD5"
 
 
 def _new(address):
@@ -216,7 +351,7 @@ def _new(address):
 
 
 def _initial():
-    data = {"schema": 1, "zone": "", "enabled": False, "servers": [], "server": {"enabled": False, "allow": ""}}
+    data = {"schema": 1, "zone": MANUAL, "enabled": False, "servers": [], "server": {"enabled": False, "allow": ""}}
     # Import only explicit legacy addresses. Do not activate a service on import.
     with suppress(OSError, ValueError, AttributeError):
         old = json.loads(Path("/etc/openros/config.json").read_text()).get("ntp_servers")
@@ -233,6 +368,9 @@ def _initial():
 @contextmanager
 def _locked():
     RUN.mkdir(mode=0o755, exist_ok=True)
+    if RUN.stat().st_mode & 0o777 != 0o755:
+        # A command has a strict umask, and chronyd reaches its own folder below this one without rights.
+        RUN.chmod(0o755)
     with (RUN / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = json.loads(STATE.read_text()) if STATE.exists() else _initial()
@@ -240,20 +378,50 @@ def _locked():
         yield data
 
 
+def _learned():
+    try:
+        found = json.loads(LEARNED.read_text())
+        return [str(ipaddress.IPv4Address(item)) for item in found][:8]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def follow(servers):
+    """Use the time servers of the DHCP leases next to the configured ones, while the NTP client is on."""
+    if servers == _learned():
+        return
+    with _locked() as data:
+        atomic(LEARNED, json.dumps(servers))
+        if data["enabled"]:
+            _stop()
+            _start(data)
+
+
 def _conf(data):
-    server = data["server"]
+    server = {**SERVING, **data["server"]}
     # Never include distribution, DHCP or user-supplied directive files.
-    lines = [f"pidfile {PID}", "cmdport 0", f"bindcmdaddress {SOCKET}", "rtcsync",
+    lines = [f"pidfile {PID}", "cmdport 0", f"bindcmdaddress {SOCKET}", "rtcsync", f"driftfile {DRIFT}",
              "port 123" if server["enabled"] else "port 0"]
+    if data.get("vrf", "main") != "main":
+        lines.append("bindacqdevice " + _vrf(data["vrf"]))
     if data.get("keys"):
         lines.append(f"keyfile {KEYFILE}")
-    for row in data["servers"]:
+    for row in data["servers"] if data["enabled"] else ():
         if not row["disabled"]:
             lines.append(f"server {_address(row['address'])} minpoll {row['min-poll']} maxpoll {row['max-poll']}"
                          + (" iburst" if row["iburst"] else "")
                          + (f" key {row['key-id']}" if row.get("key-id") else ""))
+    own = {row["address"] for row in data["servers"]}
+    # The servers of the DHCP clients that may name them. The addresses are checked again here.
+    lines.extend(f"server {address} iburst" for address in _learned() if data["enabled"] and address not in own)
     if server["enabled"]:
         lines.extend("allow " + cidr for cidr in _allow(server["allow"]))
+        if server.get("vrf", "main") != "main":
+            lines.append("binddevice " + _vrf(server["vrf"]))
+        if server["use-local-clock"]:
+            lines.append(f"local stratum {server['local-clock-stratum']}")
+        targets = _addresses(server["broadcast-addresses"]) if server["broadcast"] else []
+        lines.extend("broadcast 60 " + address for address in [*targets, *([NTP_GROUP] if server["multicast"] else [])])
     return "\n".join(lines) + "\n"
 
 
@@ -303,9 +471,23 @@ def _stop():
         os.close(fd)
 
 
+def _wanted(data):
+    """chronyd ends at once when it has neither a source nor anyone to serve."""
+    return data["server"]["enabled"] or data["enabled"] and (any(not row["disabled"] for row in data["servers"]) or bool(_learned()))
+
+
+def _reset_drift():
+    """Forget the measured frequency error of the local clock."""
+    DRIFT.unlink(missing_ok=True)
+    # struct timex: modes, padding, offset, freq and the rest. ADJ_FREQUENCY is 2.
+    state = ctypes.create_string_buffer(struct.pack("I4xqq", 2, 0, 0), 512)
+    if ctypes.CDLL(None, use_errno=True).adjtimex(state) < 0:
+        raise OSError(ctypes.get_errno(), "Unable to reset the clock frequency")
+
+
 def _start(data):
     KEYFILE.unlink(missing_ok=True)
-    if not data["enabled"]:
+    if not _wanted(data):
         return
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ValueError("Safe Chrony process control unavailable")
@@ -322,7 +504,9 @@ def _start(data):
     PID.unlink(missing_ok=True)
     SOCKET.unlink(missing_ok=True)
     if data.get("keys"):
-        atomic(KEYFILE, "".join(f"{k['key-id']} {k.get('algorithm', 'SHA256')} HEX:{k['key-value']}\n" for k in data["keys"]))
+        atomic(KEYFILE, "".join("{} {} {}:{}\n".format(
+            k["key-id"], k.get("algorithm") or _digest(k["key-value"]), "HEX" if HEX.fullmatch(k["key-value"]) else "ASCII", k["key-value"])
+            for k in data["keys"]))
         os.chown(KEYFILE, 0, account.pw_gid)
         KEYFILE.chmod(0o640)
     atomic(CONFIG, _conf(data))
@@ -350,16 +534,25 @@ def _peers():
     jitter = {line[0]: line[7] for line in csv.reader(_query("-c", "sourcestats")) if len(line) >= 8}
     states = {"*": "selected", "+": "combined", "-": "excluded", "?": "unreachable",
               "x": "falseticker", "~": "unstable"}
+    details = {}
+    for line in "\n".join(_query("ntpdata")).split("\n\n"):
+        found = {k.strip(): v.strip() for k, sep, v in (part.partition(":") for part in line.splitlines()) if sep}
+        details[found.get("Remote address", "").split(" ")[0]] = found
     rows = []
     for fields in csv.reader(_query("-c", "sources")):
         if len(fields) < 10:
             continue
         kind, state, address, stratum, poll, reach, rx, offset, _, dispersion = fields[:10]
+        more = details.get(address, {})
+        known = more if more.get("Leap status", "").lower() != "not synchronised" and int(more.get("Total RX", "0") or 0) else {}
         rows.append({".id": "*" + hashlib.sha256(address.encode()).hexdigest()[:8].upper(),
                      "type": {"^": "server", "=": "peer", "#": "local"}.get(kind, kind),
                      "address": address, "state": states.get(state, state), "stratum": stratum,
                      "hpoll": poll, "reach": reach, "last-rx": rx, "offset": offset,
-                     "dispersion": dispersion, "jitter": jitter.get(address, "")})
+                     "dispersion": dispersion, "jitter": jitter.get(address, ""),
+                     **{name: known[label].split(" ")[0] for name, label in (
+                         ("ppoll", "Poll interval"), ("root-delay", "Root delay"), ("delay", "Peer delay"),
+                         ("root-dispersion", "Root dispersion"), ("reference-id", "Reference ID")) if label in known}})
     return rows
 
 
@@ -371,7 +564,8 @@ def _status(path, data):
             clients = [r for r in data["servers"] if r.get("key-id") == k["key-id"]]
             count = sum(not r["disabled"] for r in clients)
             result.append({".id": k[".id"], "key-id": k["key-id"], "key-set": True,
-                           "algorithm": k.get("algorithm", "SHA256"), "key-bytes": len(k["key-value"]) // 2,
+                           "algorithm": k.get("algorithm") or _digest(k["key-value"]),
+                           "key-bytes": len(k["key-value"]) // (2 if HEX.fullmatch(k["key-value"]) else 1),
                            "used-by": ",".join(r["address"] for r in clients), "enabled-sources": count,
                            "status": "configured" if not running else "upstream key" if count else
                                      "available to server" if data["server"]["enabled"] else "unused"})
@@ -392,7 +586,8 @@ def _status(path, data):
         return _peers() if active else []
     if path == SERVER:
         server = data["server"]
-        return [{**server, "status": "disabled" if not server["enabled"] else "running" if active else "stopped"}]
+        return [{"vrf": "main", **SERVING, **server,
+                 "status": "disabled" if not server["enabled"] else "running" if active else "stopped"}]
     stats = {}
     for line in (_query("tracking") if active else ()):
         key, sep, value = line.partition(":")
@@ -404,10 +599,10 @@ def _status(path, data):
     stratum = stats.get("Stratum", "")
     source_stratum = str(int(stratum) - 1) if sync and stratum.isdigit() and int(stratum) > 1 else ""
     addresses = [r["address"] for r in data["servers"]]
-    status = ("disabled" if not data["enabled"] else "stopped" if not active else
+    status = ("disabled" if not data["enabled"] else "waiting" if not _wanted(data) else "stopped" if not active else
               "synchronized" if sync else "waiting" if stats else "unknown")
     return [{"enabled": data["enabled"], "mode": "unicast", "ntp-servers": ",".join(addresses),
-             "servers": addresses, "status": status, "synchronized": sync, "reference": reference,
+             "servers": addresses, "vrf": data.get("vrf", "main"), "status": status, "synchronized": sync, "reference": reference,
              "stratum": stratum, "freq-drift": stats.get("Frequency", ""),
              "synced-server": addr[1] if sync and addr else "", "synced-stratum": source_stratum,
              "system-offset": stats.get("System time", "")}]
@@ -415,10 +610,11 @@ def _status(path, data):
 
 def read(path):
     if path == CLOCK:
-        return [clock()]
+        with _locked() as data:
+            return [{**clock(), **OFFSETS, **data.get("manual", {})}]
     if path == ZONES:
-        current = _zone_name()
-        return [{"name": name, "active": name == current} for name in sorted(available_timezones())
+        current = _label(_zone_name())
+        return [{"name": name, "active": name == current} for name in [MANUAL, *sorted(available_timezones())]
                 if name not in ("localtime", "posixrules") and not name.startswith(("right/", "posix/"))]
     if path not in SCHEMAS:
         raise ValueError("Unsupported time menu")
@@ -440,6 +636,8 @@ def _edit(data, path, verb, values):
                 raise ValueError("Select one NTP key")
         if verb!="add":
             clients = [s for s in servers if s.get("key-id")==row["key-id"]]
+            if data["server"].get("key-id") == row["key-id"]:
+                clients.append(data["server"])
             if verb=="remove" and clients:
                 raise ValueError("Detach all referencing NTP sources before removing this key")
             if verb=="set" and "key-id" in values:
@@ -452,8 +650,10 @@ def _edit(data, path, verb, values):
             raise ValueError("Invalid NTP key arguments")
         if "algorithm" in values:
             values["algorithm"] = str(values["algorithm"]).upper()
+        elif "key-value" in values and not HEX.fullmatch(str(values["key-value"])):
+            row.pop("algorithm", None)
         row.update(values)
-        return {".id": row[".id"], "key-id": row.get("key-id"), "algorithm": row.get("algorithm", "SHA256"), "key-set": True}
+        return {".id": row[".id"], "key-id": row.get("key-id"), "algorithm": row.get("algorithm") or _digest(row.get("key-value")), "key-set": True}
     if path == SERVERS:
         if verb == "add":
             row = _new(values.get("address"))
@@ -476,8 +676,10 @@ def _edit(data, path, verb, values):
             row["disabled"] = verb == "disable"
         return row
     if path == CLIENT:
-        if not values or values.keys() - {"enabled", "ntp-servers"}:
-            raise ValueError("Specify enabled or ntp-servers")
+        if not values or values.keys() - {"enabled", "ntp-servers", "vrf"}:
+            raise ValueError("Specify enabled, ntp-servers or vrf")
+        if "vrf" in values:
+            data["vrf"] = _device(values["vrf"])
         if "ntp-servers" in values:
             if not isinstance(values["ntp-servers"], str):
                 raise ValueError("Expected a comma-separated list of NTP servers")
@@ -486,18 +688,35 @@ def _edit(data, path, verb, values):
             data["servers"] = [old.get(addr) or _new(addr) for addr in map(_address, map(str.strip, items))]
         if "enabled" in values:
             data["enabled"] = values["enabled"]
-            if not data["enabled"]:
-                data["server"]["enabled"] = False
     elif path == SERVER:
-        if not values or values.keys() - {"enabled", "allow"}:
-            raise ValueError("Specify enabled or allow")
+        if not values or values.keys() - SERVING.keys() - {"enabled", "allow", "vrf"}:
+            raise ValueError("Specify writable NTP server settings")
+        if "vrf" in values:
+            _device(values["vrf"])
         data["server"].update(values)
+        if "broadcast-addresses" in values:
+            data["server"]["broadcast-addresses"] = ",".join(_addresses(values["broadcast-addresses"]))
         data["server"]["allow"] = ",".join(_allow(data["server"]["allow"]))
+        if values.get("enabled") and not data["server"]["allow"]:
+            data["server"]["allow"] = ",".join(map(str, LAN))
     elif path == CLOCK:
-        if values.keys() != {"time-zone-name"}:
-            raise ValueError("Only the time zone can be set manually")
-        _zone(values["time-zone-name"])
-        data["zone"] = values["time-zone-name"]
+        if not values or values.keys() - OFFSETS.keys() - {"time", "date", "time-zone-name"}:
+            raise ValueError("Specify the time, the date or the time zone")
+        if "time-zone-name" in values:
+            if values["time-zone-name"] != MANUAL:
+                _zone(values["time-zone-name"])
+            data["zone"] = values["time-zone-name"]
+        manual = {k: v for k, v in values.items() if k in OFFSETS}
+        if manual:
+            data["manual"] = {**data.get("manual", {}), **manual}
+
+
+def _device(name):
+    """A VRF that exists. main is the routing table without one."""
+    links = subprocess.run(["ip", "-j", "link", "show", "type", "vrf"], capture_output=True, text=True, timeout=5)
+    if _vrf(name) != "main" and name not in {link.get("ifname") for link in json.loads(links.stdout or "[]")}:
+        raise ValueError("Choose an existing VRF")
+    return name
 
 
 def _save(data):
@@ -508,19 +727,41 @@ def change(path, verb, attrs):
     if path not in SCHEMAS or verb not in SCHEMAS[path][0].split():
         raise ValueError("Unsupported time operation")
     with _locked() as before:
+        if verb == "reset-drift":
+            if attrs:
+                raise ValueError("Unexpected NTP client arguments")
+            active = _running()
+            if active:
+                _stop()
+            try:
+                _reset_drift()
+            finally:
+                if active:
+                    _start(before)
+            return _status(path, before)[0]
         updated = deepcopy(before)
         row = _edit(updated, path, verb, attrs.copy())
         validate_settings(updated)
         if path == CLOCK:
-            _save(updated)
-            try:
-                _install_zone(updated["zone"])
-            except (OSError, ValueError):
-                _save(before)
-                raise
+            asked = {k: v for k, v in attrs.items() if k in ("time", "date")}
+            # A client sends the time it shows along with other changes. Seconds of age are not a new time.
+            asked = asked if asked and abs(_instant(asked, _current_zone(_zone_name())) - time.time()) > 5 else {}
+            if asked and _running():
+                raise ValueError("Turn the NTP client off to set the time by hand")
+            zoned = attrs.keys() - {"time", "date"}
+            if zoned:
+                _save(updated)
+                try:
+                    if updated["zone"]:
+                        _install_zone(updated["zone"], updated.get("manual"))
+                except (OSError, ValueError):
+                    _save(before)
+                    raise
+            if asked:
+                _set_clock(_instant(asked, _current_zone(_zone_name())))
             return clock()
         active = _running()
-        restart = active != updated["enabled"] or (active and
+        restart = active != _wanted(updated) or (active and
                   (_conf(before) != _conf(updated) or before.get("keys") != updated.get("keys")))
         if restart:
             _stop()
@@ -541,8 +782,8 @@ def replay():
     if STATE.exists():
         with _locked() as data:
             if data["zone"]:
-                _install_zone(data["zone"])
-            if data["enabled"] and not _running():
+                _install_zone(data["zone"], data.get("manual"))
+            if _wanted(data) and not _running():
                 _start(data)
 
 

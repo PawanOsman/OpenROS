@@ -30,12 +30,16 @@ import tempfile
 import ipaddress
 import sys
 import threading
+import traceback
 import time
 from pathlib import Path
 from openros_management import management_config
 from openros_winbox_objects import ObjectService
 from openros_terminal import Channels
+import openros_winbox_shell_session as shell
 import openros_safemode as safe
+import openros_spawn
+import openros_system_accounts as accounts
 
 USERS_FILE = Path("/etc/openros/winbox-users.json")
 DEBUG = os.environ.get("OPENROS_WINBOX_DEBUG") == "1"
@@ -238,24 +242,29 @@ def save_users(path: Path, users: dict) -> None:
 def set_user_password(users: dict, username: str, password: str) -> None:
     from openros_site import check_password
     check_password(password)
-    if not username or len(password) < 12 or len(password.encode()) > 128 or any(c in password for c in "\0:\r\n"):
+    if not username or len(password) < 12 or len(password.encode()) > 128 or any(
+            c in password for c in "\0:\r\n") or username.startswith("@"):
         raise ValueError("Provide a username and a password of 12 to 128 bytes without colons or line breaks")
     salt = secrets.token_bytes(16)
     xg = make_validator(username, password, salt)
-    users[username] = {"salt": salt.hex(), "xg": xg.hex()}
+    # A new password changes neither the group of an account nor the addresses it may come from.
+    kept = {key: value for key, value in users.get(username, {}).items() if key != "expired"}
+    users[username] = {**kept, "salt": salt.hex(), "xg": xg.hex()}
 
 
 # ---------------------------------------------------------------------------
 # Encrypted transport
 # ---------------------------------------------------------------------------
 class WinBoxSession(threading.Thread):
-    def __init__(self, conn: socket.socket, addr, users_path: Path):
+    def __init__(self, conn: socket.socket, addr, users_path: Path, done=None):
         super().__init__(daemon=True)
+        self.done = done or SLOTS.release
         self.conn = conn
         self.addr = addr
         self.users_path = users_path
         self.objects = ObjectService()
         self.channels = Channels()
+        self.transfers, self.names = shell.Transfers(), shell.FileNames()
         self.users = load_users(users_path)
         self.stage = 0
         self.username = ""
@@ -325,7 +334,7 @@ class WinBoxSession(threading.Thread):
         self.username = body[:nul].decode("utf-8", "replace")
         x_a = body[nul + 1:]
         rec = self.users.get(self.username)
-        if not rec:
+        if not rec or not accounts.admitted(self.username, rec, self.addr[0]):
             self.log("login failed")
             return False
         self.salt = bytes.fromhex(rec["salt"])
@@ -476,74 +485,50 @@ class WinBoxSession(threading.Thread):
         return rep
 
     def _sysinfo_rep(self, msg: M2) -> M2:
-        """Reply to the initial [13,4] cmd=7 'system info' request (RouterOS
-        shape captured from genuine 7.24.8: capability flags + embedded info
-        message + version strings)."""
+        """Reply to the first request of a client: who it is, what it may do and what the router has."""
         rep = self._base_reply(msg)
-        # capability flags seen on RouterOS 7.24.8 (x86_64/CHR)
-        flags = {0x26: False, 0x1C: True, 0x13: False}
-        for k, v in flags.items():
-            rep.add(T_BOOL, k, v)
-        rep.add(T_DWORD, 0x0F, 32)
-        rep.add(T_DWORD, 0x10, 6)
-        rep.add(T_DWORD, SYS_TYPE, 2)
-        rep.add(T_DWORD, 0x0B, 0x9FFFE)
-        rep.add(T_DWORD, SYS_REQID, msg.get(SYS_REQID, 0))
-        # Embedded M2 'system info' payload: subtype + max-size dwords + name/version fields
-        info = M2()
-        info.add(T_DWORD, 0x0B, 0)  # max message size placeholder
-        info.add(T_DWORD, 0x0C, 0x1000)
-        info.add(T_DWORD, 0x0D, 0x1000)
-        info.add(T_DWORD, 0x0E, 0x1000)
-        info.add(T_DWORD, 0x0F, 0x1000)
-        info.add(T_DWORD, 0x10, 0x1000)
-        info.add(T_DWORD, 0x11, 0x1000)
-        info.add(T_DWORD, 0x12, 0x1000)
-        info.add(T_DWORD, 0x13, 0x1000)
-        info.add(T_DWORD, 0x14, 0x1000)
-        info.add(T_DWORD, 0x15, 0x1000)
-        info.add(T_DWORD, 0x16, 0x1000)
-        info.add(T_DWORD, 0x17, 0x1000)
-        info.add(T_DWORD, 0x18, 0x1000)
-        info.add(T_DWORD, 0x19, 0x1000)
-        info.add(T_DWORD, 0x1A, 0x1000)
-        info.add(T_DWORD, 0x1B, 0x1000)
-        info.add(T_DWORD, 0x1C, 0)
-        info.add(T_DWORD, 0x1D, 0)
-        info.add(T_DWORD, 0x1E, 0)
-        info.add(T_DWORD, 0x1F, 0)
-        info.add(T_DWORD, 0x65, 0)
-        info.add(T_DWORD, 0x66, 0)
-        info.add(T_DWORD, 0x64, 0)
-        info.add(T_BOOL, 0x68, True)
-        info.add(T_BOOL, 0x6A, True)
-        info.add(T_BOOL, 0x6B, False)
-        info.add(T_BOOL, 0x6C, False)
-        info.add(T_BOOL, 0x6E, True)
-        rep.add(T_MESSAGE, 0x28, info)
-        rep.add(T_STRING, 0x16, "default")
-        rep.add(T_STRING, 0x17, "7.24.8")
-        rep.add(T_STRING, 0x15, "OpenROS")
-        rep.add(T_STRING, 0x11, os.uname().machine)
-        return rep
+        rep.add(T_DWORD, SYS_TYPE, 2).add(T_DWORD, SYS_REQID, msg.get(SYS_REQID, 0))
+        return shell.login(rep, self.username)
+
+    def answer(self, msg: M2, reply: M2) -> bytes:
+        try:
+            return reply.serialize()
+        except (struct.error, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            # A table with one bad value must not end the session.
+            print("WinBox table", msg.one(T_DWORD_ARRAY, SYS_TO), "has a value it cannot send:", type(exc).__name__, file=sys.stderr)
+            return self.failed(msg, "The router could not write its answer").serialize()
+
+    def failed(self, msg: M2, text: str) -> M2:
+        rep = self._base_reply(msg)
+        rep.add(T_DWORD, SYS_TYPE, 2).add(T_DWORD, SYS_REQID, msg.one(T_DWORD, SYS_REQID) or 0)
+        return rep.add(T_DWORD, SYS_STATUS, 2).add(T_DWORD, SYS_ERRNO, 0xFE0006).add(T_STRING, SYS_ERRSTR, text)
 
     def dispatch(self, msg: M2) -> M2 | None:
         to = msg.one(T_DWORD_ARRAY, SYS_TO)
         cmd = msg.one(T_DWORD, SYS_CMD)
         reqid = msg.one(T_DWORD, SYS_REQID)
         msg.one(T_DWORD_ARRAY, SYS_FROM)
-        if to in ([17], [76]):
+        denied = accounts.refusal(self.username, self.addr[0], to, cmd, msg)
+        if denied:
             rep = self._base_reply(msg)
             rep.add(T_DWORD, SYS_TYPE, 2).add(T_DWORD, SYS_REQID, reqid or 0)
+            return rep.add(T_DWORD, SYS_STATUS, 2).add(T_DWORD, SYS_ERRNO, 0xFE0009).add(T_STRING, SYS_ERRSTR, denied)
+        # The history table shares [17] with the buttons for undo, redo and Safe Mode, whose commands start at 0x80000.
+        if to == [76] or to == [17] and 0x80000 <= (cmd or 0) < 0x90000:
+            rep = self._base_reply(msg)
+            rep.add(T_DWORD, SYS_TYPE, 2).add(T_DWORD, SYS_REQID, reqid or 0)
+            if to == [76] and shell.connect(self.channels, msg, rep):
+                return rep
             return self.channels.handle(to, cmd, msg, rep)
         # ---- WinBox 4.3 bootstrap (shaped from genuine RouterOS 7.24.8) ----
         if to == [13, 4] and cmd == 7:
             return self._sysinfo_rep(msg)
         if to == [120] and cmd == 5:
-            # open management session: returns a numeric session handle
+            # The kinds of router that Quick Set offers here.
+            from openros_winbox_wireless_windows import quick_set_modes
             rep = self._base_reply(msg)
             rep.add(T_DWORD, SYS_TYPE, 2)
-            rep.add(T_DWORD, 0x01, 64)
+            rep.add(T_DWORD, 0x01, quick_set_modes())
             rep.add(T_DWORD, SYS_REQID, reqid or 0)
             return rep
         if to == [24, 2] and cmd == 0xFE000D:
@@ -556,17 +541,16 @@ class WinBoxSession(threading.Thread):
         if to == [48, 5] and cmd == 0xFE000D:
             rep = self._base_reply(msg)
             rep.add(T_DWORD_ARRAY, SYS_FROM, [48, 5, 24, 33])
-            rep.add(T_BOOL, 0x1F6, True)
-            rep.add(T_BOOL, 0x1F7, False)
             rep.add(T_DWORD, SYS_TYPE, 2)
             rep.add(T_DWORD, SYS_REQID, reqid or 0)
-            rep.add(T_RAW, 0x1F5, b"")
-            return rep
-        if to == [2, 2] and cmd in (7, 4, 5):
+            return shell.note_reply(rep)
+        if to == [2, 2] and cmd in range(1, 8):
             from openros_winbox_gui import transfer
             rep = self._base_reply(msg)
             rep.add(T_DWORD, SYS_TYPE, 2)
             rep.add(T_DWORD, SYS_REQID, reqid or 0)
+            if cmd != 7 and self.transfers.handle(cmd, msg, rep):
+                return rep
             try:
                 result = transfer(self, cmd, msg.get(1), msg.get(STD_ID), msg.get(2, 32768))
                 if cmd == 7:
@@ -601,14 +585,31 @@ class WinBoxSession(threading.Thread):
         rep = self._base_reply(msg)
         rep.add(T_DWORD, SYS_TYPE, 2)
         rep.add(T_DWORD, SYS_REQID, msg.get(SYS_REQID) or 0)
-        return self.objects.handle(tuple(to), cmd, msg, rep)
+        if to not in (shell.OLD_FILES, shell.FILES):
+            with shell.remembered(to, cmd, self.username) as done:
+                rep = self.objects.handle(tuple(to), cmd, msg, rep)
+                if not rep.has(SYS_ERRNO):
+                    done()
+            if to == [13, 1] and cmd == 3 and not rep.has(SYS_ERRNO):
+                # The user changed the password in this session, which therefore goes on.
+                self.users = load_users(self.users_path)
+            return rep
+        return self.names.outgoing(self.objects.handle(tuple(to), cmd, self.names.incoming(msg), rep), to)
+
+    def unchanged(self):
+        """Whether the account and the rights of its group are still those of the login. Open windows get updates
+        without asking, so a session does not outlive its rights."""
+        return (load_users(self.users_path).get(self.username) == self.users[self.username]
+                and accounts.granted(self.username) == self.rights)
 
     def run(self):
+        openros_spawn.warm()
         try:
             self.conn.settimeout(30)
             if not self.handshake_loop():
                 time.sleep(0.4)
                 return
+            self.rights = accounts.granted(self.username)
             self.conn.settimeout(60)
             # Detect a silent broken route even while waiting for input.
             self.conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -619,41 +620,59 @@ class WinBoxSession(threading.Thread):
             while True:
                 if time.monotonic() >= deadline:
                     break
-                if load_users(self.users_path).get(self.username) != self.users[self.username]:
+                if not self.unchanged():
                     break
-                if self.objects.subscriptions or self.channels.windows or self.channels.mode is not None:
-                    for event in self.objects.notifications():
-                        self.send_raw(self.encrypt_message(event.serialize()))
-                    if not self.rxbuf and not select.select([self.conn], [], [], 1)[0]:
-                        continue
+                for event in self.objects.notifications():
+                    if event.get(SYS_FROM) in (shell.OLD_FILES, shell.FILES):
+                        event = self.names.outgoing(event, event.get(SYS_FROM))
+                    self.send_raw(self.encrypt_message(event.serialize()))
+                remote = shell.listening(self.channels)
+                ready = select.select([self.conn, *remote], [], [], 0 if self.rxbuf else 1)[0]
+                for descriptor in ready:
+                    if descriptor in remote:
+                        remote[descriptor].pump()
+                for event in self.channels.events():
+                    self.send_raw(self.encrypt_message(event.serialize()))
+                if not self.rxbuf and self.conn not in ready:
+                    continue
                 payload = self.read_frame()
                 if payload is None:
                     break
-                if load_users(self.users_path).get(self.username) != self.users[self.username]:
+                if not self.unchanged():
                     break
                 plain = self.decrypt_payload(payload)
                 if plain is None:
                     break
                 try:
                     msg = M2.parse(plain)
-                    with safe.session(self.channels.token):
-                        reply = self.dispatch(msg)
                 except (ValueError, IndexError, struct.error):
                     self.log("invalid message")
                     break
+                try:
+                    self.channels.by = "winbox", self.username
+                    with safe.session(self.channels.token):
+                        reply = self.dispatch(msg)
+                except Exception as exc:  # noqa: BLE001
+                    # A fault in one window must not close the others. The log says where it is.
+                    last = traceback.extract_tb(exc.__traceback__)[-1]
+                    print("WinBox request", msg.one(T_DWORD_ARRAY, SYS_TO), hex(msg.one(T_DWORD, SYS_CMD) or 0), "failed:",
+                          type(exc).__name__, f"in {Path(last.filename).name}:{last.lineno}", file=sys.stderr)
+                    reply = self.failed(msg, "The router could not do this. Its log has the details")
                 deadline = time.monotonic() + 300
                 if reply is not None:
-                    self.send_raw(self.encrypt_message(reply.serialize()))
+                    self.send_raw(self.encrypt_message(self.answer(msg, reply)))
                 for event in self.channels.events():
                     self.send_raw(self.encrypt_message(event.serialize()))
         except Exception:  # noqa: BLE001
             self.log("session closed")
         finally:
+            self.objects.tasks.close()
+            shell.hang_up(self.channels)
             try:
                 self.channels.disconnect()
             except Exception:
                 print("Safe Mode rollback failed, check recovery status", file=sys.stderr)
-            SLOTS.release()
+            self.done()
             try:
                 self.conn.close()
             except OSError:
@@ -679,6 +698,7 @@ def main() -> int:
     ap.add_argument("--listen", type=ipaddress.IPv4Address, default=None)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OPENROS_WINBOX_PORT", "8291")))
     ap.add_argument("--users", type=Path, default=USERS_FILE)
+    ap.add_argument("--managed", action="store_true", help="Listen as /ip service says and follow its changes")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--set-password", nargs=2, metavar=("USER", "PASSWORD"))
     mode.add_argument("--set-password-stdin", metavar="USER",
@@ -692,6 +712,16 @@ def main() -> int:
         except ValueError as exc:
             ap.error(str(exc))
         save_users(args.users, users)
+        return 0
+    accounts.serving()
+    openros_spawn.start()
+    if args.managed:
+        if not aes_cbc_encrypt:
+            raise SystemExit("WinBox requires python3-cryptography")
+        import openros_listeners
+        # The store is read on every new connection, as in serve().
+        openros_listeners.serve("openros-winbox", lambda conn, addr, context, done:
+                                WinBoxSession(conn, addr, args.users, done).start())
         return 0
     listen = args.listen or ipaddress.IPv4Address(management_config().get("OPENROS_LISTEN", "127.0.0.1"))
     serve(listen, args.port, args.users)

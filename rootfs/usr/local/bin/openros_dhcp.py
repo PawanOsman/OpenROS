@@ -8,6 +8,7 @@ Runtime leases and alerts are observations, never configuration records.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 import fcntl
 import hashlib
 import ipaddress as ip
@@ -17,18 +18,28 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import socket
 import subprocess
 import sys
 import syslog
 import time
 
-from openros_network import atomic, ips, name, number, valid_range, yes
+from openros_network import atomic, ips, name, number, pool_chain, pool_ranges, pool_text, valid_pool, yes
 
 LEASES = Path("/run/dnsmasq.leases")
 WATCH = Path("/run/openros-dhcp/alerts.json")
 OBSERVED = WATCH.with_name("observed.json")
 ALERT_LOCK = WATCH.with_name("monitor.lock")
+# What the leases changed on the rest of the router, whether a new lease changes more, and the names they gave.
+BOUND = WATCH.with_name("bound.json")
+FOLLOWED = WATCH.with_name("followed")
+HOSTS = Path("/run/openros-dhcp-names")
+TABLE = "openros_dhcp"
+MARK = "DHCP lease"
+# An entry of an address list ends by itself when nobody renews it. nft takes no more than some hundred days, and a lease
+# can last longer or have no end.
+LIFE, RENEW = 30 * 86400, 86400
 TABLES = {
     "server": ("servers", "interface", 128),
     "network": ("networks", "address", 512),
@@ -40,19 +51,30 @@ TABLES = {
 }
 FIELDS = {
     "server": "interface name address-pool lease-time gateway dns always-broadcast authoritative "
-              "conflict-detection dhcp-option dhcp-option-set lease-script disabled",
+              "conflict-detection dhcp-option dhcp-option-set lease-script disabled "
+              "relay bootp-support dynamic-lease-identifiers add-arp add-dns-entries add-dns-entries-suffix "
+              "address-lists server-address delay-threshold bootp-lease-time insert-queue-before parent-queue allow-dual-stack-queue",
     "network": "address gateway dns domain netmask no-dns no-ntp wins-server ntp-server caps-manager "
                "next-server boot-file-name dhcp-option dhcp-option-set",
     "lease": "address mac-address server lease-time client-id block-access always-broadcast "
-             "agent-circuit-id agent-remote-id dhcp-option dhcp-option-set disabled",
+             "agent-circuit-id agent-remote-id dhcp-option dhcp-option-set address-lists rate-limit queue-type insert-queue-before "
+             "parent-queue allow-dual-stack-queue routes disabled",
     "option": "name code value force",
     "sets": "name options",
     "matcher": "name server code matching-type value option-set address-pool disabled",
     "alert": "interface valid-server alert-timeout on-alert disabled",
 }
-BOOLEANS = {"disabled", "block-access", "always-broadcast", "conflict-detection", "force", "no-dns", "no-ntp"}
+BOOLEANS = {"disabled", "block-access", "always-broadcast", "conflict-detection", "force", "no-dns", "no-ntp",
+            "add-arp", "add-dns-entries", "allow-dual-stack-queue"}
+# How long a client waits for the address of another server before this one says that it cannot have it.
+AUTHORITATIVE = {"yes": 0, "after-2sec-delay": 2, "after-10sec-delay": 10, "no": None}
+IDENTIFIERS = "client-mac,client-id"
 ALIASES = {"dns-server": "dns", "dns-servers": "dns", "pool": "address-pool",
            "valid-servers": "valid-server", "caps-managers": "caps-manager"}
+
+
+class Unready(ValueError):
+    """The interface cannot serve now. The setup is kept, listed as invalid and left out of what runs."""
 
 
 def label(value):
@@ -69,7 +91,10 @@ def mac(value):
     return value
 
 
-def client_id(value):
+def client_id(value, text=False):
+    if text and re.fullmatch(r"[A-Za-z0-9_.@-]{3,64}", value):
+        # A client may also call itself by a name.
+        return value
     if not re.fullmatch(r"[0-9A-Fa-f]{1,2}(?::[0-9A-Fa-f]{1,2}){0,254}", value):
         raise ValueError("expected a colon-separated hexadecimal client ID")
     return ":".join(o.lower().zfill(2) for o in value.split(":"))
@@ -153,27 +178,135 @@ def option_data(value, gateway=None):
     return bytes(result)
 
 
-def encoded(data):
+# The options whose contents the server program knows. It takes a value for them in that form only: addresses, or text. Hex
+# digits it refuses for the first and sends to the client as text for the others.
+ADDRESSES = {1, 3, 6, 7, 9, 16, 21, 28, 32, 33, 41, 42, 44, 45, 48, 49, 50, 54, 65, 68, 69, 70, 71, 74, 92, 150}
+TEXTS = {12, 15, 17, 18, 40, 64, 66, 67, 100, 101, 114}
+LAST_SEEN, SEARCH = 91, 119
+
+
+class Unmatched(ValueError):
+    """The server program cannot compare this option."""
+
+
+def encoded(data, code):
+    """The bytes of an option in the spelling of the server program."""
+    if not data:
+        return ""
+    if code in ADDRESSES:
+        if len(data) % 4:
+            raise ValueError(f"DHCP option {code} takes IPv4 addresses, of four bytes each")
+        return ",".join(str(ip.IPv4Address(data[at:at + 4])) for at in range(0, len(data), 4))
+    if code in TEXTS:
+        # The program ends the text with a zero by itself for a client that wants one.
+        text = data.removesuffix(b"\0")
+        if not text or not all(32 <= byte < 127 for byte in text):
+            raise ValueError(f"DHCP option {code} takes printable ASCII text")
+        return '"' + text.decode().replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if code == SEARCH:
+        return ",".join(_domains(data))
+    if code == LAST_SEEN:
+        if len(data) != 4:
+            raise ValueError(f"DHCP option {code} takes a number of four bytes")
+        return str(int.from_bytes(data, "big"))
     # A bare single hex pair in dnsmasq is ambiguous with text or decimal.
     return f"{data[0]}b" if len(data) == 1 else data.hex(":")
 
 
-def span(c, dev, pool):
-    nets = [ip.IPv4Interface(v) for nic, v in c["addresses"] if nic == dev and ":" not in v]
+def _domains(data):
+    """The names in a list of search domains, as DNS writes them. A name can end in a part of an earlier one."""
+    names, start = [], 0
+    try:
+        while start < len(data):
+            labels, at, after = [], start, None
+            while size := data[at]:
+                if size >= 192:
+                    after, at = after or at + 2, (size & 63) << 8 | data[at + 1]
+                    if at >= start:
+                        raise ValueError
+                    continue
+                part = data[at + 1:at + 1 + size].decode("ascii")
+                if size > 63 or not re.fullmatch(r"[a-zA-Z0-9_-]{%d}" % size, part) or len(labels) > 126:
+                    raise ValueError
+                labels.append(part)
+                at += 1 + size
+            if not labels:
+                raise ValueError
+            names.append(".".join(labels))
+            start = after or at + 1
+    except (IndexError, ValueError):
+        raise ValueError(f"DHCP option {SEARCH} takes domain names in the format of DNS, such as 0x036C616200 for lab") from None
+    return names
+
+
+def spans(c, pool):
+    """The ranges a pool hands out, lowest first, with overlapping ones joined. The ranges of its next pool follow."""
+    found = []
+    for name_ in pool_chain(c, pool) or [pool]:
+        parts = _joined(c, name_)
+        for start, end in found:
+            # An address that an earlier pool has is not handed out twice.
+            parts = [part for low, high in parts for part in ((low, min(high, start - 1)), (max(low, end + 1), high))
+                     if part[0] <= part[1]] if any(low <= end and high >= start for low, high in parts) else parts
+        found += parts
+    return found
+
+
+def without(ranges, addresses):
+    """The ranges without these addresses."""
+    for low, high in ranges:
+        for address in sorted(address for address in addresses if low <= address <= high):
+            if low < address:
+                yield low, address - 1
+            low = address + 1
+        if low <= high:
+            yield low, high
+
+
+def _joined(c, pool):
+    joined = []
+    for first, last in sorted(pool_ranges(c["pools"].get(pool, pool))):
+        if joined and first <= joined[-1][1]:
+            joined[-1] = (joined[-1][0], max(joined[-1][1], last))
+        else:
+            joined.append((first, last))
+    return joined
+
+
+def span(c, dev, pool, relay=None):
+    """The lowest and highest address of a pool and the subnet that holds them."""
+    if relay:
+        # Clients behind a relay are not on the interface. Their DHCP network tells the subnet.
+        nets = [ip.IPv4Interface(v["address"]) for v in c["networks"].values()
+                if ip.IPv4Address(relay) in ip.IPv4Network(v["address"])]
+        if not nets:
+            raise Unready("Add the DHCP network of this relay address first")
+    else:
+        nets = [ip.IPv4Interface(v) for nic, v in c["addresses"] if nic == dev and ":" not in v]
     if pool == "static-only":
         subnets = {addr.network for addr in nets}
         if len(subnets) != 1:
-            raise ValueError("static-only needs one configured IPv4 subnet")
+            raise Unready("static-only needs one configured IPv4 subnet")
         subnet = subnets.pop()
         return subnet.network_address, subnet.broadcast_address, subnet
-    first, last = map(ip.IPv4Address, valid_range(c["pools"].get(pool, pool)).split(","))
+    ranges = spans(c, pool)
+    first, last = min(low for low, _ in ranges), max(high for _, high in ranges)
     candidates = [addr.network for addr in nets if first in addr.network and last in addr.network]
     if nets and not candidates:
-        raise ValueError("DHCP range outside the configured interface subnet")
+        raise Unready("DHCP range outside the configured interface subnet")
     subnet = max(candidates, key=lambda n: n.prefixlen, default=None)
     if subnet and (first == subnet.network_address or last == subnet.broadcast_address):
-        raise ValueError("DHCP range contains the network or broadcast address")
+        raise Unready("DHCP range contains the network or broadcast address")
     return first, last, subnet
+
+
+def unready(c, server):
+    """Why a server cannot run now, in words. Nothing when it can. A wrong value is refused in every case."""
+    try:
+        span(c, server["interface"], server["address-pool"], server.get("relay"))
+    except Unready as exc:
+        return str(exc)
+    return ""
 
 
 def origin(c, addr, target="all", live=False):
@@ -181,7 +314,10 @@ def origin(c, addr, target="all", live=False):
     for dev, server in c["servers"].items():
         if target not in ("all", server["name"]):
             continue
-        first, last, subnet = span(c, dev, server["address-pool"])
+        try:
+            first, last, subnet = span(c, dev, server["address-pool"], server.get("relay"))
+        except Unready:
+            continue
         if ((subnet and addr in subnet and addr not in (subnet.network_address, subnet.broadcast_address))
                 or live and not subnet and first <= addr <= last):
             matches.append(server["name"])
@@ -189,16 +325,38 @@ def origin(c, addr, target="all", live=False):
 
 
 def reservation(c, kv, replacing=None):
-    hardware = mac(kv.get("mac-address", ""))
-    addr = ip.IPv4Address(kv.get("address", ""))
-    server = origin(c, addr, kv.get("server", "all"))
-    if not server:
-        raise ValueError("reservation needs one matching DHCP server and subnet")
-    if any(ip.IPv4Interface(cidr).ip == addr for _, cidr in c["addresses"] if ":" not in cidr):
+    row = {**kv, "mac-address": mac(kv.get("mac-address", ""))}
+    if row.get("server", "all") == "all":
+        # The server with the subnet of the address. An entry no server has a subnet for waits for one.
+        row.pop("server", None)
+    elif not any(item["name"] == row["server"] for item in c["servers"].values()):
+        raise ValueError("There is no DHCP server " + row["server"])
+    if row.get("address") in (None, "", "0.0.0.0"):
+        # The client keeps the address it gets from the pool. The other settings of the entry count.
+        row.pop("address", None)
+        return row
+    addr = str(ip.IPv4Address(row["address"]))
+    if any(cidr.partition("/")[0] == addr for _, cidr in c["addresses"]):
         raise ValueError("address belongs to the router")
-    if any(m not in (hardware, replacing) and entry["address"] == str(addr) for m, entry in c["leases"].items()):
+    if any(entry.get("address") == addr and m not in (row["mac-address"], replacing) for m, entry in c["leases"].items()):
         raise ValueError("address already reserved")
-    return {**kv, "mac-address": hardware, "address": str(addr), "server": server}
+    return {**row, "address": addr}
+
+
+def served(c, entry):
+    """The name of the server that gives out a reserved address, or nothing while none does."""
+    if "address" not in entry:
+        return entry.get("server", "")
+    return origin(c, ip.IPv4Address(entry["address"]), entry.get("server", "all")) or ""
+
+
+def names(value):
+    """The address lists an item fills."""
+    from openros_firewall_rules import set_name
+    lists = members(value, str)
+    for item in lists:
+        set_name(item)
+    return ",".join(lists)
 
 
 def normalize(c, menu, data, replacing=None):
@@ -228,9 +386,32 @@ def normalize(c, menu, data, replacing=None):
         if row["name"] == "all" or any(k != dev and {dev, row["name"]} & {k, r["name"]}
                                         for k, r in c["servers"].items()):
             raise ValueError("duplicate or ambiguous DHCP server name")
-        if row.get("authoritative", "no") not in ("yes", "no"):
-            raise ValueError("expected authoritative=yes or no")
-        span(c, dev, row["address-pool"])
+        if row.get("authoritative", "no") not in AUTHORITATIVE:
+            raise ValueError("expected authoritative=yes, no, after-2sec-delay or after-10sec-delay")
+        if "relay" in row:
+            row["relay"] = str(ip.IPv4Address(row["relay"]))
+        if row.get("bootp-support", "static") not in ("none", "static", "dynamic"):
+            raise ValueError("expected bootp-support=none, static or dynamic")
+        if row.get("bootp-lease-time", "forever") != "forever":
+            raise ValueError("A BOOTP client keeps its address for ever here. Use bootp-lease-time=forever")
+        if "server-address" in row:
+            row["server-address"] = str(ip.IPv4Address(row["server-address"]))
+        if row.get("delay-threshold") == "none":
+            del row["delay-threshold"]
+        if "delay-threshold" in row:
+            row["delay-threshold"] = f"{number(interval(row['delay-threshold']), 1, 65535)}s"
+        if "add-dns-entries-suffix" in row:
+            domain(row["add-dns-entries-suffix"])
+        if "dynamic-lease-identifiers" in row:
+            row["dynamic-lease-identifiers"] = ",".join(sorted(row["dynamic-lease-identifiers"].split(","), reverse=True))
+            if row["dynamic-lease-identifiers"] not in (IDENTIFIERS, "client-mac"):
+                raise ValueError("Dynamic leases need the client MAC address, alone or with the client ID")
+        unready(c, row)
+    if menu in ("server", "lease") and "address-lists" in row:
+        row["address-lists"] = names(row["address-lists"])
+    for key in ("queue-type", "insert-queue-before", "parent-queue"):
+        if key in row and (len(row[key]) > 128 or not row[key].isprintable()):
+            raise ValueError("invalid name of a queue")
     if menu in ("server", "network"):
         for key in ("gateway", "dns", "wins-server", "ntp-server", "caps-manager"):
             if key in row:
@@ -238,21 +419,23 @@ def normalize(c, menu, data, replacing=None):
                 if len(row[key].split(",")) > (2 if key == "gateway" else 63):
                     raise ValueError("too many addresses for " + key)
     if menu == "network":
-        row["address"] = str(ip.IPv4Network(row.get("address", "")))
+        row["address"] = str(ip.IPv4Network(row.get("address", "0.0.0.0/0"), strict=False))
         if "netmask" in row:
             row["netmask"] = ip.IPv4Network("0.0.0.0/" + str(row["netmask"])).prefixlen
         if "next-server" in row:
             row["next-server"] = str(ip.IPv4Address(row["next-server"]))
         if "boot-file-name" in row and not re.fullmatch(r"[a-zA-Z0-9_/.:+-]{1,127}", row["boot-file-name"]):
             raise ValueError("invalid DHCP boot file")
-        if "domain" in row and (len(row["domain"]) > 253 or any(
-                not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", p)
-                for p in row["domain"].split("."))):
-            raise ValueError("invalid DHCP domain")
+        if "domain" in row:
+            domain(row["domain"])
     if menu == "lease":
         row = reservation(c, row, replacing)
         if "client-id" in row:
-            row["client-id"] = client_id(row["client-id"])
+            row["client-id"] = client_id(row["client-id"], text=True)
+        if "rate-limit" in row:
+            shape(row["rate-limit"])
+        if "routes" in row:
+            row["routes"] = ",".join(" ".join(map(str, item)) for item in networks_behind(row["routes"]))
         for key in ("agent-circuit-id", "agent-remote-id"):
             if key in row:
                 row[key] = client_id(row[key])
@@ -265,26 +448,33 @@ def normalize(c, menu, data, replacing=None):
     if menu in ("option", "matcher"):
         code = row.get("code")
         row["code"] = 43 if code == "vendor-specific" else number(code, 1, 254)
-        option_data(row.setdefault("value", ""))
+        raw = option_data(row.setdefault("value", ""))
     if menu == "option":
         row.setdefault("force", False)
+        encoded(raw, row["code"])
     if menu == "matcher":
         row.setdefault("server", "all")
         row.setdefault("matching-type", "exact")
         if row["matching-type"] not in ("exact", "substring"):
             raise ValueError("expected matching-type=exact or substring")
-        if not row.get("option-set") and not row.get("address-pool"):
-            raise ValueError("a matcher needs an address-pool or option-set")
         match_spec(row, "preview")
     if menu == "alert":
         row["valid-server"] = ",".join(members(row.get("valid-server", ""), mac))
         interval(row.setdefault("alert-timeout", "1h"), alert=True)
-        if "on-alert" in row and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,62}", row["on-alert"]):
-            raise ValueError("on-alert must name a stored read-only script")
+        if "on-alert" in row:
+            from openros_script_events import validate_lease_script
+            validate_lease_script(row["on-alert"])
     for key in ("options", "dhcp-option"):
         if key in row:
             row[key] = ",".join(members(row[key]))
     return row
+
+
+def domain(value):
+    if len(value) > 253 or any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                               for part in value.split(".")):
+        raise ValueError("invalid DHCP domain")
+    return value
 
 
 def match_spec(rule, tag):
@@ -294,6 +484,10 @@ def match_spec(rule, tag):
     spec = f"dhcp-match=set:{tag},{code}"
     if not raw:
         return [spec], [f"tag:{tag}"]
+    if code in ADDRESSES or code == LAST_SEEN:
+        raise Unmatched(f"The DHCP server cannot compare the value of option {code}. Without a value the matcher finds the clients that send it")
+    if (code in TEXTS or code == SEARCH) and rule["matching-type"] != "substring":
+        raise Unmatched(f"The DHCP server compares option {code} as text only. Use matching-type=substring")
     if rule["matching-type"] == "substring":
         text = raw.decode("ascii")
         if (not re.fullmatch(r"[a-zA-Z0-9._/:+ -]{1,255}", text)
@@ -301,7 +495,7 @@ def match_spec(rule, tag):
                 or re.fullmatch(r"[a-fA-F0-9:]+", text) and ":" in text):
             raise ValueError("substring requires a printable DHCP text identifier")
         return [spec + "," + text], [f"tag:{tag}"]
-    lines = [spec + "," + encoded(raw)]
+    lines = [spec + "," + encoded(raw, code)]
     conditions = [f"tag:{tag}"]
     if len(raw) < 255:
         # The additional wildcard consumes one extra byte. A client with
@@ -312,6 +506,17 @@ def match_spec(rule, tag):
 
 
 def bindings(c, row, gateway=None):
+    """The options of a row as the server program takes them: {code: (value, forced)}."""
+    found = {}
+    for code, (data, force) in bound(c, row, gateway).items():
+        # One from before the check of each value is left out. The client got its hex digits as text.
+        with suppress(ValueError):
+            found[code] = encoded(data, code), force
+    return found
+
+
+def bound(c, row, gateway=None):
+    """The options of a row: {code: (bytes, forced)}."""
     selected = {}
     set_name = row.get("dhcp-option-set") or row.get("option-set")
     keys = []
@@ -331,8 +536,7 @@ def bindings(c, row, gateway=None):
             if code in codes:
                 raise ValueError("duplicate DHCP option code in one binding")
             codes.add(code)
-            data = option_data(option["value"], gateway)
-            selected[code] = (encoded(data), option.get("force", False))
+            selected[code] = option_data(option["value"], gateway), option.get("force", False)
     return selected
 
 
@@ -346,17 +550,63 @@ def network_options(c, server, network):
             result[code] = (ips(params[key]), False)
     if network.get("no-dns"):
         result[6] = ("", False)
-    elif 6 not in result and not c["dns"].get("allow-remote-requests"):
-        result[6] = (ips(",".join(c["dns"].get("servers", ["1.1.1.1", "9.9.9.9"]))), False)
+    elif 6 not in result:
+        # A router whose server list was emptied has none to hand out, so it sends no DNS option.
+        # One that answers its clients itself names its own address first, which is written as zeros here.
+        servers = [server for server in c["dns"].get("servers", []) if ":" not in server]
+        own = c["dns"].get("allow-remote-requests")
+        result[6] = (",".join((*(["0.0.0.0"] if own else ()), *(ips(",".join(servers)).split(",") if servers else ()))), False)
     if network.get("no-ntp"):
         result.pop(42, None)
     if network.get("domain"):
-        result[15] = (encoded(network["domain"].encode()), False)
+        # dnsmasq knows this option holds a name, so it takes the text and would send hex digits as they are.
+        result[15] = (network["domain"], False)
     if "netmask" in network:
         result[1] = (str(ip.IPv4Network("0.0.0.0/" + str(network["netmask"])).netmask), False)
     result.update(bindings(c, network, gateway))
     result.update(bindings(c, server, gateway))
     return result, gateway
+
+
+def sent(c, server_name, address):
+    """The options that a server gives the client with this address, for its script: {code: a text with one character for
+    each byte}."""
+    dev, server = next((dev, normalize(c, "server", row)) for dev, row in c["servers"].items() if row["name"] == server_name)
+    addr = ip.IPv4Address(address)
+    networks = sorted((ip.IPv4Network(row["address"]), n, row) for n, row in enumerate(c["networks"].values()) if addr in ip.IPv4Network(row["address"]))
+    network = normalize(c, "network", networks[-1][2]) if networks else {}
+    entry = next((normalize(c, "lease", row) for row in c["leases"].values() if row.get("address") == address), {})
+    own = next((found for nic, value in c["addresses"] if nic == dev and ":" not in value and addr in (found := ip.IPv4Interface(value)).network), None)
+    options, gateway = network_options(c, server, network)
+    custom = {}
+    for row in (network, server, entry):
+        custom.update(bound(c, row, gateway))
+    result = {}
+    for code, (value, _) in {**options, **custom}.items():
+        if code in custom:
+            result[code] = value
+        elif code == 15:
+            result[code] = value.encode()
+        else:
+            result[code] = b"".join((own.ip if own and item == "0.0.0.0" else ip.IPv4Address(item)).packed for item in value.split(",") if item)
+    if own or networks:
+        result.setdefault(1, (own.network if own else networks[-1][0]).netmask.packed)
+    if own:
+        result.setdefault(54, own.ip.packed)
+    result.setdefault(51, (interval(entry.get("lease-time") or server["lease-time"]) or 0xffffffff).to_bytes(4, "big"))
+    result.setdefault(53, bytes([5]))
+    return {code: result[int(code)].decode("latin-1") for code in sorted(map(str, result)) if result[int(code)]}
+
+
+def leased():
+    """The clients that the server process holds a lease for, whatever the settings say now: {(MAC, address)}."""
+    try:
+        lines = LEASES.read_text(encoding="ascii", errors="replace").splitlines()
+    except FileNotFoundError:
+        return set()
+    now = time.time()
+    return {(row[1].upper(), row[2]) for line in lines if len(row := line.split()) == 5 and row[0].isdecimal()
+            and (row[0] == "0" or int(row[0]) > now)}
 
 
 def emit_options(lines, tag, options, excluded=()):
@@ -387,18 +637,21 @@ class ConfigLines(list):
 
 
 def server_config(c, server, index, networks, rules, leases):
+    from openros_access import taken
     dev = name(server["interface"])
     prefix = f"_openros_dhcp_v4_{index}_"
     lines = ConfigLines()
     lines.append(f"interface={dev}")
     base = server["address-pool"]
-    first, last, subnet = span(c, dev, base)
+    relay = server.get("relay")
+    first, last, subnet = span(c, dev, base, relay)
     network = next((row for net, row in networks if first in net and last in net), {})
     defaults, gateway = network_options(c, server, network)
     pools = {base: []}
     lease_prefix, match_prefix = prefix + "hostopt", prefix + "matchopt"
     for n, entry in enumerate(leases):
-        if entry.get("disabled") or entry["server"] != server["name"]:
+        if entry.get("disabled") or (entry.get("server", server["name"]) if "address" not in entry
+                                     else served(c, entry)) != server["name"]:
             continue
         tag = prefix + "host" + str(n)
         fixed = [f"tag:{dev}"]
@@ -409,14 +662,15 @@ def server_config(c, server, index, networks, rules, leases):
                 fixed.append("tag:" + selector)
         fixed.append(mac(entry["mac-address"]))
         if entry.get("client-id"):
-            fixed.append("id:" + client_id(entry["client-id"]))
+            fixed.append("id:" + client_id(entry["client-id"], text=True))
         if entry.get("block-access"):
             fixed.append("ignore")
         else:
             options = bindings(c, entry, gateway)
             fixed.append("set:" + tag)
             fixed.extend("set:" + lease_prefix + str(code) for code in options)
-            fixed.append(str(ip.IPv4Address(entry["address"])))
+            if "address" in entry:
+                fixed.append(str(ip.IPv4Address(entry["address"])))
             if entry.get("lease-time"):
                 fixed.append(lease_time(entry["lease-time"]))
             if entry.get("always-broadcast"):
@@ -425,11 +679,24 @@ def server_config(c, server, index, networks, rules, leases):
         lines.append("dhcp-host=" + ",".join(fixed))
     if server.get("always-broadcast"):
         lines.append("dhcp-broadcast=tag:" + dev)
+    if server.get("bootp-support") == "none":
+        lines.append(f"dhcp-ignore=tag:{dev},tag:bootp")
+    elif server.get("bootp-support") == "dynamic":
+        lines.append("bootp-dynamic=tag:" + dev)
 
     # Matchers are considered in insertion order. Assign just one pool and
     # just one option set, even for overlapping vendor-class substrings.
     for n, rule in enumerate(rules):
         if rule.get("disabled") or rule["server"] not in ("all", server["name"]):
+            continue
+        pool = rule.get("address-pool", base)
+        try:
+            if span(c, dev, pool, relay)[2] != subnet:
+                raise Unready("matcher pool must be on the server subnet")
+        except Unready:
+            if rule["server"] == server["name"]:
+                raise
+            # A matcher for every server says nothing about one whose clients are on another network.
             continue
         tag = prefix + "match" + str(n)
         match, tests = match_spec(rule, tag + "raw")
@@ -440,14 +707,11 @@ def server_config(c, server, index, networks, rules, leases):
         for code in options:
             lines.append(f"tag-if=set:{match_prefix}{code},tag:{tag}")
         emit_options(lines, tag, options, [lease_prefix])
-        pool = rule.get("address-pool", base)
         if pool != base:
             pools.setdefault(pool, []).append(tag)
-    ranges = []
+    ranges, held = [], taken(c)
     for n, (pool, tags) in enumerate(pools.items()):
-        a, b, network_id = span(c, dev, pool)
-        if network_id != subnet:
-            raise ValueError("matcher pool must be on the server subnet")
+        a, b, network_id = span(c, dev, pool, relay)
         selector = f"tag:{dev}"
         if tags:
             pool_tag = f"{prefix}pool{n}"
@@ -457,17 +721,20 @@ def server_config(c, server, index, networks, rules, leases):
         elif len(pools) > 1:
             selector += f",tag:!{prefix}alternate"
         if pool == "static-only":
-            spec = f"{a},static,{network_id.netmask}"
+            specs = [f"{a},static,{network_id.netmask}"]
         else:
-            if any(a <= end and b >= start for start, end in ranges):
-                raise ValueError("overlapping DHCP matcher address pools")
-            ranges.append((a, b))
-            spec = f"{a},{b}"
-        lines.append(f"dhcp-range={selector},set:{prefix}lan,{spec},{lease_time(server['lease-time'])}")
+            specs = []
+            for low, high in without(spans(c, pool), held):
+                if any(low <= end and high >= start for start, end in ranges):
+                    raise ValueError("overlapping DHCP matcher address pools")
+                ranges.append((low, high))
+                specs.append(f"{low},{high}" + (f",{network_id.netmask}" if relay else ""))
+        for spec in specs:
+            lines.append(f"dhcp-range={selector},set:{prefix}lan,{spec},{lease_time(server['lease-time'])}")
     emit_options(lines, prefix + "lan", defaults, [lease_prefix, match_prefix])
-    if network.get("boot-file-name") or network.get("next-server"):
+    address = network.get("next-server") or server.get("server-address")
+    if network.get("boot-file-name") or address:
         filename = network.get("boot-file-name", "")
-        address = network.get("next-server")
         lines.append(f"dhcp-boot=tag:{dev},{filename}" + (f",,{ip.IPv4Address(address)}" if address else ""))
     return lines
 
@@ -486,7 +753,11 @@ def configuration(c):
     names = {item["name"] for item in servers}
     rules = []
     for item in c.get("dhcp-matchers", {}).values():
-        checked = normalize(c, "matcher", item)
+        try:
+            checked = normalize(c, "matcher", item)
+        except Unmatched:
+            # One from before this was checked. It never found a client.
+            continue
         if checked["server"] != "all" and checked["server"] not in names:
             raise ValueError("unknown or referenced DHCP server")
         pool = checked.get("address-pool")
@@ -501,7 +772,7 @@ def configuration(c):
         leases.append(checked)
     lines = ConfigLines()
     lines.extend(["port=0", "bind-dynamic", "dhcp-leasefile=" + str(LEASES)])
-    active = [r for r in servers if not r["disabled"]]
+    active = [r for r in servers if not r["disabled"] and not unready(c, r)]
     if active:
         lines.append("script-on-renewal")
         lines.append("dhcp-script=/usr/local/bin/openros-lease-event")
@@ -511,19 +782,271 @@ def configuration(c):
         for server in active:
             guard_interface(server["interface"])
         check_servers(4, [r["interface"] for r in active])
-    for key, default, yes_value, option in (("authoritative", "no", "yes", "dhcp-authoritative"),
-                                            ("conflict-detection", True, False, "no-ping")):
-        values = {r.get(key, default) for r in active}
+    if any(r.get("authoritative", "no") != "no" for r in active):
+        # Where a server is to be silent instead, the packet rules of answers() keep these requests from the one process.
+        lines.append("dhcp-authoritative")
+    for key, default, yes_value, option in (("conflict-detection", True, False, "no-ping"),
+                                            ("dynamic-lease-identifiers", IDENTIFIERS, "client-mac", "dhcp-ignore-clid")):
+        # One process serves them all. A server that does not say goes with the ones that do.
+        values = {r[key] for r in active if key in r} or {default}
         if len(values) > 1:
             raise ValueError("all active DHCP servers must agree on " + key)
         if yes_value in values:
             lines.append(option)
     for i, server in enumerate(servers):
         bindings(c, server)
-        if server["disabled"]:
+        if server not in active:
             continue
         lines.extend(server_config(c, server, i, networks, rules, leases))
     return lines if active else []
+
+
+def rate(value):
+    """The bits a second a client may send and receive, from "2M/10M" or one number for both."""
+    match = re.fullmatch(r"(\d{1,12})([kMG]?)(?:/(\d{1,12})([kMG]?))?", value)
+    if not match:
+        raise ValueError("Write the rate limit as 2M/10M, which is upload and download in bits a second")
+    scale = {"": 1, "k": 1000, "M": 10**6, "G": 10**9}
+    upload = int(match[1]) * scale[match[2]]
+    download = int(match[3]) * scale[match[4]] if match[3] else upload
+    if max(upload, download) > 10**12:
+        raise ValueError("A rate limit goes up to 1000G")
+    return upload, download
+
+
+def shape(value):
+    """The settings of a queue from a rate limit such as "2M/10M 4M/20M 1M/5M 10s 8 1M/1M": the rates, those of a burst, the
+    average it lasts up to, the time this is measured over, the priority and the rates that are sure. Upload goes first."""
+    words = value.split()
+    if not 1 <= len(words) <= 6:
+        raise ValueError("Write a rate limit as 2M/10M, which is upload and download in bits a second")
+    both = ["/".join(map(str, rate(word))) for word in (*words[:3], *words[5:])]
+    found = {"max-limit": both[0]}
+    if len(words) > 1 and both[1] != "0/0":
+        times = (words[3] if len(words) > 3 else "1s").split("/")
+        if len(times) > 2:
+            raise ValueError("Write the time of a burst as 10s or 10s/20s")
+        found.update({"burst-limit": both[1], "burst-threshold": both[2] if len(words) > 2 else both[0],
+                      "burst-time": "/".join(f"{interval(part + 's' * part.isdecimal())}s" for part in (times[0], times[-1]))})
+    if len(words) > 4:
+        found["priority"] = "/".join([str(number(words[4], 1, 8))] * 2)
+    if len(words) > 5:
+        found["limit-at"] = both[-1]
+        if any(int(sure) > int(most) > 0 for sure, most in zip(both[-1].split("/"), both[0].split("/"))):
+            raise ValueError("The sure rate is above the limit")
+    return found
+
+
+def networks_behind(value):
+    """Networks a client leads to, from "10.1.0.0/24 10.0.0.9 1". Without a gateway it is the client itself."""
+    found = []
+    for item in filter(None, map(str.strip, value.split(","))):
+        words = item.split()
+        if len(words) > 3 or len(found) == 64:
+            raise ValueError("Write a route of a lease as network, gateway and distance")
+        found.append((str(ip.IPv4Network(words[0])), *(str(ip.IPv4Address(word)) for word in words[1:2]),
+                      *(number(word, 1, 255) for word in words[2:])))
+    return found
+
+
+def carried(c):
+    """True when a lease changes more of the router than the lease table."""
+    return any(not row.get("disabled") and any(row.get(key) for key in (
+        "add-arp", "add-dns-entries", "address-lists", "delay-threshold", "rate-limit", "routes"))
+        for table in ("servers", "leases") for row in c[table].values()) or bool(silences(c))
+
+
+def silences(c):
+    """{interface: seconds} of the servers that do not answer the request for an address they did not give out, or not at
+    once. None stands for never. Without a server that does answer, the process needs no help."""
+    rows = {name(row["interface"]): AUTHORITATIVE[row.get("authoritative", "no")] for row in c["servers"].values()
+            if not row.get("disabled")}
+    return {dev: seconds for dev, seconds in rows.items() if seconds != 0} if any(value is not None for value in rows.values()) else {}
+
+
+def answers(c, before):
+    """Keep back what these servers do not answer: the request of a client that has no lease here and did not ask what there
+    is. The message type is the first option in the packet of every usual client. Returns what is set up now."""
+    from openros_network import command
+    devices = silences(c)
+    known = sorted({mac(row["active-mac-address"]) for row in lease_rows(c).values() if row.get("active-mac-address")}
+                   | {mac(row["mac-address"]) for row in c["leases"].values() if not row.get("disabled")}) if devices else []
+    now = {"devices": devices, "known": known}
+    if now == before:
+        return now
+    table = f"inet {TABLE}_quiet"
+    lines = []
+    if devices != before.get("devices", {}):
+        lines = [f"add table {table}", f"delete table {table}"]
+        if devices:
+            request = 'udp dport 67 @th,1984,16 0x3501 @th,2000,8'
+            lines += [f"add table {table}", f"add set {table} known {{ type ether_addr; }}",
+                      f"add set {table} asked {{ type ether_addr; flags dynamic,timeout; timeout 1m; size 4096; }}",
+                      f"add chain {table} input {{ type filter hook input priority -11; policy accept; }}"]
+            for dev, seconds in devices.items():
+                early = "" if seconds is None else f"@th,128,16 < {seconds} "
+                lines += [f'add rule {table} input iifname "{dev}" {request} 1 update @asked {{ ether saddr }}',
+                          f'add rule {table} input iifname "{dev}" {request} 3 ether saddr != @known ether saddr != @asked {early}drop']
+    elif devices:
+        lines = [f"flush set {table} known"]
+    if known:
+        lines.append(f"add element {table} known {{ {', '.join(known)} }}")
+    if lines:
+        command("nft", "-f", "-", stdin="\n".join(lines) + "\n")
+    return now
+
+
+def queue(row, server):
+    """The queue of a client with a rate limit. With the same client over IPv6 it is one for both."""
+    def said(key, usual=""):
+        return row.get(key) or server.get(key) or usual
+    both, kind, hardware = row.get("allow-dual-stack-queue", server.get("allow-dual-stack-queue", True)), row.get("queue-type"), mac(row["mac-address"]).upper()
+    return {"name": ("dhcp-ds<" if both else "dhcp<") + hardware + ">", "target": str(ip.IPv4Address(row["active-address"])),
+            **shape(row["rate-limit"]), "parent": said("parent-queue").replace("none", ""), "before": said("insert-queue-before"),
+            **({"queue": f"{kind}/{kind}"} if kind else {}), **({"shared": "ds " + hardware} if both else {})}
+
+
+def carry_later(c):
+    """The lease file and the configuration are complete only after this command, so another process follows them."""
+    if carried(c):
+        FOLLOWED.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        FOLLOWED.touch(mode=0o600)
+    elif FOLLOWED.exists():
+        FOLLOWED.unlink()
+    elif not BOUND.exists():
+        return
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--carry"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
+                     env={"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
+
+
+def wanted(c):
+    """What the leases ask of the rest of the router now: ARP entries, names, address lists, packet rules, routes and queues."""
+    servers = {row["name"]: row for row in c["servers"].values() if not row.get("disabled")}
+    arp, hosts, lists, rules, routes, queues = {}, [], {}, [], [], []
+    for server in servers.values():
+        if server.get("delay-threshold"):
+            # A client counts the seconds it has waited in every request.
+            rules.append(f'input iifname "{name(server["interface"])}" udp dport 67 @th,128,16 < '
+                         f'{interval(server["delay-threshold"])} drop')
+    for row in lease_rows(c).values():
+        server = servers.get(row.get("active-server"))
+        if server is None or row.get("disabled") or row.get("status") != "bound":
+            continue
+        address, host = str(ip.IPv4Address(row["active-address"])), row.get("active-host-name", "")
+        if server.get("add-arp") and not server.get("relay"):
+            arp[address] = [name(server["interface"]), mac(row["active-mac-address"])]
+        if server.get("add-dns-entries") and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host):
+            hosts.append(f"{address} {host.lower()}.{server.get('add-dns-entries-suffix', 'lan').lower()}")
+        for item in filter(None, ",".join((server.get("address-lists", ""), row.get("address-lists", ""))).split(",")):
+            lists[item, address] = min(row.get("expires-after-seconds") or LIFE, LIFE)
+        for target, gateway, distance in ((*item, *(address, 1)[len(item) - 1:]) for item in networks_behind(row.get("routes", ""))):
+            routes.append([target, gateway, distance])
+        if row.get("rate-limit"):
+            queues.append(queue(row, server))
+    return arp, hosts, lists, rules, routes, queues
+
+
+def carry():
+    """Follow the leases: ARP entries, names, address lists and rate limits of the clients that are bound now."""
+    from openros_network import command, load
+    BOUND.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with BOUND.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with Path("/run/openros-network.lock").open("a") as held:
+            # The command that started this saves its change when it ends.
+            fcntl.flock(held, fcntl.LOCK_SH)
+            c = load()
+        arp, hosts, lists, rules, routes, queues = wanted(c)
+        before = runtime(BOUND)
+        quiet = answers(c, before.get("quiet", {}))
+        if queues or before.get("queues"):
+            from openros_qos import dynamic
+            dynamic("dhcp", queues)
+        for target, gateway, distance in before.get("routes", []):
+            if [target, gateway, distance] not in routes:
+                subprocess.run(["ip", "route", "del", target, "via", gateway, "proto", "16", "metric", str(distance)],
+                               capture_output=True, timeout=10)
+        for target, gateway, distance in list(routes):
+            if [target, gateway, distance] not in before.get("routes", []) and subprocess.run(
+                    ["ip", "route", "add", target, "via", gateway, "proto", "16", "metric", str(distance)],
+                    capture_output=True, timeout=10).returncode:
+                # There is such a route already, or the gateway is not on a network of the router.
+                routes.remove([target, gateway, distance])
+        for address, (dev, hardware) in before.get("arp", {}).items():
+            if arp.get(address) != [dev, hardware]:
+                subprocess.run(["ip", "neigh", "del", address, "dev", dev], capture_output=True, timeout=10)
+        for address, (dev, hardware) in arp.items():
+            if idle(dev) != "There is no interface " + dev:
+                command("ip", "neigh", "replace", address, "lladdr", hardware, "dev", dev, "nud", "permanent")
+        data = "".join(line + "\n" for line in hosts)
+        if (HOSTS.read_text() if HOSTS.exists() else "") != data:
+            atomic(HOSTS, data)
+            HOSTS.chmod(0o644)
+            for service in ("dns", "dns-vrf"):
+                try:
+                    pid = number(Path(f"/run/openros-{service}.pid").read_text().strip(), 2, 1 << 24)
+                    if Path(f"/proc/{pid}/comm").read_text().strip() == "dnsmasq":
+                        os.kill(pid, signal.SIGHUP)
+                except (OSError, ValueError):
+                    pass
+        if rules != before.get("rules", []):
+            chains = "".join(f"add rule inet {TABLE} {rule}\n" for rule in rules)
+            command("nft", "-f", "-", stdin=f"add table inet {TABLE}\ndelete table inet {TABLE}\n" + (
+                f"add table inet {TABLE}\n" + "".join(
+                    f"add chain inet {TABLE} {hook} {{ type filter hook {hook} priority -10; policy accept; }}\n"
+                    for hook in ("input", "forward")) + chains if rules else ""))
+        listed = _lists(lists, bool(before.get("lists")))
+        if arp or hosts or rules or listed or routes or queues or quiet["devices"]:
+            atomic(BOUND, json.dumps({"arp": arp, "rules": rules, "lists": listed, "routes": routes, "queues": len(queues), "quiet": quiet}))
+        else:
+            BOUND.unlink(missing_ok=True)
+    if LIFE in lists.values():
+        from openros_provider import worker
+        worker(__file__, "dhcp-lists")
+        return True
+    return False
+
+
+def keep_listed():
+    """Renew the entries of long leases every day, until there is none."""
+    while True:
+        time.sleep(RENEW)
+        try:
+            if not carry():
+                return
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            syslog.syslog(syslog.LOG_ERR, "DHCP leases were not followed: " + str(error)[:200])
+
+
+def _lists(items, before, mark=MARK):
+    """Keep the clients in their address lists for as long as they hold the address."""
+    if not items and not before:
+        return 0
+    import openros_firewall as firewall
+    from openros_dns_static import _locked
+    held = _locked([firewall.STATE.with_suffix(".lock")], 10)
+    try:
+        now, saved, kept, known = firewall.boot_time(), firewall._timed(), [], set()
+        for row in saved:
+            key = row["list"], row["address"]
+            if row.get("comment") != mark:
+                # An entry the administrator made stays as it is.
+                kept.append(row)
+                known.add(key)
+            elif key in items and row["family"] == 4 and key not in known:
+                kept.append({**row, "until": now + items[key]})
+                known.add(key)
+        kept += [{"family": 4, "list": item, "address": address, "since": now, "until": now + seconds, "comment": mark}
+                 for (item, address), seconds in items.items() if (item, address) not in known]
+        if kept != saved:
+            firewall._write(firewall.TIMED, kept)
+            with firewall.applying():
+                firewall._apply(firewall._load())
+    finally:
+        for lock in held:
+            lock.close()
+    return len(items)
 
 
 def ident(menu, key):
@@ -557,13 +1080,13 @@ def lease_rows(c):
         host = "" if host == "*" else "".join(ch for ch in host if ch.isprintable())[:255]
         client = "" if client == "*" else client[:765]
         item = rows.setdefault(hardware, {"mac-address": hardware, "address": address,
-                                         "dynamic": True, "server": server, "disabled": False})
+                                         "dynamic": True, "server": server, "disabled": False, "blocked": False})
         item.setdefault("client-id", client)
         item.update({"expires": str(expires), "active-address": address, "active-mac-address": hardware,
                      "active-client-id": client, "active-host-name": host, "host-name": host,
                      "active-server": server, "expires-after": elapsed(expires - now) if expires else "infinite",
                      "expires-after-seconds": expires - now if expires else 0,
-                     "status": "bound" if item["address"] == address else "conflict"})
+                     "status": "bound" if item.get("address", address) == address else "conflict"})
         bucket = hashlib.sha256(hardware.encode()).hexdigest()[:3]
         try:
             observed = json.loads((Path("/run/openros-lease-state") / bucket).read_text())[hardware]
@@ -597,16 +1120,33 @@ def public(c, menu):
         if "disabled" in FIELDS[menu]:
             row.setdefault("disabled", False)
         if menu == "server":
-            row["running"] = running and not row["disabled"] and (Path("/sys/class/net") / name(key)).exists()
+            why = "" if row["disabled"] else idle(key) or unready(c, row)
+            row["running"] = running and not row["disabled"] and not why
             row["status"] = "disabled" if row["disabled"] else "running" if row["running"] else "stopped"
+            row["invalid"] = bool(why)
+            if why:
+                row["about"] = why
         if menu in ("server", "network") and "dns" in row:
             row["dns-server"] = row["dns"]
         if menu == "option":
             row["raw-value"] = option_data(row["value"]).hex()
         if menu == "alert":
-            row.update(alert_status(key, row, observed, watch))
+            row.update(alert_status(key, row, observed, watch), invalid=bool(idle(key)))
         rows[key] = row
     return rows
+
+
+def idle(dev):
+    """Why no packet can come from an interface now, in words. Nothing when one can."""
+    path = Path("/sys/class/net") / name(dev)
+    try:
+        if not int((path / "flags").read_text(), 16) & 1:
+            return "The interface is off"
+        return "" if (path / "carrier").read_text().strip() == "1" else "The interface has no link"
+    except FileNotFoundError:
+        return "There is no interface " + dev
+    except (OSError, ValueError):
+        return "The interface is off"
 
 
 def select_key(rows, ref, menu):
@@ -616,7 +1156,7 @@ def select_key(rows, ref, menu):
         ref = ref.lower() if ":" in ref else ref
     matches = [key for key, row in rows.items() if ref == key or row[".id"] == ref.upper()
                or menu in ("server", "dns-static") and row["name"] == ref
-               or menu == "lease" and row["address"] == ref]
+               or menu == "lease" and row.get("address") == ref]
     if not matches and re.fullmatch("[0-9]{1,6}", ref):
         i = int(ref)
         matches = list(rows)[i:i + 1]
@@ -695,36 +1235,49 @@ def rename(c, menu, previous, new):
 def _setup(c, args, kv):
     """Create one pool, network and server within the network write transaction."""
     if args in (["print"], ["print", "detail"]) and not kv:
-        return [{**row, "ranges": c["pools"].get(row["address-pool"], "").replace(",", "-")}
+        return [{**row, "ranges": pool_text(c["pools"].get(row["address-pool"], ""))}
                 for row in public(c, "server").values()], False
-    if args not in ([], ["add"]) or kv.keys() - {"interface", "name", "address-pool", "ranges", "gateway",
-                                               "lease-time", "dns", "dns-server", "disabled", "comment"}:
+    if args not in ([], ["add"]) or kv.keys() - {"interface", "name", "address-pool", "ranges", "gateway", "network",
+                                               "relay", "no-dns", "lease-time", "dns", "dns-server", "disabled", "comment",
+                                               "authoritative", "conflict-detection", "dynamic-lease-identifiers"}:
         raise ValueError("Specify a local interface, address range and optional lease settings")
     dev = name(kv.get("interface"))
     server = label(kv.get("name", "dhcp-" + dev))
     pool = label(kv.get("address-pool", "pool-" + dev))
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", pool) or pool in c["pools"] or pool == "static-only":
         raise ValueError("Choose an unused pool name")
-    scope = valid_range(kv.get("ranges", ""))
-    first, last = map(ip.IPv4Address, scope.split(","))
+    scope = valid_pool(kv.get("ranges", ""))
+    ranges = pool_ranges(scope)
+    first, last = min(start for start, _ in ranges), max(end for _, end in ranges)
     local = [(nic, ip.IPv4Interface(addr)) for nic, addr in c["addresses"] if ":" not in addr]
-    candidates = [a for nic, a in local if nic == dev and first in a.network and last in a.network
-                  and (not kv.get("gateway") or str(a.ip) == kv["gateway"])]
-    if len(candidates) != 1:
-        raise ValueError("Choose one configured gateway on the LAN containing this range")
-    if any(first <= a.ip <= last for _, a in local):
+    if "network" in kv:
+        # The gateway can be another router, and behind a relay the network is not on the interface.
+        subnet = ip.IPv4Network(kv["network"])
+        gateway = ip.IPv4Address(kv["gateway"]) if kv.get("gateway") else None
+        if first not in subnet or last not in subnet or gateway and gateway not in subnet:
+            raise ValueError("The gateway and the pool must be inside the DHCP network")
+        if not kv.get("relay") and not any(nic == dev and a.network == subnet for nic, a in local):
+            raise ValueError("Give the interface an address in this network, or set the relay address")
+    else:
+        candidates = [a for nic, a in local if nic == dev and first in a.network and last in a.network
+                      and (not kv.get("gateway") or str(a.ip) == kv["gateway"])]
+        if len(candidates) != 1:
+            raise ValueError("Choose one configured gateway on the LAN containing this range")
+        subnet, gateway = candidates[0].network, candidates[0].ip
+    if any(start <= a.ip <= end for _, a in local for start, end in ranges):
         raise ValueError("Exclude the router's own addresses from the pool")
-    for ranges in c["pools"].values():
-        start, end = map(ip.IPv4Address, valid_range(ranges).split(","))
-        if not (end < first or start > last):
+    for kept in c["pools"].values():
+        if any(not (end < low or start > high) for start, end in pool_ranges(kept) for low, high in ranges):
             raise ValueError("Pool overlaps an existing range")
-    gateway = candidates[0]
-    network = {"address": str(gateway.network), "gateway": str(gateway.ip)}
-    if kv.get("dns") or kv.get("dns-server"):
+    network = {"address": str(subnet), **({"gateway": str(gateway)} if gateway else {})}
+    if yes(kv.get("no-dns", "no")):
+        network["no-dns"] = True
+    elif kv.get("dns") or kv.get("dns-server"):
         network["dns"] = kv.get("dns") or kv["dns-server"]
     c["pools"][pool] = scope
     edit(c, "network", ["add"], network)
-    opts = {k: kv[k] for k in ("lease-time", "comment", "disabled") if k in kv}
+    opts = {k: kv[k] for k in ("lease-time", "comment", "disabled", "relay", "authoritative",
+                                 "conflict-detection", "dynamic-lease-identifiers") if k in kv}
     opts.update({"interface": dev, "name": server, "address-pool": pool})
     opts.setdefault("disabled", True)
     return edit(c, "add", [], opts)
@@ -776,8 +1329,11 @@ def edit(c, action, args, kv):
     if action in ("disable", "enable", "remove", "reset-alert") and kv:
         raise ValueError("unexpected DHCP parameters")
     if action == "remove":
-        if menu == "server" and any(x["server"] == old["name"] for x in c["leases"].values()):
-            raise ValueError("remove static leases for this server first")
+        if menu == "server":
+            for entry in c["leases"].values():
+                if entry.get("server") == old["name"]:
+                    # The entry stays, for the server that takes over the subnet of its address.
+                    del entry["server"]
         del items[key]
         return {**old, ".id": ident(menu, key)}, True
     if menu == "alert" and action == "reset-alert":
@@ -796,8 +1352,6 @@ def edit(c, action, args, kv):
     if menu in ("server", "alert") and action in ("add", "set", "enable"):
         if not (Path("/sys/class/net") / new).exists():
             raise ValueError("no such interface: " + new)
-        if key and key != new:
-            raise ValueError("changing the interface requires a new entry")
     if menu == "server":
         if not row["disabled"] and (c.get("dhcp", {}).get(new) or Path(f"/run/udhcpc.{new}.pid").exists()):
             raise ValueError("disable the DHCP client before serving this interface")
@@ -805,7 +1359,7 @@ def edit(c, action, args, kv):
             rename(c, menu, old["name"], row["name"])
     if menu == "lease":
         for other, active in lease_rows(c).items():
-            if other not in (key, new) and active.get("active-address") == row["address"]:
+            if other not in (key, new) and active.get("active-address", "") == row.get("address"):
                 raise ValueError("address already leased to another client")
     if key and new != key:
         if menu == "option" or menu == "sets":
@@ -875,7 +1429,7 @@ def alert_status(dev, row, observed, watch):
 
 
 def server_reply(data, source):
-    """Recognize inbound server replies only. No client IDs or payloads are retained."""
+    """The Ethernet and the IP address of the server whose reply this is, or None. No client IDs or payloads are retained."""
     if source[2] == socket.PACKET_OUTGOING or len(source[4]) != 6:
         return None
     if len(data) < 268 or data[0] >> 4 != 4 or data[9] != 17 or data[6] & 0x3F or data[7]:
@@ -900,7 +1454,7 @@ def server_reply(data, source):
             break
         if option == 53 and size == 1 and packet[n + 2] in (2, 5, 6):
             try:
-                return mac(source[4].hex(":"))
+                return mac(source[4].hex(":")), str(ip.IPv4Address(data[12:16]))
             except ValueError:
                 return None
         n += 2 + size
@@ -909,13 +1463,14 @@ def server_reply(data, source):
 
 def alert_worker():
     """Monitor configured interfaces passively. No discovery probes or promiscuous mode."""
+    from openros_script_hooks import tell
     with ALERT_LOCK.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
         records = runtime(OBSERVED).get("interfaces", {})
-        sockets, jobs, callbacks = {}, {}, {}
+        sockets = {}
         while True:
             wanted = runtime(WATCH)
             if not wanted:
@@ -946,9 +1501,6 @@ def alert_worker():
                             sock.close()
                 entry["listening"] = dev in sockets
             atomic(OBSERVED, json.dumps({"heartbeat": time.monotonic(), "interfaces": records}))
-            for dev, child in list(jobs.items()):
-                if child.poll() is not None:
-                    jobs.pop(dev)
             by_socket = {sock: dev for dev, sock in sockets.items()}
             end = time.monotonic() + 1
             while time.monotonic() < end:
@@ -965,7 +1517,7 @@ def alert_worker():
                         continue
                     if source[0] != dev:
                         continue
-                    hardware = server_reply(data, source)
+                    hardware, address = server_reply(data, source) or ("", "")
                     config = wanted[dev]
                     if not hardware or hardware in config["valid"]:
                         continue
@@ -974,19 +1526,20 @@ def alert_worker():
                         continue
                     seen[hardware] = int(time.time())
                     syslog.syslog(syslog.LOG_WARNING, f"DHCP alert on {dev}: unrecognized server {hardware}")
-                    if not config["event"] or dev in jobs or callbacks.get(dev, 0) > time.monotonic():
-                        continue
-                    # Only a preconfigured stored script name is passed to the
-                    # CLI. No network-provided input is interpreted as source.
-                    callbacks[dev] = time.monotonic() + 60
                     try:
-                        jobs[dev] = subprocess.Popen(
-                            ["/usr/local/bin/openros", "system", "script", "run", label(config["event"])],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env=dict(os.environ, OPENROS_SCHEDULER_JOB="1", OPENROS_SCHEDULER_POLICY="read"))
+                        tell("alert", dev, config["event"], {"interface": dev, "address": address, "mac-address": hardware.upper()})
                     except OSError:
-                        syslog.syslog(syslog.LOG_ERR, f"DHCP alert handler unavailable on {dev}")
+                        syslog.syslog(syslog.LOG_ERR, f"The script of the DHCP alert on {dev} was not started")
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--watch-alerts"]:
     alert_worker()
+elif __name__ == "__main__" and sys.argv[1:] == ["--carry"]:
+    try:
+        carry()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        syslog.syslog(syslog.LOG_ERR, "DHCP leases were not followed: " + str(error)[:200])
+elif __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    import openros_workers
+    openros_workers.begin()
+    keep_listed()

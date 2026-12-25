@@ -224,7 +224,7 @@ def read(path):
     if path in LIMITS:
         return state.get(path, [])
     row = tables[BASE][0]
-    status = "disabled" if row["disabled"] else state.get("status", "waiting")
+    status = "inactive" if row["disabled"] else state.get("status", "waiting")
     if path == BASE:
         return [{**row, "type": "OpenROS", "features": "FDAF,FCC6,MQTT-TLS,WiFi,advertiser-lease", "status": status,
                  **state.get("counters", {})}]

@@ -31,8 +31,8 @@ SCHEMAS = {
     "container": ("enable disable", "!name !image !state !status !disabled !managed"),
     "container/layers": ("", "!name !size !type"),
     "openflow/switch": ("add set remove enable disable", "*+name datapath-id version controllers #passive-port "
-                        "comment ?disabled !ports !managed !state"),
-    "openflow/port": ("add set remove enable disable", "*+interface *+switch #port-id ?disabled !type !state !managed "
+                        "passive-address certificate verify-peer comment ?disabled !ports !managed !state"),
+    "openflow/port": ("add set remove enable disable", "*+interface *+switch #port-id comment ?disabled !type !state !managed "
                       "!tx-bytes !rx-bytes !tx-packets !rx-packets"),
     "openflow/flow": ("", "!switch !version !table-id !priority !~match !~actions !info !bytes !packets !duration"),
     "openflow/group": ("", "!switch !id !type !bucket-count !~buckets !~bucket-stats !flow-count !reference-count !bytes !packets !duration"),
@@ -69,10 +69,8 @@ SCHEMAS = {
 }
 SINGLE = {"system/gps", "user-manager", "dude/settings"}
 HINTS = {
-    "container": "Pause or resume an existing container labeled io.openros.pause=true. No image pulls or starts.",
-    "container/layers": "Local Podman image storage. Individual layer contents are private.",
-    "openflow/switch": "Use 1.3, 1.4 or 1.5, with an automatic or unique 16-hex-digit datapath ID. Use tcp:127.0.0.1:6653 or :6633, or passive-port=6653 or 6633 for loopback. Use controllers=none and passive-port=0 for standalone. Disable all ports before disabling a switch. Disabling removes the live bridge and its transient flows.",
-    "openflow/port": "Internal virtual ports only. Disable detaches an unused port. Set a unique ID from 1 to 65279 while disabled, or 0 for automatic allocation.",
+    "openflow/switch": "The switch connects to its controllers, such as tcp/192.0.2.1/6653 or tls/2001:db8::1/6653. TLS needs a certificate of this router, and a CA trusted for openflow unless verify-peer=none. One certificate serves all switches. Leaving verify-peer=none restarts the switching, so controllers send their flows again. With passive-port the switch waits for a controller at passive-address, which is 127.0.0.1 unless set. Use controllers=none and passive-port=0 for standalone. The datapath ID is automatic, or a number and a MAC address. Disabling removes the live bridge and its transient flows. Its ports come back with it.",
+    "openflow/port": "An Ethernet interface of this router, or a new name for a virtual port. The switch takes all frames of the interface, its settings stay as they are. Disable detaches the port. Set a unique ID from 1 to 65279 while disabled, or 0 for automatic allocation.",
     "system/gps": "Local GPS daemon status and cached fix quality. Coordinates are omitted.",
     "system/ups": "Locally attached UPS devices or read-only status from the local NUT server.",
     "user-manager": "FreeRADIUS service status. Administrator and subscriber credentials are excluded.",
@@ -82,9 +80,11 @@ HINTS = {
     "disk/raid": "Linux software RAID arrays with member states. Size and chunk size are bytes. Degraded counts missing disks.",
     "disk/nvme": "Locally attached NVMe controllers and namespaces. Capacity and logical block size are bytes.",
 }
-HINTS.update({path: "Local OpenROS monitoring only. No remote discovery or polling."
+HINTS.update({path: "Values of this router. No other device is asked here. Tests of other devices are under Dude Services."
               for path in SCHEMAS if path.startswith("dude/")})
 FLOW = Path("/etc/openros/openflow.json")
+FLOW_CA = Path("/run/openros-openflow-ca.pem")
+FLOW_UNCHECKED = Path("/run/openros-openflow-unchecked")
 OVS = Path("/run/openvswitch")
 _PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -182,32 +182,191 @@ def _pause(verb, attrs):
 
 def _name(value):
     if not isinstance(value, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_.-]{0,14}", value) or value == "lo":
-        raise ValueError("Expected a valid virtual interface name")
+        raise ValueError("Choose an Ethernet interface, or a valid name for a virtual one")
     return value
 
 
-OF_VERSIONS = {"1.3": "OpenFlow13", "1.4": "OpenFlow14", "1.5": "OpenFlow15"}
+OF_VERSIONS = {"default": "OpenFlow10,OpenFlow13", "1": "OpenFlow10", "1.3": "OpenFlow13", "1.4": "OpenFlow14", "1.5": "OpenFlow15"}
+OF_VERIFY = ("none", "if-cert-present", "required")
+# Kinds of Ethernet interfaces that a switch can take. A physical port has no kind.
+OF_KINDS = {None, "veth", "vlan", "bond", "gretap", "ip6gretap", "vxlan", "macsec", "dummy"}
+# Menus whose numbers can be emptied.
+CLEARS = {"openflow/switch", "openflow/port"}
 
 
-def _target(options):
-    if (not isinstance(options, dict) or set(options) - {"controllers", "passive-port", "version",
-            "datapath-id", "comment", "disabled"} or not isinstance(options.get("version", "1.3"), str)
+def _dpid(value):
+    """A datapath ID in the 16 digits of OVS. People write a number and a MAC address, 1/02:00:00:00:00:01."""
+    found = re.fullmatch(r"([0-9]{1,5})/((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})", value) if isinstance(value, str) else None
+    if found and int(found[1]) < 65536:
+        value = "%04x%s" % (int(found[1]), found[2].replace(":", ""))
+    if not isinstance(value, str) or value != "auto" and (not re.fullmatch(r"[a-f0-9A-F]{16}", value) or not int(value, 16)):
+        raise ValueError("Use auto, or a number and a MAC address such as 1/02:00:00:00:00:01")
+    return value.lower()
+
+
+def _numbered(switches, live):
+    """The ID of a new switch: the first free number, and the MAC address of this router's first network card."""
+    cards = [path for path in Path("/sys/class/net").glob("*") if (path / "device").exists()]
+    try:
+        mac = (min(cards, key=lambda path: int((path / "ifindex").read_text())) / "address").read_text().strip()
+    except (OSError, ValueError):
+        return "auto"
+    if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+        return "auto"
+    taken = {_dpid(row.get("datapath-id") or "auto") for row in (*switches.values(), *live)}
+    return next((text for text in (f"{number}/{mac.upper()}" for number in range(1, 65536)) if _dpid(text) not in taken), "auto")
+
+
+def _dpid_text(value):
+    if value in ("", "auto"):
+        return value
+    digits = _dpid(value)
+    return f"{int(digits[:4], 16)}/" + ":".join(digits[i:i + 2] for i in range(4, 16, 2)).upper()
+
+
+def _controllers(value):
+    """The controllers of a switch, in the form in which OVS connects to them."""
+    if not isinstance(value, str):
+        raise ValueError("Give each controller as protocol, address and port, such as tcp/192.0.2.1/6653")
+    result = []
+    for entry in value.split(",") if value not in ("", "none") else ():
+        found = (re.fullmatch(r"(tcp|tls)/([0-9a-fA-F.:]+)/([0-9]{1,5})", entry.strip())
+                 or re.fullmatch(r"(tcp|tls):([0-9.]+|\[[0-9a-fA-F:.]+\]):([0-9]{1,5})", entry.strip()))
+        try:
+            host = ipaddress.ip_address(found[2].strip("[]")) if found else None
+        except ValueError:
+            host = None
+        if (host is None or host.is_multicast or host.is_unspecified or host.version == 6 and host.is_link_local
+                or not 0 < int(found[3]) < 65536):
+            raise ValueError("Give each controller as protocol, address and port, such as tcp/192.0.2.1/6653")
+        result.append(f"{'ssl' if found[1] == 'tls' else 'tcp'}:{f'[{host}]' if host.version == 6 else host}:{int(found[3])}")
+    if len(result) > 8 or len(set(result)) != len(result):
+        raise ValueError("Give each controller once, and eight at most")
+    return result
+
+
+def _listener(options):
+    """Where a switch waits for a controller. Nothing listens outside loopback unless the address says so."""
+    port = options.get("passive-port", 0)
+    if type(port) is not int or not 0 <= port < 65536:
+        raise ValueError("Use a passive port from 1 to 65535, or 0 for none")
+    try:
+        host = ipaddress.ip_address(options.get("passive-address", "127.0.0.1"))
+    except ValueError:
+        host = None
+    if host is None or host.is_multicast or host.is_unspecified or host.version == 6 and host.is_link_local:
+        raise ValueError("Set passive-address to one address of this router")
+    return (str(host), port) if port else None
+
+
+def _targets(options):
+    if (not isinstance(options, dict) or set(options) - {"controllers", "passive-port", "passive-address", "version", "certificate",
+            "verify-peer", "datapath-id", "comment", "disabled"} or not isinstance(options.get("version", "1.3"), str)
             or options.get("version", "1.3") not in OF_VERSIONS):
-        raise ValueError("Use OpenFlow 1.3, 1.4 or 1.5 and supported controller settings")
-    ident = options.get("datapath-id", "auto")
-    if not isinstance(ident, str) or ident != "auto" and (
-            not re.fullmatch(r"[a-f0-9A-F]{16}", ident) or not int(ident, 16)):
-        raise ValueError("Use auto or a 16-digit nonzero hexadecimal datapath ID")
+        raise ValueError("Use OpenFlow default, 1, 1.3, 1.4 or 1.5 and supported controller settings")
+    _dpid(options.get("datapath-id", "auto"))
     if (type(options.get("disabled", False)) is not bool or
             options.get("comment", "") != _clean(options.get("comment", ""), 255)):
         raise ValueError("Invalid switch comment or enabled state")
-    active = options.get("controllers", "none")
-    passive = options.get("passive-port", 0)
-    if (active not in ("none", "", "tcp:127.0.0.1:6653", "tcp:127.0.0.1:6633")
-            or type(passive) is not int or passive not in (0, 6633, 6653)
-            or passive and active not in ("", "none")):
-        raise ValueError("Use one loopback controller or a passive loopback port")
-    return f"ptcp:{passive}:127.0.0.1" if passive else active if active != "none" else ""
+    if options.get("verify-peer", "none") not in OF_VERIFY:
+        raise ValueError("Set verify-peer to none, if-cert-present or required")
+    certificate = options.get("certificate", "none")
+    if not isinstance(certificate, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}", certificate):
+        raise ValueError("Choose a certificate of this router")
+    result, place = _controllers(options.get("controllers", "none")), _listener(options)
+    if certificate == "none" and any(target.startswith("ssl:") for target in result):
+        raise ValueError("A TLS controller needs a certificate of this router")
+    if place:
+        host, port = place
+        if certificate != "none" and options.get("verify-peer") == "if-cert-present":
+            raise ValueError("A passive port with a certificate needs verify-peer=required or none")
+        result.append(f"{'ptcp' if certificate == 'none' else 'pssl'}:{port}:{f'[{host}]' if ':' in host else host}")
+    return result
+
+
+def _tls(data):
+    """The one certificate that all enabled switches use for TLS, and whether they check the other side."""
+    found = {(row["certificate"], row.get("verify-peer", "if-cert-present") != "none")
+             for row in data.get("controllers", {}).values()
+             if not row.get("disabled") and any("ssl:" in target for target in _targets(row))}
+    if len(found) > 1:
+        raise ValueError("All switches share one certificate and one way to verify the controller")
+    return found.pop() if found else None
+
+
+def _tls_apply(data):
+    chosen = _tls(data)
+    if not chosen:
+        _ovs("del-ssl")
+        FLOW_CA.unlink(missing_ok=True)
+        return
+    import openros_certificates as certificates
+    files = certificates._files(chosen[0])
+    if not all(path.is_file() and not path.is_symlink() for path in files):
+        raise ValueError("Choose a certificate that has its private key on this router")
+    trusted = certificates.anchors("openflow", certificates.crl.DB.load()) if chosen[1] else ()
+    if chosen[1]:
+        if not trusted:
+            raise ValueError("Import the CA of the controller and trust it for openflow, or set verify-peer=none")
+        storage._write(FLOW_CA, "".join(trusted).encode())
+    keys, daemon = ("set-ssl", str(files[1]), str(files[0])), _text(OVS / "ovs-vswitchd.pid")
+    if not trusted:
+        storage._write(FLOW_UNCHECKED, daemon.encode())
+        _ovs(*keys, "none")
+    elif daemon and _text(FLOW_UNCHECKED) == daemon:
+        _ovs("--no-wait", *keys, str(FLOW_CA))
+        _restart_switching(daemon)
+    else:
+        _ovs(*keys, str(FLOW_CA))
+
+
+def _restart_switching(daemon):
+    """Open vSwitch accepts any certificate until it ends, once it was told to check none. A new process starts
+    with the CA that is already in its database."""
+    options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 8,
+               "check": True, "env": {"PATH": _PATH, "LC_ALL": "C"}}
+    try:
+        subprocess.run(["ovs-appctl", "-t", "ovs-vswitchd", "exit"], **options)
+        until = time.monotonic() + 6
+        while Path("/proc", daemon).exists():
+            if time.monotonic() > until:
+                raise ValueError("Open vSwitch does not end, so it still accepts any certificate")
+            time.sleep(.05)
+        subprocess.run(["ovs-vswitchd", "--pidfile", "--detach", "--no-chdir", "unix:/var/run/openvswitch/db.sock"], **options)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Open vSwitch could not start again with the certificate check") from None
+    FLOW_UNCHECKED.unlink(missing_ok=True)
+
+
+def check_certificate(name):
+    """Called before a certificate is removed."""
+    if any(row.get("certificate") == name for row in _config().get("controllers", {}).values()):
+        raise ValueError("An OpenFlow switch uses this certificate")
+
+
+def _reserve(options, previous):
+    """Refuse a passive port that something else has taken, instead of a switch that no controller can reach."""
+    place = _listener(options)
+    if place and place != _listener(previous):
+        with socket.socket(socket.AF_INET6 if ":" in place[0] else socket.AF_INET) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(place)
+            except OSError:
+                raise ValueError("The passive port is in use, or its address is not on this router") from None
+
+
+def _attachable(name):
+    """Refuse an interface that has another owner or carries no Ethernet frames."""
+    link = json.loads(_run("ip", "-j", "-d", "link", "show", "dev", name))[0]
+    if (link.get("link_type") != "ether" or link.get("linkinfo", {}).get("info_kind") not in OF_KINDS
+            or (Path("/sys/class/net") / name / "phy80211").exists()):
+        raise ValueError(f"{name} cannot be a port of a switch. Choose an Ethernet interface")
+    owner = link.get("master") or network.load()["ports"].get(name)
+    if owner == "ovs-system":
+        raise ValueError(f"{name} is already a port of an OpenFlow switch")
+    if owner:
+        raise ValueError(f"{name} is already a port of {owner}. Take it out there first")
 
 
 def validate_openflow(data):
@@ -219,19 +378,21 @@ def validate_openflow(data):
     if not isinstance(options, dict) or options.keys() - data["switches"].keys():
         raise ValueError("Invalid OpenFlow controller settings")
     listeners, identifiers = set(), set()
+    _tls(data)
     for row in options.values():
-        endpoint = _target(row)
-        ident = row.get("datapath-id", "auto").lower()
+        _targets(row)
+        ident = _dpid(row.get("datapath-id", "auto"))
         if ident != "auto":
             if ident in identifiers:
                 raise ValueError("A datapath ID can be used only once")
             identifiers.add(ident)
-        if endpoint.startswith("ptcp:"):
-            if endpoint in listeners:
+        place = _listener(row)
+        if place:
+            if any(place[1] == port for _, port in listeners):
                 raise ValueError("Passive OpenFlow port already assigned")
-            listeners.add(endpoint)
-    if any(_target(row).startswith("tcp:") and
-           "ptcp:" + _target(row).rsplit(":", 1)[1] + ":127.0.0.1" in listeners for row in options.values()):
+            listeners.add(place)
+    active = [target.split(":", 1)[1].rsplit(":", 1) for row in options.values() for target in _controllers(row.get("controllers", "none"))]
+    if any((host.strip("[]"), int(port)) in listeners for host, port in active):
         raise ValueError("OpenFlow switches cannot use another managed switch as controller")
     names, members = set(), set()
     settings = data.get("port-settings", {})
@@ -248,11 +409,9 @@ def validate_openflow(data):
         for name in ports:
             members.add(name)
             port = settings.get(name, {})
-            if (not isinstance(port, dict) or port.keys() - {"port-id", "disabled"} or
-                    type(port.get("disabled", False)) is not bool):
+            if (not isinstance(port, dict) or port.keys() - {"port-id", "disabled", "attached", "comment"} or
+                    type(port.get("disabled", False)) is not bool or port.get("attached", True) is not True):
                 raise ValueError("Invalid virtual port options")
-            if options.get(switch, {}).get("disabled") and not port.get("disabled"):
-                raise ValueError("Disable the virtual ports before disabling their switch")
             value = port.get("port-id", 0)
             if type(value) is not int or not 0 <= value <= 65279 or value and value in reserved:
                 raise ValueError("Use a unique port ID from 1 to 65279 or zero for automatic assignment")
@@ -309,14 +468,14 @@ def _ovs_state(path, saved=None):
         if b["name"] not in config or not _owned(b):
             return False
         opts = controllers.get(b["name"], {})
-        target = _target(opts)
+        targets = _targets(opts)
         ids = _list(b["controller"])
-        dpid = opts.get("datapath-id", "auto").lower()
-        return (not opts.get("disabled") and _list(b["protocols"]) == [OF_VERSIONS[opts.get("version", "1.3")]]
+        dpid = _dpid(opts.get("datapath-id", "auto"))
+        return (not opts.get("disabled") and sorted(_list(b["protocols"])) == OF_VERSIONS[opts.get("version", "1.3")].split(",")
                 and b["other_config"].get("datapath-id", "auto").lower() == dpid
                 and b["other_config"].get("disable-in-band") == "true"
-                and b["fail_mode"] == ("secure" if target else "standalone")
-                and [live.get(k, {}).get("target") for k in ids] == ([target] if target else []))
+                and b["fail_mode"] == ("secure" if targets else "standalone")
+                and sorted(str(live.get(k, {}).get("target")) for k in ids) == sorted(targets))
     if path == "openflow/switch":
         rows = []
         for b in bridges:
@@ -330,10 +489,16 @@ def _ovs_state(path, saved=None):
                              comment=settings.get("comment", ""), disabled=False,
                              controllers=settings.get("controllers", "none") if managed else "external",
                              ports=max(len(_list(b["ports"])) - 1, 0),
-                             **{"passive-port": settings.get("passive-port", 0), "datapath-id": b["datapath_id"] or ""}))
+                             **{"passive-port": settings.get("passive-port", 0), "datapath-id": _dpid_text(b["datapath_id"] or ""),
+                                "passive-address": settings.get("passive-address", "127.0.0.1"),
+                                "certificate": settings.get("certificate", "none"),
+                                "verify-peer": settings.get("verify-peer", "if-cert-present")}))
         for name, opts in controllers.items():
             if opts.get("disabled") and not any(b["name"] == name for b in bridges):
-                rows.append(_row(path, name, name=name, managed=True, state="disabled", ports=0, **opts))
+                rows.append(_row(path, name, name=name, managed=True, state="disabled", ports=0,
+                                 **{"version": "1.3", "controllers": "none", "passive-port": 0, "passive-address": "127.0.0.1",
+                                    "certificate": "none", "verify-peer": "if-cert-present", **opts,
+                                    "datapath-id": _dpid_text(opts.get("datapath-id", "auto"))}))
         return rows
     if path != "openflow/port":
         return _of_stats(path, [b for b in bridges if accepted(b)])
@@ -350,8 +515,9 @@ def _ovs_state(path, saved=None):
                 if not row:
                     continue
                 name = row["name"]
-                requested = port_options.get(name, {}).get("port-id", 0)
-                owned = (accepted(b) and _owned(port) and row["type"] == "internal"
+                requested, attached = (port_options.get(name, {}).get(key) for key in ("port-id", "attached"))
+                requested = requested or 0
+                owned = (accepted(b) and _owned(port) and row["type"] in (("", "system") if attached else ("internal",))
                          and not port_options.get(name, {}).get("disabled")
                          and (row["ofport_request"] or 0) == requested and len(_list(port["interfaces"])) == 1
                          and port["name"] == name and name in config.get(b["name"], []))
@@ -359,14 +525,17 @@ def _ovs_state(path, saved=None):
                          for key in ("tx_bytes", "tx_packets", "rx_bytes", "rx_packets")}
                 rows.append(_row(path, name, interface=_clean(name), switch=_clean(b["name"]), managed=owned,
                                  state=row["link_state"] or "", type=row["type"] or "system", disabled=False,
-                                 **{"port-id": row["ofport"] or "", **stats}))
+                                 comment=port_options.get(name, {}).get("comment", ""),
+                                 inactive=type(row["ofport"]) is not int or row["ofport"] < 1,
+                                 **{"port-id": "" if row["ofport"] in ([], None, -1) else row["ofport"], **stats}))
     present = {r["name"] for r in interfaces.values()}
     for switch, names in config.items():
         for name in names:
             opts = port_options.get(name, {})
-            if opts.get("disabled") and name not in present:
-                rows.append(_row(path, name, interface=name, switch=switch, type="internal",
-                                 state="disabled", managed=True, **opts))
+            state = "disabled" if opts.get("disabled") else "inactive" if controllers.get(switch, {}).get("disabled") else ""
+            if state and name not in present:
+                rows.append(_row(path, name, interface=name, switch=switch, type="system" if opts.get("attached") else "internal",
+                                 state=state, managed=True, inactive=True, **{k: v for k, v in opts.items() if k != "attached"}))
     return rows
 
 
@@ -445,7 +614,11 @@ def _of_stats(path, bridges):
         name = bridge["name"]
         if not _owned(bridge) or not (OVS / (_name(name) + ".mgmt")).is_socket():
             continue
-        protocol = _list(bridge["protocols"])[0]
+        protocols = _list(bridge["protocols"])
+        protocol = "OpenFlow13" if "OpenFlow13" in protocols else protocols[0]
+        if protocol == "OpenFlow10" and path != "openflow/flow":
+            # The first version of the protocol has no groups and no meters.
+            continue
         version = next(v for v, proto in OF_VERSIONS.items() if proto == protocol)
 
         def dump(operation):
@@ -537,45 +710,58 @@ def _unused(name):
 
 
 def _controller_args(name, options):
-    endpoint = _target(options)
+    targets = _targets(options)
     proto = OF_VERSIONS[options.get("version", "1.3")]
     args = ["set", "Bridge", name, "protocols=" + proto, "other_config:disable-in-band=true",
-            "fail_mode=" + ("secure" if endpoint else "standalone")]
-    dpid = options.get("datapath-id", "auto")
+            "fail_mode=" + ("secure" if targets else "standalone")]
+    dpid = _dpid(options.get("datapath-id", "auto"))
     if dpid != "auto":
-        args += ['other_config:datapath-id="' + dpid.lower() + '"']
+        args += ['other_config:datapath-id="' + dpid + '"']
     else:
         args += ["--", "remove", "Bridge", name, "other_config", "datapath-id"]
     args += ["--"]
-    return args + (["set-controller", name, endpoint] if endpoint else ["del-controller", name])
+    return args + (["set-controller", name, *targets] if targets else ["del-controller", name])
 
 
 def _flow_apply(switch, port, create, options=None):
     name = _name(port or switch)
     _name(switch)
+    attached = bool(port and (options or {}).get("attached"))
     if not create:
-        _unused(name)
+        if not attached:
+            _unused(name)
         if port:
             _ovs("del-port", switch, name)
         else:
             _ovs("del-br", name)
         return
-    if (Path("/sys/class/net") / name).exists():
+    if not attached and (Path("/sys/class/net") / name).exists():
         raise ValueError("An interface with that name already exists")
     if port:
         requested = (options or {}).get("port-id", 0)
         assign = ["ofport_request=" + str(requested)] if requested else []
-        _ovs("add-port", switch, name, "--", "set", "Interface", name, "type=internal",
+        _ovs("add-port", switch, name, "--", "set", "Interface", name, "type=" + ("system" if attached else "internal"),
              *assign, "--", "set", "Port", name, "external_ids:openros-managed=true")
     else:
         _ovs("add-br", name, "--", "set", "Bridge", name,
              "external_ids:openros-managed=true", "--", *_controller_args(name, options or {}))
 
 
+def _members(switch, config):
+    """The ports that a switch has while it is on."""
+    settings = config.get("port-settings", {})
+    return [p for p in config["switches"].get(switch, ()) if not settings.get(p, {}).get("disabled")]
+
+
+def _restore_ports(switch, config):
+    for name in _members(switch, config):
+        _flow_apply(switch, name, True, config.get("port-settings", {}).get(name, {}))
+
+
 def _check_switch_ports(switch, current, config):
-    active = {p for p in config["switches"][switch] if not config.get("port-settings", {}).get(p, {}).get("disabled")}
+    active = set() if config.get("controllers", {}).get(switch, {}).get("disabled") else set(_members(switch, config))
     ports = {p["interface"] for p in _ovs_state("openflow/port", config)
-             if p["switch"] == switch and p["managed"] and not p["disabled"]}
+             if p["switch"] == switch and p["managed"] and p["state"] not in ("disabled", "inactive")}
     if current["ports"] != len(ports) or ports != active:
         raise ValueError("The live port set differs from the managed switch")
 
@@ -588,7 +774,7 @@ def _check_assignment(path, key, config, options):
         actual = record["port-id"]
         if type(actual) is not int or actual < 1 or options.get("port-id") and options["port-id"] != actual:
             raise ValueError("OVS did not assign the requested port ID")
-    elif options.get("datapath-id", "auto") != "auto" and record["datapath-id"].lower() != options["datapath-id"].lower():
+    elif options.get("datapath-id", "auto") != "auto" and _dpid(record["datapath-id"]) != _dpid(options["datapath-id"]):
         raise ValueError("OVS did not assign the requested datapath ID")
     return record
 
@@ -631,7 +817,17 @@ def _flow_change(path, verb, attrs):
     key = port or switch
     config = options if bridge else settings
     previous = config.get(key, {})
-    desired = {**({"version": "1.3"} if bridge else {}), **previous, **changes}
+    desired = {k: v for k, v in {**({"version": "1.3"} if bridge else {}), **previous, **changes}.items() if v != ""}
+    if adding and not bridge and (Path("/sys/class/net") / port).exists():
+        if any(r["interface"] == port for r in _ovs_state(path, original)):
+            raise ValueError(f"{port} is already a port of an OpenFlow switch")
+        desired["attached"] = True
+    if adding and bridge and "datapath-id" not in desired:
+        desired["datapath-id"] = _numbered(options, _ovs_state(path, original))
+    elif adding and not bridge and "port-id" not in desired:
+        taken = {settings.get(name, {}).get("port-id") for name in switches[switch]}
+        taken.update(r.get("port-id") for r in _ovs_state(path, original) if r["switch"] == switch)
+        desired["port-id"] = next(number for number in range(1, 65280) if number not in taken)
     if removing:
         if bridge:
             if switches[switch]:
@@ -643,16 +839,29 @@ def _flow_change(path, verb, attrs):
     else:
         config[key] = desired
     validate_openflow(state)
-    before = not adding and not previous.get("disabled")
-    after = not removing and not desired.get("disabled")
+    # The ports of a switch that is off wait for it.
+    waiting = not bridge and bool(options.get(switch, {}).get("disabled"))
+    before = not adding and not previous.get("disabled") and not waiting
+    after = not removing and not desired.get("disabled") and not waiting
+    members = _members(switch, original) if bridge and before != after else []
     if (adding or after and not before) and packages._state()["pending"].get("openflow") in ("disable", "uninstall"):
         raise ValueError("Cancel the scheduled OpenFlow deactivation first")
-    if adding and ((Path("/sys/class/net") / key).exists() or
+    if not removing and desired.get("attached") and (adding or after and not before):
+        if not (Path("/sys/class/net") / port).exists():
+            raise ValueError(f"The interface {port} does not exist")
+        _attachable(port)
+    for name in members:
+        attached = settings.get(name, {}).get("attached")
+        if after and attached:
+            _attachable(name)
+        elif not after and not attached:
+            _unused(name)
+    if adding and (not desired.get("attached") and (Path("/sys/class/net") / key).exists() or
                    any(r.get("name" if bridge else "interface") == key for r in _ovs_state(path, original))):
         raise ValueError("Virtual interface name is already in use")
     if not bridge and after:
         if before and desired.get("port-id", 0) != previous.get("port-id", 0):
-            raise ValueError("Disable the internal port before changing the requested ID")
+            raise ValueError("Disable the port before changing the requested ID")
         parent = _select(_ovs_state("openflow/switch", original),
                          {".id": _row("openflow/switch", switch)[".id"]})
         if not parent["managed"] or parent["disabled"]:
@@ -662,25 +871,45 @@ def _flow_change(path, verb, attrs):
                 and r.get("port-id") == desired["port-id"] for r in _ovs_state(path, original)):
             raise ValueError("The requested ID is already assigned to a different port")
     if bridge and after:
-        ident = desired.get("datapath-id", "auto").lower()
-        if ident != "auto" and any(r["name"] != switch and str(r.get("datapath-id", "")).lower() == ident
+        ident = _dpid(desired.get("datapath-id", "auto"))
+        if ident != "auto" and any(r["name"] != switch and r.get("datapath-id") == _dpid_text(ident)
                                     for r in _ovs_state(path, original)):
             raise ValueError("The requested datapath ID is in use")
     # Leave controller sessions and flows intact for comment-only edits.
     changed = bridge and before and after and any(previous.get(k) != desired.get(k)
-                              for k in ("controllers", "passive-port", "version", "datapath-id"))
-    if before != after:
-        _flow_apply(switch, port, after, desired)
-    elif changed:
-        _ovs(*_controller_args(switch, desired))
+                              for k in ("controllers", "passive-port", "passive-address", "version", "datapath-id",
+                                        "certificate", "verify-peer"))
+    secured = bridge and (before or after) and (_tls(state) or _tls(original))
+    if bridge and after:
+        _reserve(desired, previous if before else {})
+    try:
+        if secured:
+            # The keys come first, so no connection starts without them.
+            _tls_apply(state)
+        if before != after:
+            _flow_apply(switch, port, after, desired)
+        elif changed:
+            _ovs(*_controller_args(switch, desired))
+    except ValueError:
+        if bridge and before and not after and not (Path("/sys/class/net") / switch).exists():
+            _flow_apply(switch, None, True, previous)
+            _restore_ports(switch, original)
+        if secured:
+            _tls_apply(original)
+        raise
     try:
         if after:
+            if bridge and not before:
+                _restore_ports(switch, state)
+                for name in members:
+                    _check_assignment("openflow/port", name, state, settings.get(name, {}))
             result = _check_assignment(path, key, state, desired)
         elif removing:
             result = _row(path, key, name=key, removed=True)
         else:
             result = _row(path, key, **({"name": key} if bridge else {"interface": key, "switch": switch}),
-                          state="disabled", managed=True, **desired)
+                          state="inactive" if waiting and not desired.get("disabled") else "disabled", managed=True,
+                          **{k: v for k, v in desired.items() if k != "attached"})
         storage._write(FLOW, (json.dumps(state, sort_keys=True) + "\n").encode())
         return result
     except Exception:
@@ -688,11 +917,15 @@ def _flow_change(path, verb, attrs):
             if after:
                 # Do not delete an object that changed owners after creation.
                 check = _select(_ovs_state(path, state), {".id": _row(path, key)[".id"]})
-                if not check["managed"] or bridge and check["ports"]:
+                if not check["managed"] or bridge and check["ports"] > len(members):
                     raise ValueError("Virtual interface ownership changed during rollback") from None
-            _flow_apply(switch, port, before, previous)
+            _flow_apply(switch, port, before, previous if before or not port else desired)
+            if bridge and before:
+                _restore_ports(switch, original)
         elif changed:
             _ovs(*_controller_args(switch, previous))
+        if secured:
+            _tls_apply(original)
         raise
 
 
@@ -703,6 +936,13 @@ def openflow_boot():
         switches = state["switches"]
         if not switches:
             return
+        try:
+            if _tls(state):
+                _tls_apply(state)
+        except ValueError as exc:
+            # Without the keys no TLS controller is reached. The switches keep their ports.
+            _ovs("del-ssl")
+            print(f"OpenFlow: {exc}", file=sys.stderr)
         current = {r["name"]: r for r in _ovs_state("openflow/switch", state)}
         ports = {r["interface"]: r for r in _ovs_state("openflow/port", state)}
         for switch, members in switches.items():
@@ -724,7 +964,14 @@ def openflow_boot():
                     raise ValueError("Virtual port ownership conflict")
                 if settings.get("disabled"):
                     continue
-                if not observed:
+                if settings.get("attached"):
+                    # OVS keeps the port and takes the interface when it appears, which can be later than this.
+                    if not observed:
+                        try:
+                            _flow_apply(switch, name, True, settings)
+                        except ValueError:
+                            print(f"OpenFlow: {name} is not there yet, or something else has it", file=sys.stderr)
+                elif not observed:
                     _flow_apply(switch, name, True, settings)
                     _check_assignment("openflow/port", name, state, settings)
                 elif settings.get("port-id") and settings["port-id"] != observed["port-id"]:

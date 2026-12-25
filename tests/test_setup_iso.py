@@ -11,7 +11,7 @@ import select
 import sys
 import time
 
-from test_iso import default_iso, boot, CheckFailed, passed
+from test_iso import default_iso, boot, CheckFailed, passed, refused
 from test_recovery import reboot_and_login
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,11 +46,11 @@ def setup(g):
     g.cli("/system identity set name=lab-router")
     text = (ROOT / "README.md").read_text()
     block = text.split("## Configure an isolated LAN", 1)[1].split("\x60\x60\x60text\n", 1)[1].split("\x60\x60\x60", 1)[0]
-    if not block.startswith("/interface set eth1 up") or "lease add" not in block:
+    if not block.startswith("/interface enable ether2") or "lease add" not in block:
         raise CheckFailed("LAN example missing")
     for line in block.splitlines():
         g.send(line)
-        if "(exit " in g.prompt("README example"):
+        if refused(g.prompt("README example")):
             raise CheckFailed("README example failed on " + line)
     g.cli("ip dhcp-server lease print", pattern="192.168.88.55")
     g.cli("system backup save name=baseline")

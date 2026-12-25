@@ -1,7 +1,7 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""One opt-in PPPoE concentrator on a dedicated Ethernet interface."""
+"""PPPoE servers on the Ethernet interfaces of the router. Each entry has a program of its own."""
 import ipaddress as ip
 import json
 import os
@@ -11,45 +11,77 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import time
 
 import openros_access as access
+import openros_names as names
 import openros_network as net
 import openros_provider as provider
 import openros_storage as storage
-from openros_ppp_options import options as ppp_options
+from openros_ppp_options import keepalive, options as ppp_options
 
 
 SERVER = "interface/pppoe-server/server"
 SCHEMAS = {
-    SERVER: (provider.EDIT, "*service-name *interface interface-mac *local-address *remote-address "
+    SERVER: (provider.EDIT, "service-name *interface local-address remote-address "
              "#max-sessions #max-mtu #max-mru #mrru #keepalive-timeout ?one-session-per-host "
              "?disabled comment !authentication default-profile !accept-empty-service "
              "pppoe-over-vlan-range ?accept-untagged #pool-prefix-length !access-interfaces "
-             "!last-address !running !state"),
+             "!last-address !invalid !running !state"),
 }
 SINGLE = set()
 SECRET_FIELDS = {}
-HINTS = {SERVER: "A dedicated unnumbered Ethernet parent and optionally up to eight configured VLAN interfaces. "
-         "Enter VLAN IDs or ranges such as 10,20-22. Turn off Accept Untagged for tagged-only access. "
-         "Use one private /16–30 for local-address and the pool beginning at remote-address. Max sessions sets "
-         "the pool size. Only local MS-CHAPv2 authentication is supported. PPPoE does not encrypt traffic. "
-         "Disable before changing the server. Use only on a trusted subscriber segment."}
-DEFAULTS = {"disabled": True, "max-sessions": 1, "max-mtu": 1492, "max-mru": 1492, "keepalive-timeout": 10}
+HINTS = {SERVER: "Answers PPPoE users on an Ethernet interface or a bridge, and on up to eight configured VLANs of it. The interface "
+         "keeps its addresses and other services. Enter VLAN IDs or ranges such as 10,20-22. Turn off Accept Untagged for "
+         "tagged-only access. The server takes its own address from local-address or its PPP profile. The addresses of the users "
+         "come from their PPP secrets or the RADIUS server. To keep them in one range, set remote-address to the first one, with "
+         "max-sessions as the size, in one private /16–30. Users sign in with MS-CHAPv2. PPPoE does not encrypt traffic."}
+# No limit on the sessions is written as 0.
+DEFAULTS = {"disabled": True, "max-sessions": 0, "max-mtu": 1492, "max-mru": 1492, "keepalive-timeout": 10}
 RUN = Path("/run/openros-pppoe")
-OPTIONS = RUN / "options"
-PID = RUN / "pid"
+SESSION = "/usr/local/bin/openros-pppoe-session"
 NET = Path("/sys/class/net")
+# As many as fit in the memory of a small router.
+MOST = 1024
+# An Ethernet frame has 1500 bytes for PPPoE, and its header takes 8 of them.
+HEADER = 8
+SERVERS = 16
+REDIAL = 10
+ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 PRIVATE = tuple(ip.IPv4Network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
-def _pool(row):
-    local = ip.IPv4Address(row["local-address"])
+def _folder(row):
+    return RUN / row[".id"][1:].lower()
+
+
+def _item(row):
+    """The name that openros_names keeps the trouble of a server by."""
+    return "pppoe server " + row[".id"]
+
+
+def _local(row, profiles=None):
+    """The address of the server for users whose profile has none: its own, or the one of its profile, or None."""
+    if row.get("local-address"):
+        return ip.IPv4Address(row["local-address"])
+    if profiles is None:
+        profiles = access._load()["tables"][access.PROFILE]
+    name = row.get("default-profile") or "default"
+    address = next((p.get("local-address") for p in profiles if p["name"] == name), None)
+    return ip.IPv4Address(address) if address else None
+
+
+def _pool(row, profiles=None):
+    """The server's address, and the first and last of the users' range. Without a range each secret has its address."""
+    local = _local(row, profiles)
+    if not row.get("remote-address"):
+        return local, None, None
     start = ip.IPv4Address(row["remote-address"])
-    last = start + row["max-sessions"] - 1
     bits = net.number(row.get("pool-prefix-length", 24), 16, 30)
     subnet = ip.IPv4Network((local, bits), strict=False)
+    last = start + row["max-sessions"] - 1 if row["max-sessions"] else subnet.broadcast_address - 1
     if (not any(subnet.subnet_of(block) for block in PRIVATE) or start not in subnet or last not in subnet
             or start <= local <= last or start == subnet.network_address or last == subnet.broadcast_address
             or local in (subnet.network_address, subnet.broadcast_address)):
@@ -87,9 +119,8 @@ def _ports(row, *, live=False):
         if tag not in wanted:
             continue
         if live:
-            if (tag in ports.values() or item.get("disabled")
-                    or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", dev)):
-                raise ValueError("Choose one enabled VLAN interface per selected tag")
+            if tag in ports.values() or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", dev):
+                raise ValueError("Choose one VLAN interface per selected tag")
             links = json.loads(net.command("ip", "-j", "-d", "link", "show", "dev", dev))
             info = links[0].get("linkinfo", {}) if len(links) == 1 else {}
             data = info.get("info_data", {})
@@ -99,8 +130,19 @@ def _ports(row, *, live=False):
                 raise ValueError("Live VLAN ID, protocol or parent differs from the configured access port")
         ports[dev] = tag
     if live and wanted - set(ports.values()):
-        raise ValueError("Create the listed VLAN interfaces on this Ethernet parent before enabling PPPoE")
+        missing = ", ".join(map(str, sorted(wanted - set(ports.values()))))
+        raise ValueError(f"{parent} has no VLAN interface for {missing}")
     return ports
+
+
+def session(owner):
+    """The entry that a pppd of pppd_owner() works for, or None."""
+    try:
+        tokens = storage._read(Path("/proc") / str(owner[1]) / "cmdline", 16384).decode().split("\0")
+    except (OSError, ValueError):
+        return None
+    files = {value for option, value in zip(tokens, tokens[1:]) if option == "file"}
+    return next((row for row in _enabled(DB.load()) if str(_folder(row) / "options") in files), None)
 
 
 def session_port(row, owner):
@@ -130,157 +172,164 @@ def session_port(row, owner):
 
 
 def _validate(tables):
-    if len(tables[SERVER]) > 1:
-        raise ValueError("Only one OpenROS PPPoE server is supported")
+    if len(tables[SERVER]) > SERVERS:
+        raise ValueError(f"Use at most {SERVERS} PPPoE servers")
     for row in tables[SERVER]:
         device = net.name(row["interface"])
         if device == "lo" or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", device):
             raise ValueError("Invalid PPPoE Ethernet interface")
-        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", row["service-name"]):
+        if row.get("service-name") and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", row["service-name"]):
             raise ValueError("Expected a simple PPPoE service name")
-        if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", row.get("interface-mac", "")):
-            raise ValueError("Expected the Ethernet MAC assigned to this PPPoE server")
-        if (not 1 <= row["max-sessions"] <= 128 or not 576 <= row["max-mtu"] <= 1492
-                or not 576 <= row["max-mru"] <= 1492 or not 5 <= row["keepalive-timeout"] <= 300):
-            raise ValueError("Sessions must be 1–128, MTU/MRU 576–1492 and keepalive 5–300 seconds")
+        if row["max-sessions"] > MOST or not 576 <= row["max-mtu"] <= 1492 or not 576 <= row["max-mru"] <= 1492:
+            raise ValueError(f"Use up to {MOST} sessions, and an MTU and MRU of 576–1492")
+        keepalive(row)
         ppp_options(row)
         _tags(row)
         if row.get("default-profile"):
-            access._label(row["default-profile"])
-        _pool(row)
+            access._label(row["default-profile"], profile=True)
+        if row.get("local-address"):
+            access._ip(row["local-address"])
+        if row.get("remote-address"):
+            if not row.get("local-address"):
+                raise ValueError("Set local-address too when the server has a range of its own")
+            _pool(row)
 
 
-DB = provider.Database("pppoe", SCHEMAS, {SERVER: DEFAULTS}, SINGLE, _validate)
+# An entry was tied to the Ethernet address of its interface before.
+DB = provider.Database("pppoe", SCHEMAS, {SERVER: DEFAULTS}, SINGLE, _validate, retired={SERVER: {"interface-mac"}})
 validate_settings = DB.validate_settings
 
 
 def _enabled(tables):
-    return next((r for r in tables[SERVER] if not r["disabled"]), None)
+    return [row for row in tables[SERVER] if not row["disabled"]]
+
+
+def _settings(row):
+    """What the program of a server depends on."""
+    return {key: value for key, value in row.items() if key != "comment"}
 
 
 def _accounts(row, data):
-    from openros_ppp_tunnels import guard_pppoe, pppd_bindings
-    guard_pppoe(row["service-name"])
-    bindings = pppd_bindings()
+    """The profile of a server for its next user. An own range of addresses has to fit the users."""
+    from openros_ppp_tunnels import pppd_bindings
     tables = data["tables"]
-    if any(dev in data["outbound"] for dev in (row["interface"], *_ports(row))):
-        raise ValueError("Remove the PPPoE client on this interface first")
-    if tables[access.AAA][0]["use-radius"]:
-        raise ValueError("The PPPoE server requires local authentication and fixed private subscriber addresses")
-    local, first, last = _pool(row)
-    profile = next((p for p in tables[access.PROFILE] if p["name"] == row.get("default-profile", "default")), None)
-    if not profile or profile.get("local-address") and profile["local-address"] != str(local):
-        raise ValueError("Choose an existing profile compatible with the concentrator's local address")
-    used = set()
-    for subscriber in tables[access.SECRET]:
-        if (subscriber["disabled"] or subscriber["service"] not in ("any", "pppoe")
-                or bindings.get(("pppoe", subscriber["name"]), {}).get("disabled")):
-            continue
-        effective = access._effective(subscriber, tables)
-        remote = ip.IPv4Address(effective.get("remote-address", ""))
-        if (not first <= remote <= last or remote in used
-                or effective.get("local-address") and effective["local-address"] != str(local)):
-            raise ValueError("Use unique PPPoE subscriber addresses within the configured server pool")
-        used.add(remote)
-    if not used:
-        raise ValueError("Enable at least one local PPPoE subscriber")
-    return profile
+    name = row.get("default-profile") or "default"
+    profile = next((p for p in tables[access.PROFILE] if p["name"] == name), None)
+    if not profile:
+        raise ValueError(f"There is no PPP profile {name}")
+    if profile.get("use-encryption") == "required":
+        raise ValueError(f"PPPoE links are not encrypted, and the PPP profile {name} requires encryption")
+    if row.get("remote-address"):
+        local, first, last = _pool(row, tables[access.PROFILE])
+        used, leases, bindings = set(), access._leases(tables), pppd_bindings()
+        for subscriber in tables[access.SECRET]:
+            if (subscriber["disabled"] or access.told(subscriber) not in ("any", "pppoe")
+                    or bindings.get(("pppoe", subscriber["name"]), {}).get("disabled")):
+                continue
+            effective = access._effective(subscriber, tables, leases)
+            if not effective.get("remote-address") or effective.get("use-encryption") == "required":
+                continue
+            remote = ip.IPv4Address(effective["remote-address"])
+            if not first <= remote <= last or remote in used or remote == local:
+                raise ValueError("Use unique PPPoE subscriber addresses within the configured server pool")
+            used.add(remote)
+    return {**profile, "ipv6": access.ipv6(profile, tables[access.PROFILE])}
 
 
 def guard_access(data):
     """Caller holds the access lock. Never acquire the server lock in reverse order."""
-    if DB.path.exists():
-        row = _enabled(DB.load())
-        if row:
-            updated = _accounts(row, data)
-            if updated != _accounts(row, access._load()):
-                raise ValueError("Disable PPPoE before editing the default server profile")
+    for row in _enabled(DB.load()) if DB.path.exists() else ():
+        if row.get("remote-address"):
+            _accounts(row, data)
+
+
+def refresh(data):
+    """The next login gets the profile as it is now. Sessions that are up keep what they have."""
+    for row in _enabled(DB.load()) if DB.path.exists() else ():
+        options = _folder(row) / "options"
+        if options.exists() and _running(row):
+            try:
+                text = _options(row, _accounts(row, data), _local(row, data["tables"][access.PROFILE]))
+            except ValueError as exc:
+                names.failed(_item(row), exc)
+                continue
+            if options.read_text() != text:
+                net.atomic(options, text)
 
 
 def owns(device):
-    """Atomic settings read for link management while the network lock is held."""
-    row = _enabled(DB.load()) if DB.path.exists() else None
-    return bool(row and (row["interface"] == device or device in _ports(row)))
+    """Whether PPPoE runs on this interface, for a server or a client. It shares the interface with everything but services
+    that take all its packets. Atomic settings read for link management while the network lock is held."""
+    from openros_lines import calls
+    return calls(device) or DB.path.exists() and any(row["interface"] == device or device in _ports(row)
+                                                     for row in _enabled(DB.load()))
+
+
+def check_detach(devices, *, port_only=False):
+    """An interface that goes away leaves its PPPoE servers and clients without one."""
+    if not port_only and any(owns(device) for device in devices):
+        raise ValueError("Disable the PPPoE servers and clients of this interface first")
+
+
+def _taken(device):
+    from openros_wifi_ports import reserved
+    from openros_lines import owns as dedicated
+    from openros_fabric import held
+    return reserved(device) or dedicated(device) or held(device)
 
 
 def guard_interface(device):
-    from openros_wifi_ports import reserved
-    from openros_lines import owns as dedicated
-    from openros_fabric import owns as fabric_port
-    if reserved(device) or dedicated(device) or fabric_port(device):
+    from openros_fabric import held
+    if held(device):
+        raise ValueError(f"{device} is a port of a mesh or of an MST bridge. Remove it there first")
+    if _taken(device):
         raise ValueError("Disable the dedicated PPP, MACsec or authenticated access link before changing this port")
-    if owns(device):
-        raise ValueError("Disable the PPPoE server before changing this interface")
 
 
-def _mac(device):
-    try:
-        return (NET / net.name(device) / "address").read_text().strip().lower()
-    except OSError:
-        raise ValueError("PPPoE Ethernet device unavailable") from None
+def _pinned(ports):
+    """What a running server depends on: a new interface with the same name is another one."""
+    return {name: [(NET / name / field).read_text().strip() for field in ("ifindex", "address")] for name in ports}
 
 
-def _prepare(path, attrs):
-    if "interface" in attrs:
-        attrs.setdefault("interface-mac", _mac(attrs["interface"]))
-    if "interface-mac" in attrs:
-        attrs["interface-mac"] = attrs["interface-mac"].lower()
+def room(name):
+    """The largest PPP packet on an interface that PPPoE can use."""
+    sys = NET / name
+    if not sys.exists():
+        raise ValueError(f"There is no interface {name}")
+    if (sys / "type").read_text().strip() != "1":
+        raise ValueError(f"PPPoE needs Ethernet, and {name} is no Ethernet interface")
+    if _taken(name):
+        raise ValueError(f"{name} belongs to a MACsec, 802.1X or fabric link")
+    if (sys / "master").exists():
+        master = (sys / "master").resolve()
+        if (master / "bridge").exists() or (master / "bonding").exists():
+            raise ValueError(f"{name} is a port of {master.name}, which takes its packets. Use {master.name} itself")
+    size = int((sys / "mtu").read_text()) - HEADER
+    if size < 576:
+        raise ValueError(f"The MTU of {name} leaves no room for PPPoE")
+    return size
 
 
-def _dedicated(row):
-    device = row["interface"]
+def _access_ports(row):
+    """The interfaces to listen on and the largest packet that fits all of them."""
+    if not (NET / row["interface"]).exists():
+        raise ValueError(f"There is no interface {row['interface']}")
     ports = _ports(row, live=True)
-    from openros_lines import owns as dedicated
-    from openros_wifi_ports import reserved
-    from openros_fabric import owns as fabric_port
-    config = net.load()
-    devices_in_use = set(ports) | {device}
-    for name in devices_in_use:
-        if reserved(name) or dedicated(name) or fabric_port(name):
-            raise ValueError("This port already has a dedicated link service")
-        sys = NET / name
-        if (row["interface-mac"] != _mac(name) or (sys / "type").read_text().strip() != "1"
-                or any((sys / attr).exists() for attr in ("master", "bridge", "phy80211", "tun_flags"))
-                or int((sys / "mtu").read_text()) < 8 + max(row["max-mru"], row["max-mtu"])):
-            raise ValueError("Use dedicated unbridged Ethernet interfaces with sufficient MTU and the parent's MAC")
-        if any(name in config.get(k, {}) for k in ("servers", "dhcp-clients", "ports")):
-            raise ValueError("Remove DHCP or bridge settings from the PPPoE access interfaces first")
-    local, first, last = _pool(row)
-    devices = json.loads(net.command("ip", "-j", "address", "show"))
-    if devices_in_use - {link["ifname"] for link in devices if "UP" in link["flags"]}:
-        raise ValueError("Bring all selected access interfaces up before enabling PPPoE")
-    for link in devices:
-        for addr in link.get("addr_info", []):
-            if link["ifname"] in devices_in_use and not (addr["family"] == "inet6" and addr["scope"] == "link"):
-                raise ValueError("Remove configured IP addresses from the dedicated PPPoE interface")
-            if addr["family"] == "inet":
-                network = ip.IPv4Network((addr["local"], addr["prefixlen"]), strict=False)
-                if local in network or first <= network.broadcast_address and last >= network.network_address:
-                    raise ValueError("The PPPoE address pool conflicts with a connected network")
-    for path in Path("/proc").glob("[0-9]*/comm"):
-        try:
-            if path.read_text().strip() == "pppoe-server" and (path.parent / "exe").exists():
-                raise ValueError("A PPPoE concentrator is already running")
-        except FileNotFoundError:
-            continue
-    return ports
+    return ports, min(map(room, ports))
 
 
-def _owner():
-    if not PID.exists():
-        return None
-    raw = PID.read_text().strip()
-    if not re.fullmatch("[1-9][0-9]{0,7}", raw):
-        raise ValueError("Invalid PPPoE owner record")
-    proc = Path("/proc") / raw
+def _owner(row):
+    folder = _folder(row)
     try:
-        fd = os.pidfd_open(int(raw))
-    except ProcessLookupError:
+        record = json.loads(storage._read(folder / "owner", 4096))
+        proc = Path("/proc") / str(int(record["pid"]))
+        fd = os.pidfd_open(int(record["pid"]))
+    except (FileNotFoundError, ProcessLookupError):
         return None
     try:
         if ((proc / "exe").resolve().name == "pppoe-server" and proc.stat().st_uid == 0
-                and os.fsencode(OPTIONS) in (proc / "cmdline").read_bytes().split(b"\0")):
-            return fd
+                and os.fsencode(folder / "options") in (proc / "cmdline").read_bytes().split(b"\0")):
+            return fd, record
     except FileNotFoundError:
         pass
     except Exception:
@@ -290,17 +339,18 @@ def _owner():
     return None
 
 
-def _running():
-    fd = _owner()
-    if fd is None:
+def _running(row):
+    owner = _owner(row)
+    if owner is None:
         return False
-    os.close(fd)
+    os.close(owner[0])
     return True
 
 
-def _stop():
-    fd = _owner()
-    if fd is not None:
+def _stop(row):
+    owner = _owner(row)
+    if owner is not None:
+        fd = owner[0]
         try:
             try:
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
@@ -310,75 +360,138 @@ def _stop():
                 raise ValueError("PPPoE server did not stop")
         finally:
             os.close(fd)
-    PID.unlink(missing_ok=True)
-    OPTIONS.unlink(missing_ok=True)
+    folder = _folder(row)
+    for name in ("owner", "options", "sizes"):
+        (folder / name).unlink(missing_ok=True)
+    if folder.is_dir():
+        folder.rmdir()
 
 
-def _start(row):
-    if _running():
-        return
-    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        raise ValueError("Safe PPPoE process control is unavailable")
-    path = "/usr/sbin:/usr/bin:/sbin:/bin"
-    server = shutil.which("pppoe-server", path=path)
-    if not server or not all(shutil.which(cmd, path=path) for cmd in ("pppd", "pppoe")):
-        raise ValueError("Install the PPP and RP-PPPoE components first")
-    ports = _dedicated(row)
-    access.configure_server()
-    with access._locked():
-        profile = _accounts(row, access._load())
-        peer = storage._read(access.PPP / "peers/openros-pppoe")
-        if peer != b"auth\nrefuse-eap\nname openros-pppoe\n":
-            raise ValueError("Unexpected PPPoE authentication settings")
-        records = storage._read(access.PPP / "chap-secrets")
-        if (not records.startswith(access.START) or access.END not in records
-                or any(line.strip() and not line.lstrip().startswith(b"#")
-                       for line in records.partition(access.END)[2].splitlines())):
-            raise ValueError("Unmanaged CHAP entries conflict with PPPoE subscriber authentication")
-    RUN.mkdir(mode=0o700, exist_ok=True)
-    options = ppp_options(row)
+def _options(row, profile, local=None):
+    """What pppd reads at every login."""
+    options = ppp_options(row) + ([] if profile["ipv6"] else ["noipv6"])
+    if row.get("service-name"):
+        # An entry for a user can be for one service only.
+        options.append("set OPENROS_CALLED=" + row["service-name"])
+    if local:
+        # A user whose own profile has another address gets that one with the login.
+        options.append(f"{local}:")
     for setting, name in (("session-timeout", "maxconnect"), ("idle-timeout", "idle")):
         if profile.get(setting):
             options.append(f"{name} {profile[setting]}")
     if profile.get("dns-server"):
         options.extend("ms-dns " + addr for addr in profile["dns-server"].split(","))
-    net.atomic(OPTIONS, "call openros-pppoe\nauth\nrequire-mschap-v2\nrefuse-pap\nrefuse-eap\n"
-               "hide-password\nnoipdefault\nnodefaultroute\nnoipv6\nlcp-echo-failure 3\n"
-               f"lcp-echo-interval {row['keepalive-timeout']}\nmtu {row['max-mtu']}\nmru {row['max-mru']}\n"
-               + "".join(line + "\n" for line in options))
-    local, first, _ = _pool(row)
-    argv = [server, "-F", "-C", "OpenROS", "-S", row["service-name"],
-            "-L", str(local), "-R", str(first), "-N", str(row["max-sessions"]), "-O", str(OPTIONS)]
+    if profile.get("wins-server"):
+        options.extend("ms-wins " + addr for addr in profile["wins-server"].split(","))
+    return ("call openros-pppoe\nauth\nrequire-mschap-v2\nrefuse-pap\nrefuse-eap\n"
+            "hide-password\nnoipdefault\nnodefaultroute\nlcp-echo-failure 3\n"
+            f"lcp-echo-interval {row['keepalive-timeout']}\n" + "".join(line + "\n" for line in options))
+
+
+def _start(row, tables):
+    if _running(row):
+        return
+    path = "/usr/sbin:/usr/bin:/sbin:/bin"
+    server = shutil.which("pppoe-server", path=path)
+    if not server or not shutil.which("pppd", path=path):
+        raise ValueError("Install the PPP and RP-PPPoE components first")
+    ports, room = _access_ports(row)
+    access.configure_server()
+    with access._locked():
+        data = access._load()
+        profile, local = _accounts(row, data), _local(row, data["tables"][access.PROFILE])
+        access.private_records("PPPoE")
+    folder, name = _folder(row), socket.gethostname()
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    net.atomic(folder / "options", _options(row, profile, local))
+    net.atomic(folder / "sizes", f"mtu {min(row['max-mtu'], room)}\nmru {min(row['max-mru'], room)}\n")
+    # Two servers on one interface must not give the same number to a session of one host.
+    first = next(n for n, other in enumerate(tables[SERVER]) if other[".id"] == row[".id"]) * MOST
+    argv = [server, "-F", "-k", "-q", SESSION, "-C", name, "-D", "-N", str(row["max-sessions"] or MOST), "-o", str(first),
+            "-O", str(folder / "options")]
+    if row.get("service-name"):
+        argv += ["-S", row["service-name"]]
     for interface in ports:
         argv += ["-I", interface]
     if row.get("one-session-per-host"):
         argv += ["-x", "1"]
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               start_new_session=True, env={"PATH": path, "LC_ALL": "C"})
+                               start_new_session=True, env={"PATH": path, "LC_ALL": "C", "OPENROS_SIZES": str(folder / "sizes")})
     try:
-        net.atomic(PID, str(process.pid) + "\n")
+        net.atomic(folder / "owner", json.dumps({"pid": process.pid, "ports": _pinned(ports), "name": name}))
         time.sleep(0.2)
-        if process.poll() is not None or not _running():
-            raise ValueError("PPPoE server startup failed")
-    except (ValueError, OSError):
+        if process.poll() is not None or not _running(row):
+            raise ValueError(f"The PPPoE server does not start on {row['interface']}")
+    except ERRORS:
         if process.poll() is None:
             process.terminate()
-        PID.unlink(missing_ok=True)
-        OPTIONS.unlink(missing_ok=True)
+            process.wait(timeout=5)
+        _stop(row)
         raise
 
 
+def _begin(row, tables):
+    """Start one server, or keep in words why it waits."""
+    try:
+        _start(row, tables)
+        names.tell(_item(row))
+    except ERRORS as exc:
+        names.failed(_item(row), exc, "the PPPoE server does not start")
+
+
+def _busy(row):
+    """Whether a user is connected to this server."""
+    options = os.fsencode(_folder(row) / "options")
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if (proc / "comm").read_text().strip() == "pppd" and options in (proc / "cmdline").read_bytes().split(b"\0"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _current(row):
+    """Whether a server still runs, on the interfaces that are there now and with the name of the router."""
+    owner = _owner(row)
+    if owner is None:
+        return False
+    os.close(owner[0])
+    try:
+        if owner[1]["ports"] != _pinned(_access_ports(row)[0]):
+            return False
+    except ERRORS:
+        return False
+    return owner[1]["name"] == socket.gethostname() or _busy(row)
+
+
+def called():
+    """These servers call nobody."""
+    return []
+
+
+def follow():
+    """Start each server again that ended, or whose interface was made again."""
+    if not DB.path.exists() or all(map(_current, _enabled(DB.load()))):
+        return
+    from openros_safemode import consistent
+    with consistent(), provider.locked("network"), provider.locked(DB.name):
+        tables = DB.load()
+        for row in _enabled(tables):
+            if not _current(row):
+                _stop(row)
+                _begin(row, tables)
+
+
 def _apply(tables, previous):
-    if tables[SERVER]:
-        from openros_ppp_tunnels import guard_pppoe
-        guard_pppoe(tables[SERVER][0]["service-name"])
-    before, after = _enabled(previous), _enabled(tables)
-    if before and after and before != after:
-        raise ValueError("Disable the server before editing live PPPoE settings")
-    if after:
-        _start(after)
-    elif before:
-        _stop()
+    before, after = ({row[".id"]: row for row in _enabled(rows)} for rows in (previous, tables))
+    same = {key for key in before.keys() & after.keys() if _settings(before[key]) == _settings(after[key])}
+    for key in before.keys() - same:
+        _stop(before[key])
+        names.tell(_item(before[key]))
+    for key in after.keys() - same:
+        _begin(after[key], tables)
 
 
 def change(path, verb, attrs):
@@ -387,7 +500,7 @@ def change(path, verb, attrs):
     if verb == "add" and attrs.get("disabled", True) is not True:
         raise ValueError("Create the PPPoE server disabled and enable it separately")
     with provider.locked("network"):
-        return DB.change(path, verb, attrs, prepare=_prepare, apply=_apply)
+        return DB.change(path, verb, attrs, apply=_apply)
 
 
 def read(path):
@@ -395,18 +508,20 @@ def read(path):
         raise ValueError("Unsupported PPPoE menu")
     result = []
     for row in DB.read(path):
-        running = _running()
+        running = not row["disabled"] and _running(row)
+        state = "running" if running else "disabled" if row["disabled"] else names.why(None, 0, _item(row)) or "stopped"
         result.append({"default-profile": "default", "one-session-per-host": False,
                        "pool-prefix-length": 24, "accept-untagged": True, **row,
                        "access-interfaces": ",".join(sorted(_ports(row))),
-                       "authentication": "mschap2", "accept-empty-service": True, "last-address": str(_pool(row)[2]),
-                       "running": running, "state": "running" if running else "disabled" if row["disabled"] else "stopped"})
+                       "authentication": "mschap2", "accept-empty-service": True,
+                       "last-address": str(_pool(row)[2]) if row.get("remote-address") else "",
+                       "invalid": not row["disabled"] and not running, "running": running, "state": state})
     return result
 
 
 def boot():
     if DB.path.exists():
-        with provider.locked("pppoe"):
-            row = _enabled(DB.load())
-            if row:
-                _start(row)
+        with provider.locked("network"), provider.locked(DB.name):
+            tables = DB.load()
+            for row in _enabled(tables):
+                _begin(row, tables)

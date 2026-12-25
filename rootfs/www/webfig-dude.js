@@ -54,7 +54,7 @@ const dudeMap = (() => {
   }
   let map='', group='', zoom=null, focus='', paused=false
   let cancel=()=>{}
-  return records=>{
+  return ()=>{
     cancel()
     const path=current.path
     if (path!==maps && path!==elements) return null
@@ -67,7 +67,6 @@ const dudeMap = (() => {
     let active=true, timer, busy=false, choices=[], data=[], delay=30
     cancel=()=>{active=false;clearTimeout(timer)}
     const valid=()=>active && panel.isConnected && current.path===path
-    const ids=new Set(records.map(r=>r['.id']))
     function plan() {
       clearTimeout(timer)
       if (valid() && !paused) timer=setTimeout(refresh,delay*1000)
@@ -208,8 +207,8 @@ const dudeMap = (() => {
       try {
         const [a,b]=await Promise.all([request('/rest/'+maps),request('/rest/'+elements)])
         if (!valid()) return
-        choices=path===maps && $('filter').value.trim()?a.filter(r=>ids.has(r['.id'])):a
-        data=path===elements && $('filter').value.trim()?b.filter(r=>ids.has(r['.id'])):b
+        choices=a
+        data=b
         draw()
       } catch (error) {
         if (valid()) {

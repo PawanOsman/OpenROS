@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-from openros_network import atomic, command, load as network
+from openros_network import atomic, command, load as network, yes
 import openros_provider as provider
 import openros_wifi_profiles as profiles
 
@@ -39,17 +39,17 @@ CHAIN_HINT = (" Use comma-separated zero-based Chains such as 0,1 and an optiona
               "Use default to clear a selection. This does not select physical antenna connectors.")
 LINK_STATE = " !?carrier !link-changes !rx-packets !tx-packets"
 SCHEMAS = {
-    CONNECT: (provider.EDIT, "*interface *ssid mac-address *security-profile bridge mode country #frequency #mtu "
+    CONNECT: (provider.EDIT, "*interface *ssid mac-address security-profile bridge mode country #frequency #mtu "
               "chains tx-chains scan-list ?isolate-stations arp #arp-timeout signal-strength-range allow-signal-out-of-range "
               "!signal-dbm !signal-status !out-of-range-seconds !connect !wireless-protocol "
               "?disabled comment !running !status !local-mac"),
-    CLIENT: (provider.EDIT, "*interface *identity anon-identity certificate *ca-certificate *server-name "
+    CLIENT: (provider.EDIT, "*interface *identity anon-identity certificate ca-certificate server-name "
              "password !password-set "
              "eap-methods #eapol-version #fragment-size ?fast-reauth ?require-ocsp ?reauthenticate "
              "?disabled comment !running !status !local-mac" + LINK_STATE),
-    SERVER: (provider.EDIT, "*interface *bridge *aaa auth-types ?accounting #interim-update #reauth-timeout "
-             "#auth-timeout #quiet-period #eapol-version #access-vlan-id ?reauthenticate ?disabled comment !running !status !local-mac "
-             "!accounting-source !effective-interim-update" + LINK_STATE),
+    SERVER: (provider.EDIT, "*interface bridge aaa auth-types ?accounting #interim-update #reauth-timeout "
+             "#auth-timeout #quiet-period #eapol-version #access-vlan-id ?reauthenticate ?disabled comment !running !status !about "
+             "!local-mac !accounting-source !effective-interim-update" + LINK_STATE),
     STATE: ("", "!interface !role !status !running !authorized !local-mac" + LINK_STATE),
     ACTIVE: ("", "!interface !username !client-mac-address !session-id !vlan-id !auth-info !session-time "
              "!rx-eapol !tx-eapol !eap-method !invalid-eapol !eap-length-errors !reauthentications"),
@@ -65,13 +65,17 @@ HINTS = {
              "Choose 0s through 3600s or always to monitor only. Only WiGig APs support Isolate Stations here. "
              "Unbridged WiGig can temporarily select ARP and a base neighbor reachability time in seconds.",
     CLIENT: "Select eap-tls with a client certificate, eap-peap with tunneled MSCHAPv2 or eap-ttls with "
-            "tunneled PAP. Password methods require an identity and password. All require the server CA "
-            "and exact authentication server DNS name. Set reauthenticate=yes alone for fresh authentication.",
-    SERVER: "Single endpoint on a dedicated, unaddressed Ethernet device and an existing software bridge. "
-            "Uses a WiFi AAA profile for RADIUS. Optional per-port accounting overrides, interim, auth and quiet "
+            "tunneled PAP. Password methods require an identity and password. All three require the server CA "
+            "and exact authentication server DNS name. eap-mschapv2 needs neither: it runs without TLS, checks no server, "
+            "and who reads the exchange on the wire can search for the password. Set reauthenticate=yes alone for fresh authentication.",
+    SERVER: "Closes an Ethernet port until one device has signed in. The port stays in its bridge, and the servers with "
+            "service=dot1x in /radius are asked. With a bridge set here a dedicated, unaddressed port joins that bridge "
+            "only while the service runs. With an AAA profile of the WiFi menu its server is asked. "
+            "Optional per-port accounting overrides, interim, auth and quiet "
             "timers in seconds. Auth timeout applies to the hostapd backend state machine once a station exists. "
-            "Use reauthenticate=yes alone for the current station. A carrier loss requires re-enabling the port. "
-            "For a VLAN-filtering bridge configure access-vlan-id=2..4094. Zero removes the setting when disabled.",
+            "A device signs in again every hour, or after reauth-timeout, and after its cable was out. "
+            "Use reauthenticate=yes alone for the current station. "
+            "For a VLAN-filtering bridge set here configure access-vlan-id=2..4094. Zero removes the setting.",
     STATE: "Authentication and process state for managed wired interfaces.",
     ACTIVE: "Single authenticated wired station per port. A stale or missing authorization denies forwarding.",
 }
@@ -80,10 +84,13 @@ TABLES = (CONNECT, CLIENT, SERVER)
 RUN = Path("/run/openros-wifi/ports")
 NET = Path("/sys/class/net")
 CERTS = Path("/etc/openros/certs")
+WIFI = Path("/etc/openros/wifi.json")
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}")
 IDENT = re.compile(r"\*[0-9A-F]{8}")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 ERRORS = (ValueError, OSError, subprocess.SubprocessError)
+# The bit in an Ethernet address that says a frame is for a group. IPv6 finds its neighbours that way.
+GROUP = "01:00:00:00:00:00"
 
 
 def _text(path):
@@ -102,9 +109,16 @@ def _device(name):
 def _selected(data, kind, name):
     table = data.get(kind, [])
     selected = next((item for item in table if item["name"] == name), None)
+    if selected is None and (kind, name) == ("security", profiles.DEFAULT_SECURITY["name"]):
+        return profiles.DEFAULT_SECURITY
     if selected is None:
         raise ValueError("Unknown " + kind + " profile")
     return selected
+
+
+def _suites(sec):
+    """How a station authenticates. Without a type and a passphrase the network is an open one."""
+    return set(filter(None, (sec.get("authentication-types") or ("wpa2-psk" if sec.get("passphrase") else "")).split(",")))
 
 
 def _options(path):
@@ -112,7 +126,8 @@ def _options(path):
 
 
 def _wired_aaa(data, row):
-    aaa = dict(_selected(data, "aaa", row.get("aaa")))
+    """The settings for RADIUS of a port. Without a profile the reference reports the use of a port by itself."""
+    aaa = dict(_selected(data, "aaa", row["aaa"])) if row.get("aaa") else {"accounting": True}
     if "accounting" in row:
         aaa["accounting"] = bool(profiles._flag(row, "accounting"))
     if not aaa.get("accounting"):
@@ -140,10 +155,26 @@ def _tls_values(sec):
     return values
 
 
-def _validate_tls(row):
+def _validate_identity(row):
     for field in ("identity", "anon-identity"):
         if field == "identity" or field in row:
             profiles._text(row, field, r"[A-Za-z0-9@_+.-]{1,127}", "Invalid EAP identity")
+
+
+def _validate_password(row):
+    password = row.get("password")
+    if (row.get("certificate") or not isinstance(password, str) or not password.strip()
+            or not password.isprintable() or len(password.encode()) > 128):
+        raise ValueError("EAP with a password needs one of up to 128 bytes and no client certificate")
+
+
+def _bare(row):
+    """Whether a wired client asks to sign in without TLS."""
+    return row.get("eap-methods") == "eap-mschapv2"
+
+
+def _validate_tls(row):
+    _validate_identity(row)
     provider.label(row.get("ca-certificate"))
     method = row.get("eap-methods", "eap-tls")
     if method == "eap-tls":
@@ -151,10 +182,7 @@ def _validate_tls(row):
         if row["certificate"] == row["ca-certificate"] or row.get("password"):
             raise ValueError("Use distinct client and CA certificates without a password for EAP-TLS")
     elif method in ("eap-peap", "eap-ttls"):
-        password = row.get("password")
-        if (row.get("certificate") or not isinstance(password, str) or not password.strip()
-                or not password.isprintable() or len(password.encode()) > 128):
-            raise ValueError("Tunneled EAP needs a password up to 128 bytes and no client certificate")
+        _validate_password(row)
     else:
         raise ValueError("Select one of eap-tls, eap-peap or eap-ttls")
     server = profiles._text(row, "server-name", r"[A-Za-z0-9.-]{3,253}", "Invalid EAP server DNS name")
@@ -373,21 +401,31 @@ def _validate(data, path, row):
                     or sec.get("management-protection") == "disabled"):
                 raise ValueError("Enterprise access requires station mode, a pinned BSSID and management protection")
             _validate_tls(_tls_values(sec))
-        elif (sec.get("authentication-types", "wpa2-psk") not in (
-                ("wpa2-psk", "wpa3-psk") if mode == "station" else ("wpa2-psk",)) or sec.get("disable-pmkid")):
+        elif not _suites(sec) <= ({"wpa2-psk", "wpa3-psk", "owe"} if mode == "station" else {"wpa2-psk"}) or sec.get("disable-pmkid"):
             raise ValueError("Use one compatible personal authentication method and default PMKID behavior")
+        elif mode != "station" and not _suites(sec):
+            raise ValueError("A WiGig network needs a security profile with a passphrase")
+        elif not row["disabled"] and _suites(sec) - {"owe"} and not sec.get("passphrase"):
+            raise ValueError("Set a passphrase in the security profile first")
         if not row["disabled"] and sec.get("disabled"):
             raise ValueError("Enable the WiFi security profile first")
     elif path == CLIENT:
         profiles._flag(row, "fast-reauth")
         profiles._flag(row, "require-ocsp")
         profiles._number(row, "fragment-size", 1398, 512, 1398)
-        _validate_tls(row)
+        if _bare(row):
+            _validate_identity(row)
+            _validate_password(row)
+        else:
+            _validate_tls(row)
     elif path == SERVER:
-        if dev == _device(row.get("bridge")):
-            raise ValueError("Choose a separate bridge")
+        if row.get("bridge"):
+            if dev == _device(row["bridge"]):
+                raise ValueError("Choose a separate bridge")
+        elif "access-vlan-id" in row:
+            raise ValueError("An access VLAN is set together with a bridge. A port of a bridge has its PVID")
         if row.get("auth-types", "dot1x") != "dot1x":
-            raise ValueError("Use dot1x authentication on a dedicated wired port")
+            raise ValueError("Use auth-types=dot1x. hostapd has no login by hardware address for a wired port")
         profiles._number(row, "reauth-timeout", 3600, 60, 86400)
         profiles._number(row, "auth-timeout", 30, 5, 600)
         profiles._number(row, "quiet-period", 60, 5, 600)
@@ -418,21 +456,37 @@ def validate(data, ids):
 
 
 def guard_profiles(before, after):
-    for path, kind, key in ((CONNECT, "security", "security-profile"), (SERVER, "aaa", "aaa")):
-        for row in before.get("ports", {}).get(path, []):
-            if not row["disabled"] and _selected(before, kind, row[key]) != _selected(after, kind, row[key]):
-                raise ValueError("Disable active ports before editing their profiles")
+    for row in before.get("ports", {}).get(SERVER, []):
+        if not row["disabled"] and row.get("aaa") and _selected(before, "aaa", row["aaa"]) != _selected(after, "aaa", row["aaa"]):
+            raise ValueError("Disable active ports before editing their profiles")
+
+
+def nameless(row):
+    """A profile without what a new name or comment changes."""
+    return {key: value for key, value in row.items() if key not in ("name", "comment", "security-profile")}
+
+
+def follow(before, after):
+    """Connect the stations again whose security profile has changed."""
+    for row in after.get("ports", {}).get(CONNECT, []):
+        old = next((entry for entry in before.get("ports", {}).get(CONNECT, []) if entry[".id"] == row[".id"]), row)
+        if not row["disabled"] and nameless(_selected(before, "security", old["security-profile"])) != nameless(_selected(
+                after, "security", row["security-profile"])):
+            with Path("/run/openros-network.lock").open("a") as lock, suppress(*ERRORS):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                _operate(before, CONNECT, row, False)
+                _operate(after, CONNECT, row, True)
 
 
 def station_assigned(data, dev):
     return any(r["interface"] == dev and not r["disabled"] for r in data.get("ports", {}).get(CONNECT, []))
 
 
-def _control(directory, dev, request):
+def _control(directory, dev, request, timeout=0.25):
     path = directory / ("query-" + secrets.token_hex(6))
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as conn:
-            conn.settimeout(0.25)
+            conn.settimeout(timeout)
             conn.bind(str(path))
             conn.connect(str(directory / "ctrl" / dev))
             conn.send(request.encode("ascii"))
@@ -502,8 +556,9 @@ def _status(row, path):
                 active = json.loads(_text(directory / "active") or "{}")
                 if (not 0 <= time.monotonic() - active.get("time", -10) <= 3
                         or not (directory / "watch").exists()
-                        or _text(NET / dev / "address").lower() != row.get("local-mac")
-                        or (NET / dev / "master").resolve() != (NET / row["bridge"]).resolve()
+                        or row.get("bridge") and (
+                            _text(NET / dev / "address").lower() != row.get("local-mac")
+                            or (NET / dev / "master").resolve() != (NET / row["bridge"]).resolve())
                         or active.get("vlan-id") != row.get("access-vlan-id")
                         or active.get("carrier") != _text(NET / dev / "carrier_down_count")
                         or _text(NET / dev / "carrier") != "1"):
@@ -511,7 +566,7 @@ def _status(row, path):
                 if active:
                     status = "authorized"
                 elif (directory / "link-lost").exists():
-                    status = "carrier lost, re-enable"
+                    status = "port changed, re-enable"
             else:
                 info = _fields(_control(directory, dev, "STATUS"))
                 phase = info.get("wpa_state", "").lower()
@@ -525,6 +580,21 @@ def _status(row, path):
             active = {}
             status = "unavailable"
     return running, status, active
+
+
+def _closed(row, running):
+    """Why nobody can sign in at a port."""
+    if row["disabled"]:
+        return ""
+    if not row.get("aaa"):
+        import openros_access as access
+        if not access.servers("dot1x"):
+            return "The port is closed, because /radius has no server with service=dot1x and a secret"
+    if not running:
+        return "The port is closed, because its service does not run. Disable and enable it to try again"
+    if int(_text(NET / row["interface"] / "brport" / "group_fwd_mask") or "0", 0) & 8:
+        return "The bridge forwards the frames of a login. Set forward-reserved-addresses=no on it"
+    return ""
 
 
 def read(data, path):
@@ -548,16 +618,16 @@ def read(data, path):
             elif path == ACTIVE:
                 if active:
                     result.append({".id": row[".id"], "interface": row["interface"], "client-mac-address": active["mac"],
-                                   "session-id": active.get("session", ""), "auth-info": "802.1X / RADIUS",
+                                   "session-id": active.get("session", ""), "auth-info": "dot1x",
                                    **{k:active[k] for k in ("session-time", "rx-eapol", "tx-eapol", "username", "vlan-id",
                                                             "eap-method", "invalid-eapol", "eap-length-errors",
                                                             "reauthentications") if k in active}})
             elif path == SERVER:
                 aaa = _wired_aaa(data, row)
                 result.append({**row, **common, "auth-types": "dot1x", "accounting": aaa.get("accounting", False),
-                               "accounting-source": "port" if "accounting" in row else "profile",
-                               "effective-interim-update": aaa.get("interim-update", ""),
-                               "reauth-timeout": row.get("reauth-timeout", 3600)})
+                               "about": "" if status == "authorized" else _closed(row, running),
+                               "accounting-source": "port" if "accounting" in row else "profile" if row.get("aaa") else "default",
+                               "effective-interim-update": aaa.get("interim-update", "")})
             elif path == CLIENT:
                 result.append({**{k:v for k,v in row.items() if k != "password"}, **common,
                                "eap-methods": row.get("eap-methods", "eap-tls"),
@@ -590,7 +660,8 @@ def _supplicant(data, path, row, directory):
             sec.get("management-protection", "allowed" if enterprise else "disabled"))
         ssid = row["ssid"].encode()
         mode = row.get("mode", "station")
-        sae = sec.get("authentication-types") == "wpa3-psk"
+        suites = _suites(sec)
+        sae = "wpa3-psk" in suites
         if sae and ("sae-pwe" in sec or mode == "station"):
             pwe = ("hunting-and-pecking", "hash-to-element", "both").index(sec.get("sae-pwe", "both"))
             lines.append(f"sae_pwe={pwe}")
@@ -608,24 +679,41 @@ def _supplicant(data, path, row, directory):
             if "isolate-stations" in row:
                 lines.append("ap_isolate=" + str(int(row["isolate-stations"])))
         cipher = "GCMP" if mode in WIGIG else "CCMP"
-        lines.extend(["network={", "ssid=" + ssid.hex(), "proto=RSN", "pairwise=" + cipher, "group=" + cipher])
-        if enterprise:
+        lines.extend(["network={", "ssid=" + ssid.hex()])
+        if suites:
+            lines.extend(["proto=RSN", "pairwise=" + cipher, "group=" + cipher])
+        if not suites:
+            lines.append("key_mgmt=NONE")
+        elif suites == {"owe"}:
+            lines.extend(["key_mgmt=OWE", "ieee80211w=2"])
+        elif enterprise:
             lines.extend(["key_mgmt=WPA-EAP", f"ieee80211w={protection}"])
-        elif sae:
-            lines.extend(["key_mgmt=SAE", "sae_password=" + sec["passphrase"].encode().hex(), "ieee80211w=2"])
         else:
             key = hashlib.pbkdf2_hmac("sha1", sec["passphrase"].encode(), ssid, 4096, 32)
-            lines.extend(["key_mgmt=WPA-PSK", "psk=" + key.hex(), f"ieee80211w={protection}"])
+            lines.extend(["key_mgmt=" + " ".join(name for word, name in (("wpa2-psk", "WPA-PSK"), ("wpa3-psk", "SAE")) if word in suites),
+                          f"ieee80211w={2 if suites == {'wpa3-psk'} else max(protection, int(sae))}"])
+            if sae:
+                lines.append("sae_password=" + sec["passphrase"].encode().hex())
+            if "wpa2-psk" in suites:
+                lines.append("psk=" + key.hex())
         if sec.get("management-encryption"):
             lines.append("group_mgmt=" + profiles.MGMT_CIPHERS[sec["management-encryption"]])
         if mode == "w60g-ap":
             lines.extend(["mode=2", "frequency=" + str(row["frequency"])])
+        if mode == "station":
+            # Ask for the network by name too, as a hidden one does not tell its own.
+            lines.append("scan_ssid=1")
         if mode in ("station", "w60g-station") and ("frequency" in row or "scan-list" in row):
             choices = " ".join(map(str, _station_frequencies(row)))
             lines.extend(["scan_freq=" + choices, "freq_list=" + choices])
         if row.get("mac-address"):
             lines.append("bssid=" + row["mac-address"])
-    if path == CLIENT or enterprise:
+    if path == CLIENT and _bare(row):
+        _validate_identity(row)
+        _validate_password(row)
+        lines.extend(["ap_scan=0", "network={", "key_mgmt=IEEE8021X", "eapol_flags=0", "eap=MSCHAPV2",
+                      'identity="' + row["identity"] + '"', "password=" + row["password"].encode().hex()])
+    elif path == CLIENT or enterprise:
         if enterprise:
             row = _tls_values(sec)
         else:
@@ -686,9 +774,12 @@ def _nft(batch):
 
 def _install(directory, dev, bridge, row):
     table = "openros_dot1x_" + directory.name
-    # Only EAPOL reaches an unauthorized port. Ethernet broadcasts also
-    # require a live authorization. Other multicast stays blocked.
-    _nft(f"""create table netdev {table}
+    # Only EAPOL reaches an unauthorized port. Frames for all or for a group
+    # also require a live authorization.
+    # The rules replace earlier ones in one step, so that a port that is in its bridge is never open in between.
+    _nft(f"""add table netdev {table}
+delete table netdev {table}
+create table netdev {table}
 add set netdev {table} authorized {{ type ether_addr; flags timeout; timeout 4s; }}
 add set netdev {table} outgoing {{ type ether_addr; flags timeout; timeout 4s; }}
 add chain netdev {table} rx {{ type filter hook ingress device "{dev}" priority -500; policy drop; }}
@@ -697,6 +788,7 @@ add rule netdev {table} rx ether type 0x888e accept
 add rule netdev {table} tx ether type 0x888e accept
 add rule netdev {table} rx ether saddr @authorized accept
 add rule netdev {table} tx ether daddr @outgoing accept
+add rule netdev {table} tx ether daddr and {GROUP} @outgoing accept
 """)
     try:
         timers = {k:row[k] for k in ("auth-timeout", "quiet-period") if k in row}
@@ -714,7 +806,7 @@ def _authorize(directory, station):
     if station:
         addr = profiles._station(station["mac"])
         batch += f"add element {table} authorized {{ {addr} }}\n"
-        batch += f"add element {table} outgoing {{ {addr}, ff:ff:ff:ff:ff:ff }}\n"
+        batch += f"add element {table} outgoing {{ {addr}, {GROUP} }}\n"
     _nft(batch)
 
 
@@ -786,19 +878,29 @@ def _refresh(directory):
     port = NET / dev
     lost = directory / "link-lost"
     vid = state.get("vid")
-    if (_text(port / "carrier_down_count") != state["carrier"] or _text(port / "ifindex") != state["ifindex"]
-            or ("mac" in state and _text(port / "address").lower() != state["mac"])
-            or _text(NET / state["bridge"] / "bridge" / "vlan_filtering") != ("1" if vid else "0")
-            or (vid and not _access_vlan(dev, vid))
-            or (port / "master").resolve() != (NET / state["bridge"]).resolve()):
+
+    def moved():
+        """A port that joins a bridge for this service has to stay as it was then. Another one only has to be the same."""
+        return _text(port / "ifindex") != state["ifindex"] or state["bridge"] and (
+            _text(port / "address").lower() != state.get("mac", _text(port / "address").lower())
+            or (port / "master").resolve() != (NET / state["bridge"]).resolve())
+
+    if (moved() or state["bridge"] and _text(NET / state["bridge"] / "bridge" / "vlan_filtering") != ("1" if vid else "0")
+            or vid and not _access_vlan(dev, vid)):
         if not lost.exists():
             atomic(lost, "1")
+    if not lost.exists() and (_text(port / "carrier_down_count") != state["carrier"]
+                              or _text(port / "address").lower() != state.get("mac", _text(port / "address").lower())):
+        _begin_again(directory, dev, state)
+        return
     station = {}
+    if state.get("known") and _text(port / "carrier") == "1" and not lost.exists():
+        # The cable is back. The device may have asked while nobody was listening.
+        _invite({".id": "*" + directory.name, "interface": dev}, state.pop("known"))
+        atomic(directory / "guard", json.dumps(state))
     if not lost.exists() and _text(port / "carrier") == "1" and _running(directory, SERVER):
         station = _station(directory, dev, state.get("timers"))
-        if (_text(port / "carrier_down_count") != state["carrier"] or _text(port / "carrier") != "1"
-                or _text(port / "ifindex") != state["ifindex"]
-                or (port / "master").resolve() != (NET / state["bridge"]).resolve()):
+        if _text(port / "carrier_down_count") != state["carrier"] or _text(port / "carrier") != "1" or moved():
             station = {}
     _authorize(directory, station)
     if station:
@@ -807,6 +909,18 @@ def _refresh(directory):
         atomic(directory / "active", json.dumps({**station, "time": time.monotonic(), "carrier": state["carrier"]}))
     else:
         (directory / "active").unlink(missing_ok=True)
+
+
+def _begin_again(directory, dev, state):
+    """The cable was out, so whoever is there now has to sign in. The guard keeps the port closed meanwhile."""
+    _authorize(directory, {})
+    known = json.loads(_text(directory / "active") or "{}").get("mac") or state.get("known")
+    config = (directory / "config").read_text()
+    fresh = {**state, "carrier": _text(NET / dev / "carrier_down_count"), "mac": _text(NET / dev / "address").lower(), "known": known}
+    _halt(directory, SERVER)
+    atomic(directory / "config", config)
+    _launch(directory, dev, SERVER, [str(directory / "config")])
+    atomic(directory / "guard", json.dumps(fresh))
 
 
 def _sample_signal(directory, timeout):
@@ -875,20 +989,42 @@ def _watch():
         time.sleep(0.75)
 
 
-def reserved(dev):
-    """Called with the network lock held. Avoid taking the WiFi lock in reverse order."""
+def _enabled(dev, *paths):
+    """The entries of a port that are on. Avoid taking the WiFi lock in reverse order, as the network lock may be held."""
     try:
-        data = json.loads(Path("/etc/openros/wifi.json").read_text())
+        data = json.loads(WIFI.read_text())
     except FileNotFoundError:
+        return []
+    return [row for path in paths for row in data.get("ports", {}).get(path, []) if row["interface"] == dev and not row["disabled"]]
+
+
+def reserved(dev):
+    """Whether a port joins a bridge for a service, so that it can have no other use."""
+    return any(row.get("bridge") for row in _enabled(dev, SERVER, CONNECT))
+
+
+def guarded(dev):
+    """Whether devices sign in at this port. It is turned on once its guard is there."""
+    return bool(_enabled(dev, SERVER))
+
+
+def attached(port):
+    """Whether an interface belongs to a bridge or a bond. A VRF only chooses its routes."""
+    if not (port / "master").exists():
         return False
-    return any(row["interface"] == dev and not row["disabled"] and row.get("bridge")
-               for path in (SERVER, CONNECT) for row in data.get("ports", {}).get(path, []))
+    master = (port / "master").resolve().name
+    done = subprocess.run(["ip", "-d", "-j", "link", "show", "dev", master], capture_output=True, text=True, timeout=3)
+    return done.returncode != 0 or json.loads(done.stdout)[0].get("linkinfo", {}).get("info_kind") != "vrf"
 
 
 def _owned_port(dev, path, row):
     port = NET / dev
-    if (_text(port / "address").lower() != row["local-mac"] or _text(port / "type") != "1"
-            or (port / "master").exists() or (port / "bridge").exists()):
+    stays = _stays(row, path)
+    if stays and (_text(port / "type") != "1" or (port / "bridge").exists()
+                  or attached(port) and not (port / "brport").exists()):
+        raise ValueError("Select an Ethernet port. It may belong to a bridge, but not to a bond")
+    if not stays and (_text(port / "address").lower() != row["local-mac"] or _text(port / "type") != "1"
+                      or attached(port) or (port / "bridge").exists()):
         raise ValueError("Select the original unbridged Ethernet or WiFi device")
     if path == CONNECT:
         import openros_packages
@@ -910,7 +1046,9 @@ def _owned_port(dev, path, row):
         if ((port / "phy80211").exists() or not (port / "device").exists()
                 or (port / "physfn").exists() or _text(port / "phys_switch_id")):
             raise ValueError("A software-managed Ethernet endpoint is required")
-    if path == SERVER or path == CONNECT and "bridge" in row:
+    if stays and not _text(port / "carrier_down_count").isdecimal():
+        raise ValueError("The driver of this port does not tell when its cable was out")
+    if row.get("bridge"):
         saved = network()
         bridge = row["bridge"]
         if (saved["links"].get(bridge, {}).get("kind") != "bridge" or not (NET / bridge / "bridge").is_dir()
@@ -924,6 +1062,11 @@ def _owned_port(dev, path, row):
                 or len(live) != 1 or live[0].get("ifname") != dev
                 or any(a.get("scope") != "link" for a in live[0].get("addr_info", []))):
             raise ValueError("Use a dedicated unnumbered port with no DHCP or bridge assignment")
+
+
+def _stays(row, path):
+    """Whether a port is closed where it is, instead of joining a bridge for the service."""
+    return path == SERVER and not row.get("bridge")
 
 
 def _radio_mtu(row, directory):
@@ -1022,7 +1165,8 @@ def _radio_role(row, directory):
         raise ValueError("Use a dedicated wireless radio with just one network interface")
     mode = row["mode"]
     role = {MESH: "mesh point", "w60g-ap": "AP", "w60g-station": "managed"}[mode]
-    info = command("iw", "phy", phy.name, "info")
+    from openros_wifi import _driver_info
+    info = _driver_info(phy.name)
     freq = str(row["frequency"])
     entry = re.search(r"(?m)^\s*\*\s+" + freq + r" MHz\b(.*)$", info)
     if (not entry or "disabled" in entry[1] or role != "managed" and "no IR" in entry[1]
@@ -1075,16 +1219,19 @@ def _radio_ready(dev, row):
             and re.search(r"\(" + str(row["frequency"]) + r" MHz\)", info))
 
 
-def _stop_locked(directory, path):
+def _stop_locked(directory, path, held=False):
+    """held: the port stays closed, because its service starts again or cannot start."""
     (directory / "watch").unlink(missing_ok=True)
     for marker in ("signal-policy", "signal-sample", "signal-hold"):
         (directory / marker).unlink(missing_ok=True)
     (directory / "active").unlink(missing_ok=True)
     guard = directory / "guard"
-    if guard.exists():
+    if guard.exists() and held:
+        _authorize(directory, {})
+    elif guard.exists():
         state = json.loads(guard.read_text())
         port = NET / _device(state["dev"])
-        if ((port / "master").exists() and _text(port / "ifindex") == state["ifindex"]
+        if (state["bridge"] and (port / "master").exists() and _text(port / "ifindex") == state["ifindex"]
                 and (port / "master").resolve() == (NET / state["bridge"]).resolve()):
             command("ip", "link", "set", "dev", state["dev"], "nomaster")
         _nft(f"delete table netdev openros_dot1x_{directory.name}\n")
@@ -1115,17 +1262,64 @@ def _stop_locked(directory, path):
     restore_chains(directory)
 
 
-def _start_locked(data, path, row, directory):
+def _launch(directory, dev, path, args, row=None):
+    """Start the service of a port and wait until it answers."""
+    proc = subprocess.run([_program(path), "-B", "-P", str(directory / "pid"), *args],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=8)
+    if not proc.returncode:
+        for _ in range(80 if (row or {}).get("mode") in (MESH, "w60g-ap") else 12):
+            if _running(directory, path):
+                with suppress(OSError):
+                    if _control(directory, dev, "PING") == ["PONG"] and (row is None or _radio_ready(dev, row)):
+                        return
+            time.sleep(0.05)
+    raise ValueError("Failed to start the requested access service")
+
+
+def _shut(directory, row):
+    """Close a port whose service does not run. It is off when even that is not possible."""
+    dev = _device(row["interface"])
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _install(directory, dev, "", {**row, "local-mac": _text(NET / dev / "address").lower()})
+    except ERRORS:
+        command("ip", "link", "set", "dev", dev, "down")
+        raise
+
+
+def protect():
+    """Close the ports where devices sign in before anything turns them on. The services start later."""
+    try:
+        rows = json.loads(WIFI.read_text()).get("ports", {}).get(SERVER, [])
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as error:
+        print(f"OpenROS: the ports with a login are not known: {error}", file=sys.stderr)
+        return
+    for row in rows:
+        if not row["disabled"] and _stays(row, SERVER) and (NET / row["interface"]).exists():
+            directory = RUN / row[".id"][1:]
+            try:
+                with provider.locked("dot1x-" + directory.name):
+                    _shut(directory, row)
+            except ERRORS as error:
+                print(f"OpenROS: {row['interface']} has no guard yet: {error}", file=sys.stderr)
+
+
+def _start_locked(data, path, row, directory, renew=False):
+    """renew: start a running service with new settings."""
     dev = row["interface"]
-    if _running(directory, path):
+    held = _stays(row, path) and json.loads(_text(directory / "guard") or "{}").get("ifindex") == _text(NET / dev / "ifindex")
+    if _running(directory, path) and not renew:
         if path != SERVER:
             return
         if not (directory / "link-lost").exists() and (directory / "watch").exists():
             provider.worker(__file__, "wired-access")
             return
-        _stop_locked(directory, path)
-    elif any((directory / marker).exists() for marker in ("guard", "wds", "radio", "mtu", "arp", "antenna")):
-        _stop_locked(directory, path)
+        _stop_locked(directory, path, held)
+    elif renew or any((directory / marker).exists() for marker in ("guard", "wds", "radio", "mtu", "arp", "antenna")):
+        _stop_locked(directory, path, held)
     _owned_port(dev, path, row)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     ctl = directory / "ctrl"
@@ -1133,11 +1327,13 @@ def _start_locked(data, path, row, directory):
     (directory / "pid").unlink(missing_ok=True)
     if path == SERVER:
         aaa = _wired_aaa(data, row)
+        if _stays(row, path):
+            row = {**row, "local-mac": profiles._station(_text(NET / dev / "address"))}
         config = "\n".join(["driver=wired", "interface=" + dev, "ctrl_interface=" + str(ctl),
                             "ssid=OpenROS-Wired", "use_pae_group_addr=1", "max_num_sta=1",
                             "eapol_version=" + str(row.get("eapol-version", 2)),
                             "eap_reauth_period=" + str(row.get("reauth-timeout", 3600)),
-                            *profiles.radius(aaa, {"name": dev, "mac-address": row["local-mac"]}), ""])
+                            *profiles.radius(aaa, {"name": dev, "mac-address": row["local-mac"]}, service="dot1x"), ""])
         args = [str(directory / "config")]
     else:
         config = _supplicant(data, path, row, directory)
@@ -1147,7 +1343,10 @@ def _start_locked(data, path, row, directory):
         if path == CONNECT:
             apply_chains(row, dev, row["local-mac"], directory)
         if path == SERVER:
-            _install(directory, dev, row["bridge"], row)
+            _install(directory, dev, row.get("bridge", ""), row)
+            # It was left off when the router started, so that nobody reached the router before the guard was there.
+            if not yes(network()["settings"].get(dev, {}).get("disabled", "no")):
+                command("ip", "link", "set", "dev", dev, "up")
         elif path == CONNECT and row.get("mode") in (MESH, *WIGIG):
             _radio_role(row, directory)
             if "mtu" in row:
@@ -1164,20 +1363,7 @@ def _start_locked(data, path, row, directory):
                 raise
             command("ip", "link", "set", "dev", dev, "master", row["bridge"])
             args.extend(["-b", row["bridge"]])
-        proc = subprocess.run([_program(path), "-B", "-P", str(directory / "pid"), *args],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=8)
-        ready = False
-        if not proc.returncode:
-            for _ in range(80 if row.get("mode") in (MESH, "w60g-ap") else 12):
-                if _running(directory, path):
-                    with suppress(OSError):
-                        if _control(directory, dev, "PING") == ["PONG"] and _radio_ready(dev, row):
-                            ready = True
-                            break
-                time.sleep(0.05)
-        if not ready:
-            raise ValueError("Failed to start the requested access service")
+        _launch(directory, dev, path, args, row)
         if path == CONNECT and "signal-strength-range" in row:
             from openros_wifi import ensure_policy
             low, high, grace = _signal_limits(row)
@@ -1191,29 +1377,62 @@ def _start_locked(data, path, row, directory):
         if path == CONNECT and row.get("mode") in (MESH, "w60g-ap") and row.get("bridge"):
             command("ip", "link", "set", "dev", dev, "master", row["bridge"])
         if path == SERVER:
-            command("ip", "link", "set", "dev", dev, "master", row["bridge"])
+            if row.get("bridge"):
+                command("ip", "link", "set", "dev", dev, "master", row["bridge"])
             if row.get("access-vlan-id") and not _access_vlan(dev, row["access-vlan-id"], attach=True):
                 raise ValueError("Failed to assign the access VLAN")
             atomic(directory / "watch", "1")
             provider.worker(__file__, "wired-access")
     except ERRORS:
-        _stop_locked(directory, path)
+        _stop_locked(directory, path, held)
         raise ValueError("Access service unavailable. Verify port, daemon, credentials and netdev policy support.") from None
 
 
-def _operate(data, path, row, start):
+def _operate(data, path, row, start, renew=False):
+    """renew: the service starts again, or will. A port that is closed where it is stays closed until then."""
     directory = RUN / row[".id"][1:]
     with provider.locked("dot1x-" + directory.name):
         if start:
-            _start_locked(data, path, row, directory)
+            _start_locked(data, path, row, directory, renew)
         else:
-            _stop_locked(directory, path)
+            _stop_locked(directory, path, renew and _stays(row, path))
+
+
+def _invite(row, address):
+    """Ask a device to sign in again. It saw no change on its cable, so it would not start by itself."""
+    if address:
+        with suppress(OSError):
+            _control(RUN / row[".id"][1:], row["interface"], "NEW_STA " + profiles._station(address))
+
+
+def renew(data):
+    """Start the ports that ask the servers of /radius with the present ones. Who is signed in is asked again."""
+    for row in data.get("ports", {}).get(SERVER, []):
+        if row["disabled"] or row.get("aaa"):
+            continue
+        with provider.locked("network"):
+            _begin(data, row, renew=True)
+
+
+def _begin(data, row, renew=False):
+    """Start the service of a port without anybody who waits for the result. The port is closed when it does not start."""
+    directory = RUN / row[".id"][1:]
+    known = _status(row, SERVER)[2].get("mac")
+    try:
+        _operate(data, SERVER, row, True, renew)
+    except ERRORS:
+        print("OpenROS: unable to start managed access port " + row["interface"], file=sys.stderr)
+        if _stays(row, SERVER) and (NET / row["interface"]).exists():
+            with suppress(*ERRORS), provider.locked("dot1x-" + directory.name):
+                _shut(directory, row)
+        return
+    _invite(row, known)
 
 
 def _reauthenticate(path, row):
     dev, directory = row["interface"], RUN / row[".id"][1:]
     with provider.locked("network"), provider.locked("dot1x-" + directory.name):
-        if (row["disabled"] or _text(NET / dev / "address").lower() != row.get("local-mac")
+        if (row["disabled"] or not _stays(row, path) and _text(NET / dev / "address").lower() != row.get("local-mac")
                 or _text(NET / dev / "carrier") != "1" or not _running(directory, path)):
             raise ValueError("Use a running 802.1X service on the original physical link")
         request = "REAUTHENTICATE"
@@ -1221,7 +1440,7 @@ def _reauthenticate(path, row):
             active = _status(row, path)[2]
             guard = json.loads((directory / "guard").read_text())
             if (not active or guard["dev"] != dev or _text(NET / dev / "ifindex") != guard["ifindex"]
-                    or (NET / dev / "master").resolve() != (NET / row["bridge"]).resolve()
+                    or row.get("bridge") and (NET / dev / "master").resolve() != (NET / row["bridge"]).resolve()
                     or _station(directory, dev).get("mac") != active["mac"]):
                 raise ValueError("No current authorized station on this bridge port")
             request = "EAPOL_REAUTH " + profiles._station(active["mac"])
@@ -1246,21 +1465,21 @@ def change(data, path, verb, attrs, validate_all, save, cap_owner, radio_id):
             raise ValueError("New access port IDs are allocated automatically")
         old = None
         row = {".id": "*" + secrets.token_hex(4).upper(), "disabled": True}
+        if path == CONNECT:
+            row["security-profile"] = profiles.DEFAULT_SECURITY["name"]
         rows.append(row)
     else:
         row = next((r for r in rows if r[".id"] == ref), None)
         if row is None:
             raise ValueError("Unknown access port")
         old = row.copy()
-        if not old["disabled"] and (verb == "remove" or attrs.keys() - {"disabled"}):
-            raise ValueError("Disable the assignment before removing or changing it")
     if verb in ("add", "set"):
         if not attrs or attrs.keys() - _options(path):
             raise ValueError("Provide supported access port settings")
         if path == CLIENT:
             if attrs.get("eap-methods") == "eap-tls" and "password" not in attrs:
                 row.pop("password", None)
-            if attrs.get("eap-methods") in ("eap-peap", "eap-ttls") and "certificate" not in attrs:
+            if attrs.get("eap-methods") in ("eap-peap", "eap-ttls", "eap-mschapv2") and "certificate" not in attrs:
                 row.pop("certificate", None)
             if row.get("password") and "password" not in attrs and any(
                     key in attrs and attrs[key] != row.get(key) for key in
@@ -1269,8 +1488,12 @@ def change(data, path, verb, attrs, validate_all, save, cap_owner, radio_id):
         if attrs.get("interface", row.get("interface")) != row.get("interface"):
             row.pop("local-mac", None)
         row.update(attrs)
-        if path == SERVER and attrs.get("access-vlan-id") == 0:
-            row.pop("access-vlan-id", None)
+        if path == SERVER:
+            if attrs.get("access-vlan-id") == 0:
+                row.pop("access-vlan-id", None)
+            for key in ("aaa", "bridge", "accounting"):
+                if row.get(key) in ("", "none"):
+                    row.pop(key)
         for key in ("anon-identity", "mac-address"):
             if row.get(key) in ("", "none"):
                 row.pop(key)
@@ -1282,6 +1505,8 @@ def change(data, path, verb, attrs, validate_all, save, cap_owner, radio_id):
             for key in CHAIN_KEYS:
                 if attrs.get(key) in ("", "default"):
                     row.pop(key, None)
+            if attrs.get("security-profile") in ("", "none"):
+                row["security-profile"] = profiles.DEFAULT_SECURITY["name"]
             if attrs.get("signal-strength-range") in ("", "none"):
                 row.pop("signal-strength-range", None)
                 row.pop("allow-signal-out-of-range", None)
@@ -1313,8 +1538,26 @@ def change(data, path, verb, attrs, validate_all, save, cap_owner, radio_id):
     with Path("/run/openros-network.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         was_enabled = old is not None and not old["disabled"]
-        if start or was_enabled:
-            _operate(updated, path, row, start)
+        same = was_enabled and {k: v for k, v in row.items() if k != "comment"} == {k: v for k, v in old.items() if k != "comment"}
+        # A service that does not run starts again when it is asked for.
+        kept = start and same and (path == CONNECT or _status(row, path)[0] and not (RUN / row[".id"][1:] / "link-lost").exists())
+        # A port that stays where it is stays closed for the moment between the old settings and the new ones.
+        renewed = (start and was_enabled and row["interface"] == old["interface"]
+                   and _stays(row, path) and _stays(old, path))
+        known = _status(old, path)[2].get("mac") if path == SERVER and was_enabled else None
+        if was_enabled and start and not kept and not renewed:
+            _operate(data, path, old, False)
+        if (start or was_enabled) and not kept:
+            try:
+                _operate(updated, path, row if start else old, start, renewed)
+            except ERRORS:
+                if was_enabled:
+                    with suppress(*ERRORS):
+                        _operate(data, path, old, True, renewed)
+                        _invite(old, known)
+                raise
+            if start:
+                _invite(row, known)
         try:
             save(updated)
         except OSError:
@@ -1329,11 +1572,14 @@ def change(data, path, verb, attrs, validate_all, save, cap_owner, radio_id):
 def replay(data):
     for path, rows in data.get("ports", {}).items():
         for row in rows:
-            if not row["disabled"]:
+            if row["disabled"]:
+                continue
+            with provider.locked("network"):
+                if path == SERVER:
+                    _begin(data, row)
+                    continue
                 try:
-                    with Path("/run/openros-network.lock").open("a") as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX)
-                        _operate(data, path, row, True)
+                    _operate(data, path, row, True)
                 except ERRORS:
                     print("OpenROS: unable to start managed access port " + row["interface"], file=sys.stderr)
 

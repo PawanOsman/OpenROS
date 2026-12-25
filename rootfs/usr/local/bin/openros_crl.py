@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 import stat
 import ssl
 import sys
@@ -27,12 +28,12 @@ CRL = "certificate/crl"
 SINGLE = {SETTINGS}
 SCHEMAS = {
     SETTINGS: ("set", "?use-crl ?check-client-crl ?crl-download crl-store builtin-trust-store-group builtin-trust-store-custom !current-defaults !scope"),
-    CRL: ("add set remove download flush generate revoke verify", "*+certificate ~pem url serial-number reason #days-valid !num !revoked !next-update !last-update !akid !signature "
+    CRL: ("add set remove download flush generate revoke verify", "+certificate ~pem url serial-number reason #days-valid !num !revoked !next-update !last-update !akid !signature "
           "!fingerprint !status"),
 }
 HINTS = {
     SETTINGS: "Use CRL enforces OpenVPN checks. Check Client CRL also requires a current list when a local issuer file is selected by a managed TLS client. Use system storage for enforcement. Download opts into saved HTTPS updates.",
-    CRL: "Import a full PEM or HTTPS CRL. Generate signs or renews a local scep-ca list retaining every revocation. Revoke takes an issued hexadecimal serial number. Verify can look up a serial. Keep a copy of each locally issued list.",
+    CRL: "Import a full PEM or HTTPS CRL. An address alone waits for Download, which finds the CA that signed the list. Generate signs or renews the list of a local CA retaining every revocation. Revoke takes an issued hexadecimal serial number. Verify can look up a serial. Keep a copy of each locally issued list.",
 }
 CERTS = Path("/etc/openros/certs")
 SUFFIX = ".crl.pem"
@@ -40,12 +41,25 @@ LIMIT = 32768
 # Keep the highest accepted version even after an operator removes a file.
 # This table is internal. Only SETTINGS and CRL are exposed to management.
 VERSIONS = "_versions"
+# Addresses of lists that no CA on this router has signed yet, or that were never downloaded.
+SOURCES = "_sources"
+# What openros_certificates knows about each certificate beside its files.
+ENTRIES = "_entries"
+# What openros_enroll needs to get a certificate from another server again.
+ENROLLED = "_enrolled"
 INTERNAL = {SETTINGS: SCHEMAS[SETTINGS],
-            VERSIONS: ("", "*certificate *number *issued *issuer *fingerprint url")}
-DEFAULTS = {SETTINGS: {"use-crl": False}, VERSIONS: {}}
+            VERSIONS: ("", "*certificate *number *issued *issuer *fingerprint url"),
+            SOURCES: ("", "*url reason"),
+            ENTRIES: ("", "*name *key ?template country state locality organization unit common-name subject-alt-name "
+                      "digest-algorithm key-size #days-valid key-usage ?trusted trust-store ca crl-hosts revoked ?no-key-export"),
+            ENROLLED: ("", "*key *kind *url names identity ?refresh status account transaction pin ~secret")}
+DEFAULTS = {SETTINGS: {"use-crl": False}, VERSIONS: {}, ENTRIES: {}, SOURCES: {}, ENROLLED: {}}
 HEX = re.compile("[0-9a-f]{64}")
 RAM = Path("/run/openros-crls")
 CLIENTS = {"dns", "fetch", "email", "mqtt", "tr069", "api", "www", "syslog"}
+# Every service that can be named in a trust store. Those outside CLIENTS always ask for one explicit CA.
+SERVICES = ("ipsec", "wpa-eap", "capsman", "fetch", "sstp", "ovpn", "mqtt", "email", "netwatch", "radius", "container",
+            "userman", "lora", "openflow", "tr069", "dot1x", "dns", "www", "api", "reverse-proxy", "wiliot", "syslog")
 OPTIONS = {"crl-store": "system", "crl-download": False, "builtin-trust-store-group": "default",
            "builtin-trust-store-custom": ""}
 
@@ -70,8 +84,8 @@ def _validate(tables):
     if cfg["builtin-trust-store-group"] not in ("default", "all", "custom", "untrusted"):
         raise ValueError("Choose default, all, custom or untrusted")
     custom = cfg["builtin-trust-store-custom"].split(",") if cfg["builtin-trust-store-custom"] else []
-    if set(custom) - CLIENTS or len(custom) != len(set(custom)):
-        raise ValueError("Select distinct names from " + ",".join(sorted(CLIENTS)))
+    if set(custom) - set(SERVICES) or len(custom) != len(set(custom)):
+        raise ValueError("Select distinct names from " + ",".join(sorted(SERVICES)))
     if len(tables[VERSIONS]) > 256:
         raise ValueError("At most 256 CRL issuers")
     for row in tables[VERSIONS]:
@@ -83,9 +97,34 @@ def _validate(tables):
         datetime.fromisoformat(row["issued"])
         if row.get("url"):
             endpoint(row["url"])
+    if len(tables[SOURCES]) > 64:
+        raise ValueError("At most 64 lists can wait for their download")
+    for row in tables[SOURCES]:
+        if not re.fullmatch(r"https?://[\x21-\x7e]{1,1000}", row["url"]):
+            raise ValueError("Enter the http or https address of the list")
+    if tables[ENTRIES]:
+        from openros_certificates import check
+        for row in tables[ENTRIES]:
+            check(row)
+        if len({row["key"] for row in tables[ENTRIES]}) != len(tables[ENTRIES]):
+            raise ValueError("Duplicate certificate identifier")
+    for row in tables[ENROLLED]:
+        if (row["kind"] not in ("acme", "scep") or not re.fullmatch(r"\*[0-9A-F]{8,12}", row["key"])
+                or not re.fullmatch(r"https?://[\x21-\x7e]{1,1020}", row["url"])):
+            raise ValueError("Invalid saved enrollment")
 
 
-DB = provider.Database("crl", INTERNAL, DEFAULTS, SINGLE, _validate)
+class Store(provider.Database):
+    def validate_settings(self, data):
+        # Settings saved before templates existed have no table for them.
+        if isinstance(data, dict) and isinstance(data.get("tables"), dict):
+            data["tables"].setdefault(ENTRIES, [])
+            data["tables"].setdefault(SOURCES, [])
+            data["tables"].setdefault(ENROLLED, [])
+        super().validate_settings(data)
+
+
+DB = Store("crl", INTERNAL, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
 
@@ -105,10 +144,17 @@ def publish_trust(tables=None):
 
 
 def context(service, ca=None):
+    from openros_certificates import anchors
     tables = DB.load()
+    trusted = [] if ca else anchors(service, tables)
     if ca is None and not builtin(service, tables):
-        raise ValueError("Built-in trust is disabled for " + service + ". Select an explicit CA or change certificate settings.")
-    ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
+        if not trusted:
+            raise ValueError("Built-in trust is disabled for " + service + ". Select an explicit CA or change certificate settings.")
+        ctx = ssl.create_default_context(cadata="".join(trusted))
+    else:
+        ctx = ssl.create_default_context(cafile=str(ca) if ca else None)
+        if trusted:
+            ctx.load_verify_locations(cadata="".join(trusted))
     if ca and tables[SETTINGS][0].get("check-client-crl"):
         path = Path(ca)
         if path.parent != CERTS or path.suffix != ".crt":
@@ -220,7 +266,7 @@ def _verify(ca, cert_data, data):
                "fingerprint": fingerprint}
     record = {".id": _id(ca), "certificate": ca, "num": str(number.crl_number), "revoked": len(serials),
               "last-update": issued.isoformat(), "next-update": expires.isoformat(),
-              "akid": key_id.hex(":") if key_id else "", "signature": crl.signature_algorithm_oid.dotted_string,
+              "akid": key_id.hex(":") if key_id else "", "signature": crl.signature.hex(),
               "fingerprint": fingerprint, "status": status}
     return record, version, crl.public_bytes(serialization.Encoding.PEM)
 
@@ -325,7 +371,8 @@ def read(path):
                      "scope": "OpenVPN and explicit local issuers in managed TLS client contexts"}]
         if path == CRL:
             return [{**_record(tables, ca), "url": (_version(tables, ca) or {}).get("url", "")}
-                    for ca in _names(tables)]
+                    for ca in _names(tables)] + [{".id": row[".id"], "url": row["url"], "status": row.get("reason", "not downloaded")}
+                                                 for row in tables[SOURCES]]
     raise ValueError("Unknown revocation list view")
 
 
@@ -403,6 +450,8 @@ def public_der(ca):
 
 def _download(url):
     from openros_https import fetch
+    if not url.startswith("https:"):
+        raise ValueError("Only lists at an https address are downloaded")
     if not builtin("fetch"):
         raise ValueError("Enable built-in fetch trust for CRL updates")
     data = fetch(url, limit=LIMIT)
@@ -412,6 +461,70 @@ def _download(url):
     if crl.public_bytes(serialization.Encoding.DER) != data:
         raise ValueError("Expected one canonical DER CRL")
     return crl.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+def _store(tables):
+    data = {"schema": 1, "tables": tables}
+    validate_settings(data)
+    storage._write(DB.path, (json.dumps(data, sort_keys=True) + "\n").encode())
+
+
+def _signer(pem):
+    """The CA on this router that a list names as its issuer."""
+    listed = x509.load_pem_x509_crl(pem.encode("ascii"))
+    for file in sorted(CERTS.glob("*.crt")):
+        try:
+            if x509.load_pem_x509_certificate(_read(file, 131072)).subject == listed.issuer:
+                return _name(file.stem)
+        except (ValueError, OSError):
+            continue
+    raise ValueError("Import the CA that signs this list first")
+
+
+def _source(attrs, ref=None):
+    """Keep the address of a list. The list itself comes with the next download."""
+    with provider.locked("certs"), provider.locked("crl"):
+        tables = DB.load()
+        row = next((row for row in tables[SOURCES] if row[".id"] == ref), None)
+        if ref is None:
+            row = {".id": "*" + secrets.token_hex(4).upper()}
+            tables[SOURCES].append(row)
+        if any(other is not row and other.get("url") == attrs["url"] for other in tables[SOURCES] + tables[VERSIONS]):
+            raise ValueError("There is an entry with this address already")
+        row["url"] = attrs["url"]
+        row.pop("reason", None)
+        _store(tables)
+        return {".id": row[".id"]}
+
+
+def _adopt(ref):
+    """Download a list for the first time and give it to the CA that signed it."""
+    with provider.locked("crl"):
+        url = next(row["url"] for row in DB.load()[SOURCES] if row[".id"] == ref)
+    reason = found = None
+    try:
+        pem = _download(url)
+        ca = _signer(pem)
+    except (ValueError, OSError) as error:
+        reason = str(error) if isinstance(error, ValueError) else "The list cannot be downloaded"
+    with provider.locked("certs"), provider.locked("crl"):
+        tables = DB.load()
+        row = next((row for row in tables[SOURCES] if row[".id"] == ref and row["url"] == url), None)
+        if row is None:
+            raise ValueError("The entry changed during the download")
+        if reason is None:
+            tables[SOURCES].remove(row)
+            try:
+                found = _install(tables, ca, pem, url)
+            except ValueError as error:
+                tables, reason = DB.load(), str(error)
+                row = next(row for row in tables[SOURCES] if row[".id"] == ref)
+        if reason is not None:
+            row["reason"] = reason
+            _store(tables)
+    if reason is not None:
+        raise ValueError(reason)
+    return found
 
 
 def _refresh(ca, url, *, automatic=False):
@@ -433,6 +546,9 @@ def _activate(t, previous=None):
             raise ValueError("Flush installed CRLs before switching storage")
     if config.get("crl-download"):
         provider.worker(__file__, "crl")
+    if t[ENROLLED]:
+        from openros_enroll import start
+        start(t)
     publish_trust(t)
 
 
@@ -449,12 +565,14 @@ def _worker():
                 tables = DB.load()
             sources = {(r["certificate"], r["url"]) for r in tables[VERSIONS] if r.get("url")
                        and tables[SETTINGS][0].get("crl-download")}
+            if tables[SETTINGS][0].get("crl-download"):
+                sources |= {(None, row[".id"]) for row in tables[SOURCES]}
             due = {key: when for key, when in due.items() if key in sources}
             for pair in sources:
                 if due.get(pair, 0) > time.monotonic():
                     continue
                 try:
-                    _refresh(*pair, automatic=True)
+                    _refresh(*pair, automatic=True) if pair[0] else _adopt(pair[1])
                     due[pair] = time.monotonic() + 3600
                 except (ValueError, OSError):
                     due[pair] = time.monotonic() + 300
@@ -476,7 +594,7 @@ def _serial(text):
 
 
 def _signed_list(tables, ca, verb, attrs):
-    from openros_scep_issuer import authority
+    from openros_certificates import signer
     if tables[SETTINGS][0].get("crl-store") == "ram":
         raise ValueError("Use system storage for local signing")
     days = attrs.get("days-valid", 7)
@@ -484,8 +602,8 @@ def _signed_list(tables, ca, verb, attrs):
         raise ValueError("Use a revocation list lifetime of 1–30 days")
     saved = _version(tables, ca)
     if saved and saved.get("url"):
-        raise ValueError("Choose a local SCEP issuer without remote CRL updates")
-    issuer, key = authority(ca)
+        raise ValueError("Choose a local CA without remote CRL updates")
+    issuer, key = signer(ca, "crl_sign")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     expires = min(utc(issuer, "not_valid_after"), now + timedelta(days=days))
     path = _location(tables, ca)
@@ -549,6 +667,21 @@ def change(path, verb, attrs):
                     row.update({"revoked-at": utc(entry, "revocation_date").isoformat(),
                                 "reason": reason.reason.name.replace("_", "-") if reason else "unspecified"})
             return row
+    if verb == "add" and attrs.keys() == {"url"}:
+        return _source(attrs)
+    with provider.locked("crl"):
+        waiting = attrs.get(".id") in {row[".id"] for row in DB.load()[SOURCES]}
+    if waiting:
+        if verb == "set" and attrs.keys() == {".id", "url"}:
+            return _source(attrs, attrs[".id"])
+        if verb == "download":
+            return _adopt(attrs[".id"])
+        if verb == "remove":
+            with provider.locked("certs"), provider.locked("crl"):
+                tables = DB.load()
+                tables[SOURCES] = [row for row in tables[SOURCES] if row[".id"] != attrs[".id"]]
+                _store(tables)
+            return {".id": attrs[".id"], "removed": True}
     if verb == "download" and attrs.keys() == {".id"}:
         with provider.locked("crl"):
             tables = DB.load()

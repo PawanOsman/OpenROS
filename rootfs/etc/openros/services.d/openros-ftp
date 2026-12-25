@@ -1,0 +1,4 @@
+#!/bin/busybox sh
+# The FTP service of /ip service. It is off until someone enables it.
+grep -q '"ftp"' /etc/openros/listeners.json 2>/dev/null || exit 0
+exec python3 -B /usr/local/bin/openros_ftp.py

@@ -29,35 +29,44 @@ SCHEMAS = {
     IRQ: ("set reset", "!irq !name !users !count cpu !active-cpu !configured"),
     RPS: ("set enable disable reset", "!interface !queue cpu ?disabled !configured"),
     CPU: ("set reset", "!name !driver !cpus !frequency !hardware-min !hardware-max governor #min-frequency #max-frequency !available-governors !configured"),
-    LEDS: ("set reset", "!leds type #brightness !max-brightness !triggers !configured"),
+    LEDS: ("set reset", "!leds type interface #brightness !max-brightness !triggers !configured"),
     LED_SET: ("set reset", "?all-leds-off !configured"),
     USB: ("set reset", "!name !vendor !product !driver power-control #autosuspend-delay-ms !state !configured"),
     PORT: ("set reset", "!name !used-by !channels #baud-rate #data-bits parity #stop-bits flow-control !configured"),
     HEALTH: ("", "!name !value !type !source"),
     ETH: ("set enable disable blink reset-counters reset-mac-address reset",
-          "!name !mac-address !permanent-mac-address !state #mtu ?disabled !carrier !driver "
-          "?auto-negotiation #speed duplex rx-flow-control tx-flow-control wake-on-lan "
+          "name !default-name !mac-address !permanent-mac-address !state #mtu ?disabled !carrier !driver "
+          "?auto-negotiation #speed duplex advertise rx-flow-control tx-flow-control wake-on-lan "
           "fec-mode !fec !rate !?full-duplex !supported !advertising !link-partner-advertising !status "
           "!?module-present !connector-type !encoding !vendor-name !vendor-part-number !vendor-revision "
           "!vendor-serial !manufacturing-date !wavelength !temperature !supply-voltage !tx-bias-current "
           "!tx-power !rx-power !rx-packets !tx-packets !rx-bytes !tx-bytes !rx-errors !tx-errors "
-          "!rx-fcs-error !rx-align-error !rx-overflow !rx-length-error !rx-multicast !rx-drop !tx-drop "
-          "!tx-underrun !tx-carrier-error !tx-collision !configured"),
+          "!rx-fcs-error !rx-align-error !rx-overflow !rx-length-error !rx-multicast !rx-broadcast !tx-multicast "
+          "!tx-broadcast !rx-drop !tx-drop "
+          "!tx-underrun !tx-carrier-error !tx-collision !configured !saved"),
 }
 HINTS = {
     IRQ: "Write a CPU list such as 0,2-3. Hardware-managed interrupts may reject changes.",
     RPS: "Receive Packet Steering per Linux receive queue. Set a CPU list to enable, or disable to clear the mask.",
     CPU: "Set advertised scaling governors and limits in MHz. Only limits within the hardware range are accepted.",
     USB: "Power management for non-hub USB devices. Use auto or on. No port power cycling or USB disconnection.",
-    LEDS: "Use on, off, timer, heartbeat or a trigger offered by this LED. Reset restores its initial trigger.",
+    LEDS: "Use on, off, timer, heartbeat, flash-access or a trigger offered by this LED. The types interface-status, "
+          "interface-receive, interface-transmit, interface-activity and interface-speed-1g, -2.5g or -10g follow the "
+          "port in Interface. Reset restores its initial trigger.",
     LED_SET: "Temporarily override LED profiles with all LEDs off. Clearing the option restores their saved triggers.",
-    PORT: "Settings for idle USB serial ports. An active console, GPS receiver or other in-use port cannot be reconfigured.",
+    PORT: "Settings for idle serial ports. An active console, GPS receiver or other in-use port cannot be reconfigured.",
     ETH: "Link changes can interrupt access. Use speed in Mb/s and duplex full or half with auto-negotiation off. "
          "Flow control accepts on or off. FEC modes and optical readings depend on the driver. "
          "Reset Counters subtracts a baseline for this view only.",
     HEALTH: "Temperature, fan speed, voltage, power and current readings reported by the host.",
 }
 SAVED = set(SCHEMAS) - {HEALTH}
+# What the network trigger of the kernel can show, and the switches of the trigger for it.
+FOLLOW = {"interface-status": {"link"}, "interface-receive": {"rx"}, "interface-transmit": {"tx"},
+          "interface-activity": {"rx", "tx"}, "interface-speed-1g": {"link_1000"}, "interface-speed-2.5g": {"link_2500"},
+          "interface-speed-10g": {"link_10000"}}
+SWITCHES = ("link", "link_10", "link_100", "link_1000", "link_2500", "link_5000", "link_10000", "half_duplex", "full_duplex",
+            "tx", "rx", "tx_err", "rx_err")
 BAUD = {n:getattr(termios, "B"+str(n)) for n in (1200,2400,4800,9600,19200,38400,57600,115200,230400,460800,921600)
         if hasattr(termios, "B"+str(n))}
 RANGE = {"brightness": (0, 65535), "autosuspend-delay-ms": (0, 3600000),
@@ -67,6 +76,19 @@ ENUM = {"power-control": ("auto", "on"), "baud-rate": tuple(BAUD), "data-bits": 
         "rx-flow-control": ("on","off"), "tx-flow-control": ("on","off"),
         "wake-on-lan": ("disabled","magic"), "duplex": ("half","full"),
         "fec-mode": ("auto","off","rs","baser","llrs")}
+# The link modes in the words of the menus, with the number that a window has for each.
+LINK_MODES = {
+    0: "10M-baseT-half", 1: "10M-baseT-full", 2: "100M-baseT-half", 3: "100M-baseT-full", 4: "1G-baseT-half", 5: "1G-baseT-full",
+    12: "10G-baseT", 15: "2.5G-baseX", 24: "40G-baseCR4", 25: "40G-baseSR4-LR4", 31: "25G-baseCR", 33: "25G-baseSR-LR",
+    34: "50G-baseCR2", 37: "100G-baseSR4-LR4", 38: "100G-baseCR4", 40: "50G-baseSR2-LR2", 41: "1G-baseX", 42: "10G-baseCR",
+    43: "10G-baseSR-LR", 47: "2.5G-baseT", 48: "5G-baseT", 53: "50G-baseSR-LR", 54: "50G-baseCR", 58: "100G-baseSR2-LR2",
+    59: "100G-baseCR2", 63: "200G-baseSR4-LR4", 66: "200G-baseCR4", 70: "400G-baseSR8-LR8", 73: "400G-baseCR8",
+    90: "100M-baseFX-half", 91: "100M-baseFX-full"}
+# What a port offers whose driver does not say what it can do, such as that of a virtual machine.
+USUAL_MODES = "10M-baseT-half,10M-baseT-full,100M-baseT-half,100M-baseT-full,1G-baseT-full"
+# Counters that only a driver has, and not every one of them.
+DRIVER_COUNTS = {f"{side}-{kind}": [name.format(side=side, kind=kind) for name in ("{side}_{kind}", "{side}_{kind}_packets", "{side}_vport_{kind}_packets")]
+                 for side, kind in (("rx", "broadcast"), ("tx", "broadcast"), ("tx", "multicast"))}
 
 
 def _text(p):
@@ -113,6 +135,8 @@ def _validate(path, attrs):
         if k in RANGE:
             net.number(value, *RANGE[k])
         if k in ENUM and value not in ENUM[k]:
+            raise ValueError("Unsupported "+k)
+        if k == "advertise" and not set(value.split(",")) <= set(LINK_MODES.values()):
             raise ValueError("Unsupported "+k)
     if path == ETH and attrs.get("auto-negotiation") and ("speed" in attrs or "duplex" in attrs):
         raise ValueError("Select forced speed and duplex or automatic negotiation")
@@ -170,7 +194,7 @@ def _busy():
             target = os.readlink(p)
         except OSError:
             continue
-        if target.startswith(("/dev/ttyUSB","/dev/ttyACM")):
+        if target.startswith(("/dev/ttyUSB","/dev/ttyACM","/dev/ttyS")):
             occupied.add(Path(target).name)
     return occupied
 
@@ -238,6 +262,31 @@ def _ethtool(name, *args):
     return values
 
 
+def link_modes(text):
+    """[(name in the menus, name of the driver)] of the link modes in an answer of ethtool."""
+    result = []
+    for mode, speed, medium, duplex in re.findall(r"((\d+)base([A-Z][A-Za-z0-9_]*)/(Half|Full))", text or ""):
+        rate = f"{int(speed) / 1000:g}G" if int(speed) >= 1000 else speed + "M"
+        for name in LINK_MODES.values():
+            known, _, rest = name.partition("-base")
+            words = set(rest.split("-"))
+            if known == rate and words & set(medium.split("_")) and (duplex.lower() in words or not words & {"half", "full"}):
+                result.append((name, mode))
+    return result
+
+
+def mode_names(text):
+    return ",".join(dict.fromkeys(name for name, _ in link_modes(text)))
+
+
+def _negotiation(row, saved):
+    """What is set about the negotiation of a port. A driver that has none cannot be asked, so its port has what a new one has."""
+    able = mode_names(row.get("supported")) or USUAL_MODES
+    if row.pop("negotiates"):
+        return {"advertise": row.get("advertise") or saved.get("advertise") or able}
+    return {"auto-negotiation": saved.get("auto-negotiation", True), "advertise": able}
+
+
 def _media(row, details):
     for label, field in (("Supported link modes","supported"), ("Advertised link modes","advertising"),
                          ("Link partner advertised link modes","link-partner-advertising"), ("Speed","rate")):
@@ -278,8 +327,39 @@ def _stats(p):
              "rx_length_errors":"rx-length-error","multicast":"rx-multicast","rx_dropped":"rx-drop",
              "tx_dropped":"tx-drop","tx_fifo_errors":"tx-underrun","tx_carrier_errors":"tx-carrier-error",
              "collisions":"tx-collision"}
-    return {names.get(key, key.replace("_","-")):_int(p/"statistics"/key)
-            for key in ("rx_packets","tx_packets","rx_bytes","tx_bytes","rx_errors","tx_errors",*names)}
+    found = {names.get(key, key.replace("_","-")):_int(p/"statistics"/key)
+             for key in ("rx_packets","tx_packets","rx_bytes","tx_bytes","rx_errors","tx_errors",*names)}
+    driver = _ethtool(p.name, "-S")
+    for key, words in DRIVER_COUNTS.items():
+        value = next((driver[word] for word in words if driver.get(word, "").isdecimal()), None)
+        if value is not None:
+            found[key] = int(value)
+    return found
+
+
+def _light(p):
+    """The type of an LED as this menu names it, and the port it follows."""
+    trigger = next((x[1:-1] for x in _text(p/"trigger").split() if x.startswith("[")), "none")
+    if trigger == "none":
+        return ("on" if _int(p/"brightness") else "off"), ""
+    if trigger == "netdev":
+        used = {name for name in SWITCHES if _text(p/name) == "1"}
+        return next((name for name, group in FOLLOW.items() if group == used), "netdev"), _text(p/"device_name")
+    return "flash-access" if trigger == "disk-activity" else trigger, ""
+
+
+def _follow(p, group, interface):
+    if "/" in interface or not (SYSNET/net.name(interface)).exists():
+        raise ValueError("Select the interface that the LED shows")
+    _write(p/"trigger", "netdev")
+    _write(p/"device_name", interface)
+    if any(not (p/name).exists() for name in group):
+        raise ValueError("The kernel cannot show this speed on the LED")
+    for name in SWITCHES:
+        if (p/name).exists() and name not in group:
+            _write(p/name, 0)
+    for name in group:
+        _write(p/name, 1)
 
 
 def _devices(path):
@@ -287,11 +367,12 @@ def _devices(path):
         yield {".id":"*1","all-leds-off":False}, LED_DIR, "global"
     elif path == LEDS:
         for p in sorted(LED_DIR.glob("*")):
+            if re.search(r"::(?:num|caps|scroll|shift|kana|compose)(?:lock)?$", p.name):
+                # The lights of a keyboard are not those of the router.
+                continue
             triggers = _text(p/"trigger").split()
-            trigger = next((x[1:-1] for x in triggers if x.startswith("[")), "none")
-            light = _int(p/"brightness")
-            yield {"leds":p.name, "type":trigger if trigger != "none" else "on" if light else "off",
-                   "brightness":light, "max-brightness":_int(p/"max_brightness"),
+            kind, port = _light(p)
+            yield {"leds":p.name, "type":kind, "interface":port, "brightness":_int(p/"brightness"), "max-brightness":_int(p/"max_brightness"),
                    "triggers":",".join(s.strip("[]") for s in triggers)}, p, str(p.resolve())
     elif path == CPU:
         for p in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy[0-9]*")):
@@ -325,15 +406,29 @@ def _devices(path):
             yield row,p,(p.name,row["vendor"],row["product"],_text(p/"serial"))
     elif path == PORT:
         busy = _busy()
+        consoles = {line.split()[0] for line in _text(Path("/proc/consoles")).splitlines() if line.split()}
         for dev in sorted(Path("/sys/class/tty").glob("tty*")):
-            if re.fullmatch(r"tty(?:USB|ACM)[0-9]+", dev.name):
+            # A port on the board without a chip behind it has the type 0.
+            if re.fullmatch(r"tty(?:USB|ACM)[0-9]+", dev.name) or (
+                    re.fullmatch(r"ttyS[0-9]+", dev.name) and _text(dev/"type") not in ("", "0")):
                 p = Path("/dev")/dev.name
-                # Listing a serial port must never open it or toggle DTR.
-                yield {"name":dev.name, "used-by":"in use" if dev.name in busy else "", "channels":1},p,str(dev.resolve())
+                row = {"name":dev.name, "used-by":"in use" if dev.name in busy else "", "channels":1}
+                # Listing a serial port must never open it or toggle DTR. The kernel holds its console open already.
+                if dev.name in consoles:
+                    row["used-by"] = "Serial Console"
+                    try:
+                        row.update(_serial(p))
+                    except (OSError, ValueError, StopIteration):
+                        pass
+                yield row,p,str(dev.resolve())
     elif path == ETH:
-        from openros_runtime import _ifaces
+        from openros_ports import defaults
+        from openros_runtime import _id, _ifaces
+        first = defaults()
         for row in _ifaces():
             name = row["name"]
+            row["default-name"] = first.get(name, name)
+            row[".id"] = _id(row["default-name"])
             p = SYSNET/name
             if row["type"] != "ether" or not (p/"device").exists() or (p/"phy80211").exists():
                 continue
@@ -342,6 +437,7 @@ def _devices(path):
             permanent = _ethtool(name,"-P").get("Permanent address","")
             if details.get("Auto-negotiation") in ("on","off"):
                 row["auto-negotiation"] = details["Auto-negotiation"] == "on"
+            row["negotiates"] = details.get("Supports auto-negotiation") == "Yes"
             if details.get("Wake-on") in ("g","d"):
                 row["wake-on-lan"] = "magic" if details["Wake-on"] == "g" else "disabled"
             for key in ("RX","TX"):
@@ -352,6 +448,7 @@ def _devices(path):
                 row["duplex"] = ""
             row.update({"driver":(p/"device/driver").resolve().name,"permanent-mac-address":permanent})
             _media(row, details)
+            row["advertise"] = mode_names(row.get("advertising"))
             row.update(_stats(p))
             yield row,p,(str((p/"device").resolve()),permanent or row["mac-address"])
 
@@ -365,9 +462,20 @@ def _inventory(path):
             if baseline.exists():
                 old = json.loads(baseline.read_text())
                 for name, value in old.items():
-                    if row[name] >= value:
+                    if row.get(name, -1) >= value:
                         row[name] -= value
         yield row, p, key
+
+
+def queues(old, new):
+    """{key: key with the other name}. The settings of a receive queue are kept by its path, which names the interface."""
+    keys = {}
+    for row, p, (path, address) in _devices(RPS):
+        if row["interface"] in (old, new):
+            before, after = (hashlib.sha256(json.dumps([RPS, (path.replace(
+                f"/net/{row['interface']}/", f"/net/{name}/"), address)]).encode()).hexdigest() for name in (old, new))
+            keys[before] = after
+    return keys
 
 
 def read(path):
@@ -380,6 +488,9 @@ def read(path):
             if path in (PORT, LED_SET):
                 row.update(saved.get(key,{}))
             row["configured"] = key in saved
+            if path == ETH:
+                row.update(_negotiation(row, saved.get(key, {})))
+                row["saved"] = " ".join(f"{name}={value}" for name, value in saved.get(key, {}).items())
             rows.append(row)
         return rows
 
@@ -399,6 +510,12 @@ def _ethernet(name, attrs):
         link += ["speed",attrs["speed"],"duplex",attrs["duplex"]]
     if "wake-on-lan" in attrs:
         link += ["wol","g" if attrs["wake-on-lan"] == "magic" else "d"]
+    if attrs.get("advertise") and attrs.get("auto-negotiation", True):
+        chosen, able = set(attrs["advertise"].split(",")), link_modes(_ethtool(name).get("Supported link modes"))
+        if not chosen <= {mode for mode, _ in able}:
+            raise ValueError("This port does not have every link mode of advertise")
+        # Last, because these words go on until the end.
+        link += ["advertise", *(word for mode, own in able for word in (own, "on" if mode in chosen else "off"))]
     if link:
         _tool("-s",name,*link)
     pause = []
@@ -454,6 +571,10 @@ def _apply(path, row, p, attrs):
             if (p/"trigger").exists():
                 _write(p/"trigger","none")
             _write(p/"brightness",brightness)
+        elif trigger in FOLLOW and "brightness" not in attrs:
+            _follow(p, FOLLOW[trigger], attrs.get("interface", ""))
+        elif trigger == "flash-access" and "brightness" not in attrs:
+            _write(p/"trigger","disk-activity")
         elif trigger in row["triggers"].split(",") and "brightness" not in attrs:
             _write(p/"trigger",trigger)
         else:
@@ -462,7 +583,8 @@ def _apply(path, row, p, attrs):
 
 def _before(path, row, p, keys):
     if path == LEDS:
-        return {"type":row["type"], **({"brightness":row["brightness"]} if row["type"]=="on" else {})}
+        return {"type":row["type"], **({"brightness":row["brightness"]} if row["type"]=="on" else {}),
+                **({"interface":row["interface"]} if row["type"] in FOLLOW else {})}
     if path == PORT:
         old = _serial(p)
         if not old["baud-rate"]:
@@ -474,6 +596,10 @@ def _before(path, row, p, keys):
         keys = keys | {"auto-negotiation","speed","duplex"}
         if row.get("auto-negotiation"):
             keys -= {"speed","duplex"}
+    if path == ETH:
+        # A driver that does not negotiate may know no speed either. There is nothing to go back to then.
+        unknown = {"advertise"} if row["negotiates"] else {"advertise","speed","duplex"}
+        keys = {k for k in keys if k not in unknown or row.get(k, "") != ""}
     if any(k not in row or row[k] == "" for k in keys):
         raise ValueError("Driver does not report the previous setting")
     return {k:row[k] for k in keys}
@@ -551,13 +677,24 @@ def _edit(data,path,verb,attrs,row,p,key):
         if path == ETH and attrs.get("auto-negotiation"):
             new.pop("speed",None)
             new.pop("duplex",None)
+            if not row["negotiates"]:
+                # Negotiating is what such a port is set to when it has no fixed speed. The driver refuses to hear of it.
+                new.pop("auto-negotiation")
         if path == RPS and "cpu" in attrs:
             new.setdefault("disabled",False)
             if "disabled" not in attrs:
                 new["disabled"] = False
         if path == LEDS and "type" in attrs and "brightness" not in attrs:
             new.pop("brightness",None)
+        if path == LEDS and "type" in new and new["type"] not in FOLLOW:
+            new.pop("interface",None)
         table[key] = new
+        if not new:
+            # Nothing is left that differs from a new port.
+            table.pop(key)
+            if not Path("/run/openros-hw-default-"+key).exists():
+                return {".id":row[".id"],"configured":False}
+            new = None
     elif verb == "reset" and not attrs and key in table:
         table.pop(key)
         new = None

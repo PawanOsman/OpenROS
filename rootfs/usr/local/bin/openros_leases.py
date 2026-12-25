@@ -22,6 +22,8 @@ LOCK = Path("/run/openros-lease-store.lock")
 STATUS = Path("/run/openros-lease-store.json")
 KEY = "store-leases-disk"
 LIMIT = 2 << 20
+# How often leases are kept while nobody chose a time. Without a data disk there is nowhere to keep them.
+DEFAULT = "5m"
 
 
 def _period(value):
@@ -30,13 +32,17 @@ def _period(value):
     return net.number(dhcp.interval(value), 60, 86400)
 
 
+def _chosen(config):
+    return config.get("dhcp-config", {}).get(KEY) or (DEFAULT if storage.status()["persistent"] else "never")
+
+
 def _seconds(config):
-    return _period(config.get("dhcp-config", {}).get(KEY, "never"))
+    return _period(_chosen(config)) if config.get("servers") or config.get("dhcp-config") else 0
 
 
 def settings(c, args, kv):
     if args in ([], ["print"]) and not kv:
-        value = c.get("dhcp-config", {}).get(KEY, "never")
+        value = _chosen(c)
         result = {KEY: value, "last-stored": "", "status": "disabled"}
         if _period(value):
             result["status"] = "waiting" if storage.status()["persistent"] else "no data disk"

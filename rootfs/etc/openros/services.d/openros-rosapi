@@ -1,8 +1,4 @@
 #!/bin/busybox sh
-set -eu
+# Which ports are open, and with which certificate, is decided by /ip service and management.conf.
 [ -x /usr/local/bin/openros-rosapi ] || exit 0
-set -- --port "${OPENROS_ROSAPI_PORT:-8728}"
-if [ -f /etc/openros/certs/api.crt ] && [ -f /etc/openros/certs/api.key ]; then
-    set -- "$@" --tls-cert /etc/openros/certs/api.crt --tls-key /etc/openros/certs/api.key
-fi
-exec /usr/local/bin/openros-rosapi "$@"
+exec /usr/local/bin/openros-rosapi --managed

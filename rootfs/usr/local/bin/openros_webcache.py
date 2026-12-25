@@ -30,7 +30,8 @@ import openros_provider as provider
 import openros_reverse as tls
 import openros_storage as storage
 
-PROXY = "ip/proxy"
+# /ip/proxy is the HTTP proxy of openros_webproxy.py. Settings from before it still name this menu so.
+PROXY, FORMER = "ip/proxy-https", "ip/proxy"
 ACCESS, DIRECT, CACHE, CONNECTIONS, CONTENTS = [PROXY + "/" + name for name in
                                               ("access", "direct", "cache", "connections", "cache-contents")]
 PATTERN = "ip/firewall/layer7-protocol"
@@ -73,10 +74,14 @@ HINTS = {
     PATTERN: r"Match a cache asset path only. Use anchors, escaped dots, up to eight .* gaps and up to four "
              r"choice groups, for example (?i)^/images/.*\.(png|jpg)$. No arbitrary packet inspection.",
 }
-DEFAULTS = {PROXY: {"enabled": False, "port": 8444, "max-cache-size": 16*1024*1024,
+DEFAULTS = {PROXY: {"enabled": False, "port": 8080, "max-cache-size": 16*1024*1024,
                    "max-cache-object-size": 512*1024, "max-client-connections": 12,
-                   "max-server-connections": 4, "max-fresh-time": 1800},
+                   "max-server-connections": 4, "max-fresh-time": 259200, "cache-hit-dscp-tos": 4,
+                   "cache-administrator": "webmaster"},
             PATTERN: {}, **{p: {"disabled": True, "action": "allow", "method": "both"} for p in POLICY}}
+STATS = ("requests", "hits", "server-connections", "cache-used", "received-from-servers", "sent-to-clients",
+         "hits-sent-to-clients", "successes", "denied", "errors", "expired", "too-large", "non-cachable", "not-found",
+         "no-expiration-info", "no-memory", "url-requests", "request-max-age", "response-max-age", "config-max-fresh")
 RUN = Path("/run/openros-webcache")
 OWNER, STATE, CONTROL = RUN/"owner", RUN/"settings", RUN/"control"
 # No HTML, script, XML, SVG, PDFs, executables or active document types.
@@ -155,7 +160,7 @@ def _validate(tables):
         raise ValueError("Use up to 256 characters for the error text and 128 for the contact")
     for key, low, high in (("max-cache-size", 65536, 64 << 20), ("max-cache-object-size", 1024, 2 << 20),
                            ("max-client-connections", 1, 32), ("max-server-connections", 1, 8),
-                           ("max-fresh-time", 1, 86400), ("port", 1024, 65535)):
+                           ("max-fresh-time", 1, 259200), ("port", 1024, 65535)):
         net.number(cfg[key], low, high)
     if cfg["max-cache-object-size"] > cfg["max-cache-size"]:
         raise ValueError("Choose an object limit within the cache size")
@@ -207,7 +212,22 @@ def _validate(tables):
     # listener. Either missing allow list causes every request to be denied.
 
 
-DB = provider.Database("webcache", SCHEMAS, DEFAULTS, SINGLE, _validate)
+class Store(provider.Database):
+    """The saved tables. Settings saved before a property had a default of its own keep acting as they did."""
+    def validate_settings(self, data):
+        tables = data.get("tables") if isinstance(data, dict) else None
+        if isinstance(tables, dict) and FORMER in tables:
+            for path in [path for path in tables if path == FORMER or path.startswith(FORMER + "/")]:
+                tables[PROXY + path[len(FORMER):]] = tables.pop(path)
+        rows = tables.get(PROXY) if isinstance(tables, dict) else None
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, dict):
+                for key in LIVE.keys() & self.defaults[PROXY].keys():
+                    row.setdefault(key, LIVE[key])
+        super().validate_settings(data)
+
+
+DB = Store("webcache", SCHEMAS, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
 
@@ -283,11 +303,7 @@ class Cache:
         self.clients = threading.BoundedSemaphore(self.cfg["max-client-connections"])
         self.origins = threading.BoundedSemaphore(self.cfg["max-server-connections"])
         self.start = time.monotonic()
-        self.stats = {key: 0 for key in ("requests", "hits", "server-connections", "cache-used",
-                      "received-from-servers", "sent-to-clients", "hits-sent-to-clients", "successes",
-                      "denied", "errors", "expired", "too-large", "non-cachable", "not-found",
-                      "no-expiration-info", "no-memory", "url-requests", "request-max-age",
-                      "response-max-age", "config-max-fresh")}
+        self.stats = dict.fromkeys(STATS, 0)
         self.serial = threading.Lock()
         self.hits = {p: {r[".id"]: 0 for r in tables[p]} for p in POLICY}
         self.links, self.cache = {}, OrderedDict()
@@ -830,7 +846,7 @@ def read(path):
         if path == PROXY:
             config = tables[PROXY][0]
             status = "running" if running else "stopped" if config["enabled"] else "disabled"
-            return [{**LIVE, **config, **(_query(PROXY) if running else {}), "running": running,
+            return [{**LIVE, **config, **(_query(PROXY) if running else dict.fromkeys(STATS, 0)), "running": running,
                      "status": status, "cache-on-disk": config.get("cache-on-disk",False),
                      "cache-path": "/rw" if config.get("cache-on-disk") else "memory"}]
         if path in POLICY:
@@ -856,7 +872,7 @@ def change(path, verb, attrs):
     if path == PROXY and verb == "reset-html":
         if attrs not in ({}, {".id": "*1"}):
             raise ValueError("Reset HTML has no arguments")
-        return DB.change(PROXY, "set", {"error-message": "", "cache-administrator": ""}, apply=_apply)
+        return DB.change(PROXY, "set", {"error-message": "", "cache-administrator": DEFAULTS[PROXY]["cache-administrator"]}, apply=_apply)
     if verb in ("clear-cache", "reset-counters", "reset-all-counters"):
         with provider.locked(DB.name):
             if not _owner():
@@ -883,6 +899,9 @@ def boot():
     if DB.path.is_file():
         with provider.locked(DB.name):
             tables = DB.load()
+            if FORMER in json.loads(storage._read(DB.path))["tables"]:
+                # Others read this file as it is.
+                storage._write(DB.path, (json.dumps({"schema": 1, "tables": tables}, sort_keys=True) + "\n").encode())
             if tables[PROXY][0]["enabled"] and not _owner():
                 _apply(tables, DB.empty()["tables"])
 

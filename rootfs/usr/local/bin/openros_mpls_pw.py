@@ -35,6 +35,8 @@ HINTS = {
 SYS = Path("/sys/class/net")
 PREF = 32017
 PROTOCOL = "0x8847"
+# Places of the rules of /mpls/mangle. They see what no pseudowire has taken.
+MARKING = set(range(43120, 43129))
 
 
 def _peer(row):
@@ -107,15 +109,20 @@ def validate(tables, labels):
         raise ValueError("An Ethernet pseudowire requires a dedicated transport interface")
 
 
-def check_detach(tables, devices):
+def reserved(tables):
+    """The interfaces of the wires. An MPLS entry for a list leaves them out."""
+    return {dev for row in tables.get(PATH, ()) for dev in (row["interface"], row["name"], _peer(row))}
+
+
+def check_detach(tables, devices, *, port_only=False):
     for row in tables[PATH]:
-        if devices & {row["name"], row["interface"], row["bridge"], _peer(row)}:
+        if devices & ({row["interface"], row["bridge"]} if port_only else {row["name"], row["interface"], row["bridge"], _peer(row)}):
             raise ValueError("Remove dependent static pseudowires first")
 
 
 def check_bridge_policy(tables, bridge, vlan_filtering):
     for row in tables[PATH]:
-        if (row["bridge"] == bridge and not row["disabled"]
+        if (row.get("bridge") == bridge and not row["disabled"]
                 and bool(row.get("bridge-pvid")) != bool(vlan_filtering)):
             raise ValueError("Disable dependent VPLS ports before changing bridge VLAN filtering")
 
@@ -151,6 +158,8 @@ def _access_vlan(memberships):
 
 def _port_state(row):
     wire = row["name"]
+    if not row.get("bridge"):
+        return {"actual-mac-address": _text(wire, "address").lower()}
     filtering = _text(row["bridge"], "bridge/vlan_filtering")
     cost = _text(wire, "brport/path_cost")
     return {"actual-mac-address": _text(wire, "address").lower(),
@@ -160,6 +169,9 @@ def _port_state(row):
 
 
 def _admitted(row, state):
+    if not row.get("bridge"):
+        # Its bridge, if any, is that of /interface/bridge/port, where it can change at any time.
+        return state["actual-mac-address"] == _port_mac(row)
     return (state["actual-mac-address"] == _port_mac(row)
             and state["actual-pvid"] == row.get("bridge-pvid", 0)
             and ("bridge-cost" not in row or state["actual-cost"] == row["bridge-cost"])
@@ -169,6 +181,12 @@ def _admitted(row, state):
 def _admit(row):
     """Attach the newly created, still-down veth without modifying other ports."""
     dev = row["name"]
+    if not row.get("bridge"):
+        from openros_interfaces import join
+        join(dev)
+        if not _admitted(row, _port_state(row)):
+            raise ValueError("The new service port did not keep its address")
+        return
     net.command("ip", "link", "set", "dev", dev, "master", row["bridge"])
     pvid = row.get("bridge-pvid", 0)
     if pvid:
@@ -212,7 +230,7 @@ def _owned(row):
     return (data["indexes"] == _identity(row)
             and _text(wire, "ifalias") == data["alias"] == _text(peer, "ifalias")
             and _text(wire, "iflink") == _text(peer, "ifindex")
-            and (SYS / wire / "master").resolve().name == row.get("_bond",row["bridge"]))
+            and (not (master := row.get("_bond", row.get("bridge"))) or (SYS / wire / "master").resolve().name == master))
 
 
 def _fingerprint(row):
@@ -259,17 +277,19 @@ def _add_filter(row, local):
 
 
 def _create(row, *, shared=False):
-    dev, bridge, wire, peer = row["interface"], row["bridge"], row["name"], _peer(row)
+    dev, bridge, wire, peer = row["interface"], row.get("bridge"), row["name"], _peer(row)
     cfg = net.load()
-    if cfg["links"].get(bridge, {}).get("kind") != "bridge":
+    if bridge and cfg["links"].get(bridge, {}).get("kind") != "bridge":
         raise ValueError("Select a managed Linux bridge for the Ethernet service")
-    if _text(bridge, "bridge/vlan_filtering") != ("1" if row.get("bridge-pvid") else "0"):
+    if bridge and _text(bridge, "bridge/vlan_filtering") != ("1" if row.get("bridge-pvid") else "0"):
         raise ValueError("Specify a bridge-pvid from 1 to 4094 only on a VLAN-filtering bridge")
     if (dev in cfg["ports"] or (SYS / dev / "master").is_symlink() or _text(dev, "type") != "1"
-            or (SYS / dev / "bridge").exists() or any((SYS / dev).glob("upper_*"))
-            or cfg["dhcp"].get(dev) or (Path("/run") / f"udhcpc.{dev}.pid").exists()
-            or _text(dev, "flags") == "" or not int(_text(dev, "flags"), 0) & 1):
-        raise ValueError("Use a dedicated up Ethernet uplink, outside bridges, VLAN parents and DHCP clients")
+            or (SYS / dev / "bridge").exists() or _text(dev, "flags") == "" or not int(_text(dev, "flags"), 0) & 1):
+        raise ValueError("Use an Ethernet uplink that is up and no port of a bridge or bond")
+    # What LDP or BGP signals follows the route to its peer, so VLANs, VRRP and an address of DHCP on the uplink do not matter.
+    if not row.get("_dynamic") and (any((SYS / dev).glob("upper_*")) or cfg["dhcp"].get(dev)
+                                    or (Path("/run") / f"udhcpc.{dev}.pid").exists()):
+        raise ValueError("Use a dedicated Ethernet uplink without VLANs and without a DHCP client")
     if any((SYS / name).exists() or name in cfg["links"] for name in (wire, peer)):
         raise ValueError("Pseudowire device name is already in use")
     if not row.get("_dynamic"):
@@ -288,8 +308,8 @@ def _create(row, *, shared=False):
     ingress = [q["kind"] for q in json.loads(net.command("tc", "-j", "qdisc", "show", "dev", dev))
                if q["kind"] in ("clsact", "ingress")]
     if shared:
-        if not row.get("_bgp") or ingress != ["clsact"]:
-            raise ValueError("Expected an owned BGP VPLS ingress policy")
+        if not row.get("_dynamic") or ingress != ["clsact"]:
+            raise ValueError("Expected an owned VPLS ingress policy")
     elif ingress:
         raise ValueError("The transport interface already has an ingress policy")
     alias = "OpenROS-pw-" + row[".id"][1:]

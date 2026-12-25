@@ -213,8 +213,8 @@ def check_ldp(rows, data=None):
     domains = {(s["bridge"], s["bridge-pvid"]) for s in _enabled(data[SERVICE])}
     protected = {s["bridge"] for s in _enabled(data[SERVICE]) if s.get("attachment") or s.get("bundle-mode")}
     for r in _enabled(rows):
-        if (r["interface"] in uplinks or r["bridge"] in protected
-                or (r["bridge"], r.get("bridge-pvid", 0)) in domains):
+        if (r.get("interface") in uplinks or r.get("bridge") in protected
+                or (r.get("bridge"), r.get("bridge-pvid", 0)) in domains):
             raise ValueError("Separate BGP VPLS transports and service domains from other pseudowires")
 
 

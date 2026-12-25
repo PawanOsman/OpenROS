@@ -22,7 +22,7 @@ import openros_provider as provider
 BASE = "iot/modbus"
 ACL = BASE + "/security"
 SCHEMAS = {
-    BASE: ("set enable disable", "hardware-port #tcp-port #timeout #unit-id additional-units #baud-rate parity #stop-bits "
+    BASE: ("set enable disable", "hardware-port #tcp-port #timeout #interframe-gap #unit-id additional-units #baud-rate parity #stop-bits "
            "?disabled !disable-security-rules !listen-address !status !read-count !denied !errors !timeouts !exceptions "
            "!last-error !last-read !response-ms"),
     ACL: (provider.EDIT, "*ip-range *allowed-function-codes #unit-id #first-address #last-address #max-quantity "
@@ -69,8 +69,8 @@ def _bounds(row):
     else:
         network = ip.IPv4Network(value)
         first, last = network.network_address, network.broadcast_address
-    if not first.is_loopback or not last.is_loopback or last < first:
-        raise ValueError("Only ascending loopback ranges are supported")
+    if last < first:
+        raise ValueError("Only ascending ranges are supported")
     return first, last
 
 
@@ -82,6 +82,8 @@ def validate(tables):
         raise ValueError("Use port 502 or a port from 1024 to 65535")
     if not 1 <= cfg["unit-id"] <= 247 or not 100 <= cfg["timeout"] <= 3000:
         raise ValueError("Choose unit ID 1–247 and timeout 100–3000 ms")
+    if cfg.get("interframe-gap", 0) > 1000:
+        raise ValueError("Choose a gap of 0 to 1000 ms between two frames")
     if (cfg["parity"] not in ("none", "odd", "even") or cfg["stop-bits"] not in (1, 2)
             or cfg["baud-rate"] not in (9600, 19200, 38400, 57600, 115200)):
         raise ValueError("Use standard 9600–115200 baud, 1 or 2 stop bits and none/even/odd parity")
@@ -91,8 +93,9 @@ def validate(tables):
     for row in tables[ACL]:
         _bounds(row)
         codes = _codes(row)
-        if not set(codes) <= {"1", "2", "3", "4"} or len(set(codes)) != len(codes):
-            raise ValueError("Choose distinct read functions from 1,2,3,4")
+        # The gateway answers 1 to 4. A rule may name others, and nothing comes of them.
+        if not all(re.fullmatch("[1-9][0-9]{0,2}", code) and int(code) < 128 for code in codes) or len(set(codes)) != len(codes):
+            raise ValueError("Choose distinct function codes from 1 to 127")
         if row.get("unit-id", cfg["unit-id"]) not in units:
             raise ValueError("Select an enrolled RTU unit for each security rule")
         if "max-quantity" in row:
@@ -149,8 +152,9 @@ def _crc(data):
     return crc.to_bytes(2, "little")
 
 
-def _read_rtu(fd, request, expected, timeout):
-    time.sleep(0.005)  # RTU quiet interval even at the lowest supported rate.
+def _read_rtu(fd, request, expected, timeout, gap=0):
+    """expected: how many bytes of data the reply has, or None for the reply to a write, which repeats four bytes."""
+    time.sleep(max(0.005, gap))  # RTU quiet interval even at the lowest supported rate.
     termios.tcflush(fd, termios.TCIFLUSH)
     frame = request + _crc(request)
     deadline = time.monotonic() + timeout
@@ -171,6 +175,8 @@ def _read_rtu(fd, request, expected, timeout):
                 raise ValueError("RTU unit or function mismatch")
             if data[1] & 0x80:
                 length = 5
+            elif expected is None:
+                length = 8
             elif data[2] == expected:
                 length = expected + 5
             else:
@@ -192,6 +198,50 @@ def _receive(peer, length, deadline):
             raise EOFError
         data += chunk
     return data
+
+
+def exchange(cfg, unit, function, data):
+    """Send one request over the serial port of the gateway while that is off. Return the data of the reply."""
+    if not cfg["disabled"]:
+        raise ValueError("The gateway keeps the serial port. Disable it first")
+    if not cfg["hardware-port"]:
+        raise ValueError("Set hardware-port first")
+    expected = None
+    if function in (1, 2, 3, 4):
+        count = int.from_bytes(data[2:4], "big") if len(data) == 4 else 0
+        if not 1 <= count <= (2000 if function <= 2 else 125):
+            raise ValueError("Give an address and how many to read, two bytes each")
+        expected = (count + 7) // 8 if function <= 2 else 2 * count
+    elif function in (5, 6):
+        if len(data) != 4:
+            raise ValueError("Give an address and a value, two bytes each")
+    elif function in (15, 16):
+        if len(data) < 6 or len(data) != 5 + data[4]:
+            raise ValueError("Give an address, a count, the number of bytes and the bytes to write")
+    else:
+        raise ValueError("Choose function 1 to 6, 15 or 16")
+    with _serial(cfg) as fd:
+        answer = _read_rtu(fd, bytes([unit, function]) + data, expected, cfg["timeout"] / 1000, cfg.get("interframe-gap", 0) / 1000)
+    if answer[0] & 0x80:
+        raise ValueError(f"The device answered with exception {answer[1]}")
+    return answer[1:]
+
+
+def query(address, port, unit, start, count, timeout):
+    """Holding registers of a Modbus TCP server."""
+    request = struct.pack(">HHHBBHH", 1, 0, 6, unit, 3, start, count)
+    deadline = time.monotonic() + timeout
+    with socket.create_connection((str(ip.IPv4Address(address)), port), timeout) as peer:
+        peer.sendall(request)
+        tx, protocol, length, other = struct.unpack(">HHHB", _receive(peer, 7, deadline))
+        if (tx, protocol, other) != (1, 0, unit) or not 3 <= length <= 254:
+            raise ValueError("The answer is not Modbus")
+        data = _receive(peer, length - 1, deadline)
+    if data[0] == 0x83:
+        raise ValueError(f"The device answered with exception {data[1]}")
+    if data[0] != 3 or data[1] != 2 * count or len(data) != 2 + 2 * count:
+        raise ValueError("The answer is not Modbus")
+    return struct.unpack(f">{count}H", data[2:])
 
 
 class Gateway:
@@ -243,7 +293,7 @@ class Gateway:
             before = time.monotonic()
             try:
                 expected = (count + 7) // 8 if fn <= 2 else 2 * count
-                answer = _read_rtu(fd, bytes([unit]) + data, expected, self.cfg["timeout"] / 1000)
+                answer = _read_rtu(fd, bytes([unit]) + data, expected, self.cfg["timeout"] / 1000, self.cfg.get("interframe-gap", 0) / 1000)
                 if answer[0] & 0x80:
                     stats["exceptions"] += 1
                     self.counters["exceptions"] += 1

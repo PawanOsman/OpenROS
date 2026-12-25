@@ -1,0 +1,7 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# pppoe-server starts this for each session. Its own options always end with 1492-byte packets, so the sizes
+# of the PPPoE settings come after them.
+exec /usr/sbin/pppd "$@" file "$OPENROS_SIZES"

@@ -9,22 +9,30 @@ from pathlib import Path
 
 import openros_provider as provider
 import openros_storage as storage
+import openros_system_consoles as consoles
 
-SKIN, SCREEN = "user/skin", "system/console/screen"
+SKIN, SCREEN, SETTINGS = "user/skin", "system/console/screen", "console/settings"
 SCHEMAS = {
     SKIN: (provider.EDIT, "*name hidden-menus client ?compact ?disabled comment !active !hidden-count !visible-count"),
     SCREEN: ("set", "#line-count #blank-interval ?fit-terminal !pagination !virtual-console !blank-status !applied-blank-interval"),
+    consoles.CONSOLE: consoles.SCHEMA,
+    SETTINGS: ("set", "?sanitize-names ?log-script-errors #tab-width"),
 }
-SINGLE = {SCREEN}
+SINGLE = {SCREEN, SETTINGS}
 DEFAULTS = {
     SKIN: {"hidden-menus": "", "compact": False, "disabled": True, "comment": ""},
-    SCREEN: {"line-count": 0, "blank-interval": 0},
+    SCREEN: {"line-count": 0, "blank-interval": 10},
+    consoles.CONSOLE: {"disabled": False},
+    SETTINGS: {"sanitize-names": False, "log-script-errors": True, "tab-width": 4},
 }
 HINTS = {
     SKIN: "Choose a default skin for all clients and optional overrides for WebFig or WinBox. Comma-separated paths or subtree masks like ip/dhcp-server/* hide menu entries. "
           "Recovery menus remain visible. Reload WebFig or reconnect WinBox. Permissions are unchanged.",
     SCREEN: "Local print pagination (8–1000, zero for continuous output). Fit Terminal uses terminal height minus two "
             "rows and honors any configured cap. Virtual console blanking uses minutes (0–60).",
+    consoles.CONSOLE: consoles.HINT,
+    SETTINGS: "Whether a script that fails in the background is written to the log, whether the name of a new script or file gets an "
+              "underscore for each character that has a meaning of its own in a name, and how wide a tab is in the editor.",
 }
 PROTECTED = {SKIN, "system/sections", "system/package", "terminal", "tool/telnet", "user", "user/group"}
 APPLIED = Path("/run/openros-blank-interval")
@@ -68,20 +76,36 @@ def _validate(tables):
         raise ValueError("Line count must be zero or 8–1000")
     if not 0 <= cfg["blank-interval"] <= 60:
         raise ValueError("Blank interval must be 0–60 minutes")
+    consoles.check(tables[consoles.CONSOLE])
+    if not 1 <= tables[SETTINGS][0]["tab-width"] <= 8:
+        raise ValueError("A tab is 1 to 8 characters wide")
 
 
-DB = provider.Database("presentation", SCHEMAS, DEFAULTS, SINGLE, _validate)
+class Database(provider.Database):
+    def validate_settings(self, data):
+        # Settings that were saved before these tables were made lack them.
+        if isinstance(data, dict) and isinstance(data.get("tables"), dict) and {SKIN, SCREEN} <= data["tables"].keys():
+            data["tables"].setdefault(consoles.CONSOLE, [])
+            data["tables"].setdefault(SETTINGS, [dict(DEFAULTS[SETTINGS])])
+        super().validate_settings(data)
+
+
+DB = Database("presentation", {**SCHEMAS, consoles.CONSOLE: consoles.STORED}, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
 
 def read(path):
     from openros_sections import registry
+    if path == consoles.CONSOLE:
+        return consoles.rows(DB.load()[path])
     rows = DB.read(path)
     if path == SKIN:
         for row in rows:
             row.setdefault("client","all")
             count = len(_hidden(row))
             row.update({"active": not row["disabled"], "hidden-count": count, "visible-count": len(registry())-count})
+        return rows
+    if path == SETTINGS:
         return rows
     cfg = rows[0]
     console = Path("/sys/class/tty/tty0").exists()
@@ -113,6 +137,19 @@ def preferences(client="all"):
     except (ValueError, OSError):
         pass
     return set(), False
+
+
+def setting(name):
+    """One of the console settings. The usual value while they cannot be read."""
+    try:
+        return DB.load()[SETTINGS][0].get(name, DEFAULTS[SETTINGS][name])
+    except (ValueError, OSError):
+        return DEFAULTS[SETTINGS][name]
+
+
+def tidy(name):
+    """The name of a new script with underscores for what a path or a command would read as syntax."""
+    return re.sub(r"""[^\w.+@-]""", "_", name) if setting("sanitize-names") else name
 
 
 def page_size():
@@ -156,10 +193,14 @@ def _apply(tables, previous):
 
 
 def boot():
-    interval = DB.load()[SCREEN][0]["blank-interval"]
+    tables = DB.load()
+    consoles.boot(tables[consoles.CONSOLE])
+    interval = tables[SCREEN][0]["blank-interval"]
     if interval and Path("/sys/class/tty/tty0").exists():
         _blank(interval)
 
 
 def change(path, verb, attrs):
+    if path == consoles.CONSOLE:
+        return consoles.change(DB, verb, attrs)
     return DB.change(path, verb, attrs, apply=_apply)

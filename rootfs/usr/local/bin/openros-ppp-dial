@@ -1,0 +1,16 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# openros-ppp-dial FILE COMMAND...: pppd runs this for each call of a PPTP or SSTP client. Two calls of one pppd are at least ten
+# seconds apart, so that a server that cannot be reached does not keep the router busy. FILE has the time of the last call.
+file=$1
+shift
+who=0 last=0
+[ -r "$file" ] && read -r who last < "$file"
+read -r now _ < /proc/uptime
+wait=$((last + 10 - ${now%.*}))
+[ "$who" = "$PPID" ] && [ "$wait" -gt 0 ] && sleep "$wait"
+read -r now _ < /proc/uptime
+echo "$PPID ${now%.*}" > "$file"
+exec "$@"

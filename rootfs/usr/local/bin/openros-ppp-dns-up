@@ -1,0 +1,6 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# pppd runs this when a link with use-peer-dns goes up.
+exec /usr/bin/python3 -I -B /usr/local/bin/openros_ppp_dns.py up "$1"

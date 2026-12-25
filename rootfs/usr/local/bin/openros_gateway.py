@@ -214,7 +214,7 @@ def _guard(plan, addresses):
         rules.append(f'add rule {TABLE} transit iifname "{wan}" oifname "{dev}" ct status dnat ip daddr {local.network} jump igd_forward')
     services = []
     if UPNP in enabled:
-        services += [("udp", 1900), ("tcp", 30269), ("tcp", 30270)]
+        services += [("udp", 1900), ("tcp", 30269)]
     if PMP in enabled:
         services += [("udp", 5351)]
     for proto, port in services:
@@ -286,8 +286,10 @@ def _start(plan):
     if OWNER.exists():
         _stop()
     identity = uuid.uuid5(uuid.NAMESPACE_URL, "openros-gateway:" + ":".join(local[dev] + ":" + dev for dev in lan))
-    lines = [f"ext_ifname={wan}", f"ext_ip={external}", *[f"listening_ip={dev}" for dev in lan], f"uuid={identity}",
-             "http_port=30269", "https_port=30270", "ipv6_disable=yes", "secure_mode=yes",
+    # Behind another router the external address is private. miniupnpd stops then unless it is told to go on.
+    lines = [f"ext_ifname={wan}", f"ext_ip={external}", "ext_allow_private_ipv4=yes",
+             *[f"listening_ip={dev}" for dev in lan], f"uuid={identity}",
+             "http_port=30269", "ipv6_disable=yes", "secure_mode=yes",
              "enable_upnp=" + ("yes" if UPNP in enabled else "no"),
              "enable_pcp_pmp=" + ("yes" if PMP in enabled else "no"),
              "pcp_allow_thirdparty=no", "upnp_table_name=openros_igd", "upnp_nat_table_name=openros_igd",

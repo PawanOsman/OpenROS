@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date, datetime, time as clock, timedelta
 import fcntl
 import json
@@ -15,19 +15,23 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from openros_network import atomic
-from openros_scripts import DEFAULT_POLICY, policy, query, check_source, selection
+from openros_scripts import CURRENT, DEFAULT_POLICY, POLICY, policy, query, check_source, selection
 
 STATE = Path("/etc/openros/scheduler.json")
 RUN = Path("/run/openros-scheduler.json")
+# There once a scheduler ran since the router started.
+BEGUN = Path("/run/openros-scheduler.begun")
 LOCK = Path("/run/openros-scheduler.lock")
 CLI = "/usr/local/bin/openros"
 NAME = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-TIMEOUT = 60
 LIMIT = 128
+# How many entries run at once. A script of an entry may go on for as long as the router does.
+RUNNING = 24
 FIELDS = {".id", "name", "on-event", "start-date", "start-time", "interval", "days", "comment", "disabled", "policy"}
 
 
@@ -56,9 +60,10 @@ def validate(row):
         raise ValueError("invalid scheduler name")
     row["policy"] = policy(row["policy"])
     event = row["on-event"].strip()
-    if not event or "\0" in event or len(event.encode()) > 65536 or len(row["comment"]) > 1024:
-        raise ValueError("empty or oversized scheduler event or comment")
-    if not re.fullmatch(NAME, event) and not event.startswith(("/", ":", "{", "#")):
+    if "\0" in event or len(event.encode()) > 65536 or len(row["comment"]) > 1024:
+        raise ValueError("oversized scheduler event or comment")
+    # A schedule may have nothing to run: the reference keeps one with an empty on-event.
+    if event and not re.fullmatch(NAME, event) and not event.startswith(("/", ":", "{", "#")):
         raise ValueError("on-event must be a script name or RouterOS source")
     disabled = row["disabled"]
     if disabled not in (True, False, "yes", "no", "true", "false", "1", "0"):
@@ -77,8 +82,8 @@ def validate(row):
     if days:
         if days not in ("always", "never") and not set(days.split(",")) <= set(DAYS):
             raise ValueError("invalid days, use mon,wed,fri or always or never")
-        if interval >= 86400 or row["start-time"] == "startup":
-            raise ValueError("days requires a calendar start time and interval below 1d")
+        if row["start-time"] == "startup" or interval > 86400 and interval % 86400:
+            raise ValueError("days requires a calendar start time and an interval below 1d or of whole days")
 
 
 def occurrence(row, now, boot, startup=False):
@@ -93,6 +98,13 @@ def occurrence(row, now, boot, startup=False):
     else:
         start = datetime.fromisoformat(row["start-date"] + "T" + row["start-time"])
         base = int(start.timestamp())
+    if row["days"] and step >= 86400:
+        value = max(base, base + ((now - base + step - 1) // step) * step)
+        for _ in range(366):
+            if row["days"] == "always" or DAYS[datetime.fromtimestamp(value).weekday()] in row["days"].split(","):
+                return value
+            value += step
+        return None
     if row["days"]:
         day = max(start.date(), datetime.fromtimestamp(now).date())
         for offset in range(8):
@@ -129,10 +141,10 @@ def transaction():
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         now = int(time.time())
-        state = json.loads(STATE.read_text()) if STATE.exists() else {"next_id": 1, "jobs": []}
+        state = json.loads(STATE.read_text()) if STATE.exists() else {"next_id": 0, "jobs": []}
         runtime = json.loads(RUN.read_text()) if RUN.exists() else {"boot": now, "jobs": {}}
         if (not isinstance(state, dict) or not isinstance(state.get("jobs"), list)
-                or not isinstance(state.get("next_id"), int) or state["next_id"] < 1):
+                or not isinstance(state.get("next_id"), int) or state["next_id"] < 0):
             raise ValueError("invalid scheduler configuration")
         jobs = state["jobs"]
         if len(jobs) > LIMIT:
@@ -158,8 +170,8 @@ def transaction():
                 stats = runtime["jobs"][row[".id"]]
                 if moved and row["start-time"] != "startup" and stats.get("next") is not None:
                     stats["next"] = occurrence(row, now, runtime["boot"])
-                if stats.get("last-status") == "running" and now > stats["started"] + TIMEOUT + 5:
-                    stats["last-status"] = "timeout"
+                if stats.get("last-status") == "running" and not busy(stats):
+                    stats["last-status"] = "failed"
         for removed in runtime["jobs"].keys() - ids:
             del runtime["jobs"][removed]
         yield state, runtime, now
@@ -172,8 +184,13 @@ def transaction():
             atomic(RUN, json.dumps(runtime) + "\n")
 
 
+def busy(stats):
+    """Whether the last run of an entry still goes on. Who runs it can be gone without a word."""
+    return stats.get("last-status") == "running" and Path(f"/proc/{stats.get('runner', 0)}").exists()
+
+
 def public(row, stats):
-    result = {**row, **stats}
+    result = {key: value for key, value in {**row, **stats}.items() if key != "runner"}
     result["owner"] = "admin"
     result["running"] = result.get("last-status") == "running"
     if "started" in result:
@@ -193,7 +210,10 @@ def select_job(jobs, ref):
 
 
 def execute(event, permissions=DEFAULT_POLICY, name=""):
+    from openros_system_accounts import account
     event = event.strip()
+    if not event:
+        return "ok"
     if re.fullmatch(NAME, event):
         # A bare script name requires the named script's full policy. The
         # repository checks the scheduler ceiling under the same read lock.
@@ -203,22 +223,32 @@ def execute(event, permissions=DEFAULT_POLICY, name=""):
         if event.startswith("{") and event.endswith("}"):
             event = event[1:-1]
         args, source = [CLI, "script-eval", "--stdin"], event.encode()
-    # Bound both runtime and output. Never send script source in argv or logs.
+    # Never send script source in argv or logs. /system script job remove ends a script that goes on for too long.
     with subprocess.Popen(args, stdin=subprocess.PIPE if source is not None else subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                          env=dict(os.environ, OPENROS_SCHEDULER_JOB="1",
+                          env=dict(os.environ, **account(), OPENROS_SCHEDULER_JOB="1",
                                    OPENROS_SCHEDULER_POLICY=policy(permissions),
                                    OPENROS_SCHEDULER_NAME=name)) as child:
         try:
-            child.communicate(source, timeout=TIMEOUT)
+            child.communicate(source)
             return "ok" if child.returncode == 0 else "failed"
-        except subprocess.TimeoutExpired:
-            try:
+        except KeyboardInterrupt:
+            # Somebody who ran the entry by hand has seen enough.
+            with suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-            return "timeout"
+            raise
+
+
+def _writer():
+    """The script that asks for a change, if one does."""
+    return (CURRENT.get() or (None,))[-1]
+
+
+def _granted(row):
+    """Refuse a schedule that may do more than the account or the script of an event that writes it."""
+    from openros_rights import REFUSED, beyond
+    if beyond(row["policy"], script=_writer()):
+        raise ValueError(REFUSED)
 
 
 def run(ref, automatic=False):
@@ -232,20 +262,22 @@ def run(ref, automatic=False):
             return
         if row["disabled"]:
             raise ValueError("scheduler entry is disabled")
-        if stats.get("last-status") == "running" and now < stats["started"] + TIMEOUT + 5:
+        if busy(stats):
             raise ValueError("scheduler entry is already running")
         if automatic:
             stats["next"] = occurrence(row, now + 1, runtime["boot"])
-        stats.update({"run-count": stats["run-count"] + 1, "last-status": "running", "started": now})
+        stats.update({"run-count": stats["run-count"] + 1, "last-status": "running", "started": now, "runner": os.getpid()})
     # Release the table lock before launching a script, which may edit its schedule.
+    status = "failed"
     try:
         status = execute(row["on-event"], row["policy"], row["name"])
     except OSError:
-        status = "failed"
-    with transaction() as (state, runtime, now):
-        if key in runtime["jobs"]:
-            stats = runtime["jobs"][key]
-        stats["last-status"] = status
+        pass
+    finally:
+        with transaction() as (state, runtime, now):
+            if key in runtime["jobs"]:
+                stats = runtime["jobs"][key]
+            stats["last-status"] = status
     if status != "ok":
         raise ValueError(f"scheduler {key} {status}")
     return public(row, stats)
@@ -297,6 +329,7 @@ def command(argv):
                     del counters[key]
                     result.append({"removed": row["name"]})
                     continue
+                _granted(row)
                 row.update(kv if action == "set" else {"disabled": action == "disable"})
                 validate(row)
                 if action != "set" or "disabled" in kv:
@@ -309,10 +342,16 @@ def command(argv):
             number = state["next_id"]
             state["next_id"] += 1
             local = datetime.fromtimestamp(now)
+            # A schedule that is given no start begins now, and that moment is behind it: with no interval
+            # it never runs, as on the reference, and with one it first runs an interval from now.
+            begun = not kv.keys() & {"start-date", "start-time", "copy-from"}
+            from openros_rights import grantable
+            mine = grantable(_writer())
             name = kv.pop("name", ref or f"schedule{number}")
             row = {".id": f"*{number:X}", "name": name, "on-event": name,
                    "start-date": local.date().isoformat(), "start-time": local.time().isoformat(),
-                   "interval": "0s", "days": "", "comment": "", "disabled": False, "policy": DEFAULT_POLICY}
+                   "interval": "0s", "days": "", "comment": "", "disabled": False,
+                   "policy": ",".join(name for name in POLICY.split(",") if name in mine)}
             if "copy-from" in kv:
                 template = select_job(jobs, kv.pop("copy-from"))
                 row.update({key: value for key, value in template.items() if key not in (".id", "name")})
@@ -326,6 +365,7 @@ def command(argv):
                 jobs.remove(row)
                 del counters[row[".id"]]
                 return {"removed": row["name"]}
+            _granted(row)
             if action != "set":
                 kv["disabled"] = action == "disable"
         else:
@@ -334,13 +374,14 @@ def command(argv):
             raise ValueError("unsupported scheduler property")
         row.update(kv)
         validate(row)
-        if "on-event" in kv and not re.fullmatch(NAME, row["on-event"].strip()):
+        _granted(row)
+        if "on-event" in kv and row["on-event"].strip() and not re.fullmatch(NAME, row["on-event"].strip()):
             check_source(row["on-event"])
         if any(j is not row and j["name"] == row["name"] for j in jobs):
             raise ValueError("scheduler name already exists")
         stats = counters[row[".id"]]
         if action == "add" or kv.keys() & {"disabled", "start-date", "start-time", "interval", "days"}:
-            stats["next"] = occurrence(row, now, runtime["boot"])
+            stats["next"] = occurrence(row, now + (action == "add" and begun), runtime["boot"])
         return public(row, stats)
 
 
@@ -358,27 +399,63 @@ def dispatch(argv):
     return result
 
 
+def alone(wait=5):
+    """The lock that only one scheduler of a router holds, or None. Two would run each event twice. One that was told
+    to stop may need a moment."""
+    until = time.monotonic() + wait
+    lock = LOCK.with_name("openros-scheduler.running").open("a")
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                lock.close()
+                return None
+            time.sleep(0.1)
+
+
 def daemon():
-    import openros_safemode
+    import openros_link_follow
+    import openros_names
+    import openros_peer_names
+    import openros_ppp_radius
+    from openros_routing_follow import Follower
     from openros_script_events import Watcher
-    events = Watcher()
-    pending = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    from openros_workers import Keeper
+    boot = not BEGUN.exists()
+    BEGUN.touch(mode=0o600)
+    events, routing = Watcher(boot=boot), Follower()
+    threading.Thread(target=openros_link_follow.run, name="links", daemon=True).start()
+    threading.Thread(target=openros_peer_names.run, name="peers", daemon=True).start()
+    threading.Thread(target=openros_names.run, name="names", daemon=True).start()
+    threading.Thread(target=openros_ppp_radius.run, name="ppp-logins", daemon=True).start()
+    pending, keeper = {}, Keeper()
+    names, lookup = None, 0.0
+    from openros_script_jobs import SPARE, spare
+    with ThreadPoolExecutor(max_workers=RUNNING) as pool, ThreadPoolExecutor(max_workers=1) as resolver, \
+            ThreadPoolExecutor(max_workers=1) as matching:
         while True:
             try:
+                routing.poll(matching)
+                keeper.poll(spare() >= SPARE)
+                # The DNS names in the firewall's address lists are looked up again every half minute.
+                if names is not None and names.done():
+                    names, done = None, names
+                    done.result()
+                if names is None and time.monotonic() >= lookup:
+                    from openros_firewall import refresh_names
+                    lookup = time.monotonic() + 30
+                    names = resolver.submit(refresh_names)
                 for key, task in list(pending.items()):
                     if task.done():
                         del pending[key]
                         task.result()
-                if openros_safemode.status()["active"]:
-                    events.reset()
-                    time.sleep(1)
-                    continue
                 events.poll()
                 with transaction() as (_, runtime, now):
                     due = sorted((s["next"], key) for key, s in runtime["jobs"].items()
                                  if s["next"] is not None and s["next"] <= now and key not in pending)
-                for _, key in due[:4 - len(pending)]:
+                for _, key in due[:RUNNING - len(pending)] if spare() >= SPARE else ():
                     pending[key] = pool.submit(run, key, True)
             except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
                 # Only log status, since source and configuration may be sensitive.
@@ -388,4 +465,8 @@ def daemon():
 
 
 if __name__ == "__main__":
-    daemon()
+    running = alone()
+    if running:
+        daemon()
+    # Without an error, so that it is not started once more.
+    print("Another scheduler is running", file=sys.stderr)

@@ -1,0 +1,5 @@
+#!/bin/busybox sh
+# The kernel asks this before it runs the spanning tree protocol on a bridge: bridge-stp <bridge> start
+# With 0 for an answer it leaves the ports to openros_rstpd.py. That is so for a bridge the program has options of.
+[ "$2" = stop ] && exit 0
+read -r index 2>/dev/null <"/sys/class/net/$1/ifindex" && [ -f "/run/openros-rstp/$index" ]

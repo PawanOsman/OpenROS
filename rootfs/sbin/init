@@ -30,10 +30,29 @@ is_mount /tmp || /bin/busybox mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
 emit() { /bin/busybox echo "$@" > /dev/kmsg 2>/dev/null || /bin/busybox echo "$@"; }
 emit "<6>OpenROS: init starting"
 
+# Most services wait for something most of the time. What they hold is kept in memory at about a third of its size.
+if [ -b /dev/zram0 ]; then
+    size=$(/bin/busybox awk '/^MemTotal/ { print ($2 > 4194304 ? 4194304 : $2) }' /proc/meminfo)
+    if echo "${size}K" >/sys/block/zram0/disksize &&
+        /bin/busybox mkswap /dev/zram0 >/dev/null && /usr/sbin/swapon -p 100 /dev/zram0; then
+        echo 0 >/proc/sys/vm/page-cluster
+        # To read a program again from the compressed image takes far longer than to get memory back from here.
+        echo 180 >/proc/sys/vm/swappiness
+        echo 100 >/proc/sys/vm/watermark_scale_factor
+    else
+        emit "<4>OpenROS: memory is not compressed"
+    fi
+fi
+
 /bin/busybox hostname openros 2>/dev/null
 /bin/busybox ip link set lo up 2>/dev/null
 
 is_mount /run || /bin/busybox mount -t tmpfs -o mode=0755 tmpfs /run
+# What bash and the programs of a distribution expect to be there. The kernel does not make these.
+/bin/busybox mkdir -p /run/lock
+for link in "fd fd" "stdin fd/0" "stdout fd/1" "stderr fd/2"; do
+    [ -e "/dev/${link%% *}" ] || /bin/busybox ln -s "/proc/self/${link#* }" "/dev/${link%% *}" 2>/dev/null
+done
 if [ -x /usr/bin/python3 ]; then
     /usr/bin/python3 -B /usr/local/bin/openros_storage.py boot || {
         echo "OpenROS storage failure. No services started. Check the data disk or boot persist=off."
@@ -62,10 +81,7 @@ fi
 emit "OpenROS: starting services: $SERVICES"
 
 for svc in $SERVICES; do
-    script="/etc/openros/services.d/$svc"
-    if [ -x "$script" ]; then
-        "$script" >"/run/openros-$svc.log" 2>&1 &
-    fi
+    /etc/openros/supervise "$svc" &
 done
 
 # Return to authentication on logout, with an independent session per console.
@@ -77,6 +93,21 @@ console_loop() {
 }
 if [ -c /dev/console ]; then console_loop /dev/console & fi
 if [ -c /dev/tty1 ]; then console_loop /dev/tty1 & fi
+
+# The other screens (Alt+F2 to Alt+F8) start a console once somebody is there, so that they take no memory before.
+screen_loop() {
+    while true; do
+        while [ -e "/run/openros-console-off-$1" ]; do /bin/busybox sleep 2; done
+        /bin/busybox setsid /bin/busybox sh -c '
+            echo "$$ 0" >"/run/openros-console-$1"
+            printf "\nOpenROS: press Enter to sign in\n"
+            read -r _ && exec /bin/openros-console "/dev/$1"' openros-console "$1" <"/dev/$1" >"/dev/$1" 2>&1
+        /bin/busybox sleep 1
+    done
+}
+for number in 2 3 4 5 6 7 8; do
+    if [ -c "/dev/tty$number" ]; then screen_loop "tty$number" & fi
+done
 
 # Watch for power requests.
 while true; do

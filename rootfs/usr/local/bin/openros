@@ -51,7 +51,7 @@ def ok(cmd: str) -> bool:
 
 
 def die(msg: str, code: int = 1) -> None:
-    sys.stderr.write(f"failure: {msg}\n")
+    sys.stderr.write(f"failure: {str(msg).removeprefix('failure: ')}\n")
     raise SystemExit(code)
 
 
@@ -158,19 +158,18 @@ def cmd_system(a) -> None:
         else:
             print(note.read_text().strip() if note.exists() else "")
     elif sub == "watchdog":
-        if a.action == "set":
-            print("watchdog: kernel /dev/watchdog is active when the watchdog service is enabled")
-            run("sh", "-c", "echo 1 > /sys/class/watchdog/watchdog0/identity 2>/dev/null || true")
-        else:
-            cp = run("sh", "-c", "cat /sys/class/watchdog/watchdog0/state 2>/dev/null")
-            print("watchdog state:", cp.stdout.strip() or "not present")
+        import openros_peripherals
+        if a.action in ("enable", "disable"):
+            openros_peripherals.change("system/watchdog", "set", {"watchdog-timer": a.action == "enable"})
+        elif a.action != "print":
+            raise ValueError("Expected print, enable or disable")
+        emit_json(openros_peripherals.read("system/watchdog")[0])
     elif sub in ("reboot", "shutdown"):
         request_power(sub)
     elif sub == "storage":
         emit_json(status())
     elif sub == "check-disk":
-        cp = run("sh", "-c", "fsck -n /dev/sr0 2>&1 | head -5")
-        print(cp.stdout)
+        raise ValueError("The router cannot check the disk it runs from. Use /disk check for the others")
     elif sub in ("console", "serial", "keyboard", "resource", "history", "files"):
         _generic_system(a)
     else:
@@ -279,10 +278,11 @@ def _netdevs() -> list[str]:
 def cmd_interface(a) -> None:
     sub = a.sub
     if sub in ("print", None):
+        from openros_interfaces import shown
         from openros_network import load
         links = load()["links"]
         rows = []
-        for ph in sorted(Path("/sys/class/net").glob("*")):
+        for ph in sorted(Path("/sys/class/net") / link["ifname"] for link in shown(json.loads(run("ip", "-j", "link").stdout))):
             n = ph.name
             try:
                 mac = (ph / "address").read_text().strip()
@@ -524,7 +524,8 @@ def cmd_ip(a) -> None:
             for addr in nic.get("addr_info", []):
                 cidr = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
                 rows.append({"interface": nic["ifname"], "address": str(cidr),
-                             "network": str(cidr.network.network_address)})
+                             # The other end of a point-to-point link stands where a network would.
+                             "network": addr.get("address") or str(cidr.network.network_address)})
         if as_json(a):
             emit_json(rows)
         else:
@@ -712,7 +713,7 @@ def cmd_tool(a) -> None:
     elif sub == "bandwidth-test":
         os.execvp("iperf3", ["iperf3", "-c", tgt] + (["-s"] if getattr(a, "server", False) else []))
     elif sub == "torch":
-        os.execvp("iftop", ["iftop", "-i", tgt or "eth0"])
+        os.execvp("iftop", ["iftop", "-i", tgt or "ether1"])
     elif sub == "sniffer":
         os.execvp("tcpdump", ["tcpdump", "-i", tgt or "any", "-c", str(getattr(a, "count", 20))])
     elif sub == "flood-ping":
@@ -765,7 +766,8 @@ def cmd_tool(a) -> None:
     elif sub == "mac-telnet":
         os.execvp("telnet", ["telnet", tgt])
     elif sub == "watchdog":
-        print(run("sh", "-c", "cat /sys/class/watchdog/watchdog0/state 2>/dev/null || echo 'no watchdog'").stdout)
+        import openros_peripherals
+        emit_json(openros_peripherals.read("system/watchdog")[0])
     else:
         print("usage: tool ping|traceroute|bandwidth-test|torch|sniffer|flood-ping|ip-scan|dns-query|fetch|wol|netwatch <target>|...")
 
@@ -851,6 +853,11 @@ def cmd_service(a) -> None:
                 time.sleep(.1)
             else:
                 die("FRR startup incomplete")
+            from openros_mpls import tell
+            try:
+                tell()
+            except (OSError, ValueError) as failure:
+                print("OpenROS could not give FRR its range of labels:", str(failure)[:120], file=sys.stderr)
         if action in ("enable", "disable"):
             c = load_conf()
             c["frr_enabled"] = action == "enable"
@@ -868,10 +875,12 @@ def cmd_service(a) -> None:
             run("pkill", *match)
             time.sleep(.3)
         if action in ("start", "enable", "restart") and run("pgrep", *match).returncode:
-            proc = subprocess.Popen(["/etc/openros/services.d/" + name], start_new_session=True,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["/etc/openros/supervise", name], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(.5)
-            if proc.poll() is not None:
+            if run("pgrep", *match).returncode:
+                # Nothing may start it later behind the back of someone who was told that it failed.
+                run("pkill", "-f", "/etc/openros/supervise " + name + "$")
                 die(f"{name} failed to start")
         return
     if name not in SERVICES:
@@ -906,9 +915,10 @@ def cmd_user(a) -> None:
             return
         cp = run("sh", "-c", "awk -F: '$3>=1000 || $1==\"root\" {print $1, $3, $6, $7}' /etc/passwd")
         print(cp.stdout)
-        cp = run("sh", "-c", "python3 -c \"import json;print('winbox users:', ', '.join(json.load(open('/etc/openros/winbox-users.json'))))\" 2>/dev/null")
-        if cp.stdout.strip():
-            print(cp.stdout.strip())
+        from openros_accounts import records
+        names = [name for name in records() if not name.startswith("@")]
+        if names:
+            print("winbox users:", ", ".join(names))
     elif sub in ("set", "add", "remove"):
         if not a.name or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,30}", a.name):
             die("invalid username")
@@ -1031,8 +1041,20 @@ def _tr069(a):
     emit_json(read("tr069-client"))
 
 
+class Words(argparse.ArgumentParser):
+    def error(self, message):
+        """A menu or command that nothing knows is answered as the console does, with its place in the line."""
+        found = re.match(r"argument (?:menu|sub): invalid choice: '([^']*)'", message)
+        if not found:
+            super().error(message)
+        line = " ".join(sys.argv[1:])
+        at = re.search(rf"(?:^|[ /]){re.escape(found[1])}(?![^ /])", line)
+        place = line.find(found[1], at.start()) if at else 0
+        self.exit(2, f"bad command name {found[1]} (line 1 column {place + 1})\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="openros", description="OpenROS control CLI")
+    p = Words(prog="openros", description="OpenROS control CLI")
     p.add_argument("--json", action="store_true", help="JSON output (RouterOS :as-value style)")
     sub = p.add_subparsers(dest="menu", required=True)
 
@@ -1193,15 +1215,60 @@ def main(argv: list[str] | None = None) -> int:
         raw[0] = "tr069-client"
     from openros_packages import guard as module_guard
     module_guard(raw)
-    with guard(raw):
-        result = dispatch_main(raw)
+    source = None
+    if raw[:1] == ["engine-edit"] and len(raw) == 2:
+        # The edit command of a console line: the editor runs on the terminal this command has.
+        from openros_editor import run
+        return run(raw[1])
+    if raw == ["script-event"]:
+        from openros_scripts import event_worker
+        event_worker()
+        return 0
+    if raw == ["console-words"]:
+        # What the local console asks while a line is typed.
+        from openros_inspect import told
+        print(told(sys.stdin.read(65537)))
+        return 0
+    if raw == ["script-eval", "--stdin"]:
+        source = sys.stdin.read(65537)
+        from openros_engine import EngineError, alone
+        try:
+            single = alone(source)
+        except EngineError:
+            single = False
+        if single:
+            # One command of the command engine, as a console sends it. The engine asks Safe Mode before a
+            # change, and so does every backend the engine calls.
+            from contextlib import nullcontext
+            from openros_engine import VERBS, split
+            from openros_safemode import consistent
+            from openros_scripts import evaluate
+            # A command such as ping lasts as long as the user likes, and nothing else may wait for it.
+            with consistent() if split(source.split())[1] in VERBS else nullcontext():
+                evaluate(source)
+            show_task()
+            return 0
+    from openros_journal import inherited
+    if raw[:1] == ["script-eval"]:
+        # Safe Mode does not wait for the end of a script that lasts.
+        from openros_scripts import held as guard
+    with inherited(), guard(raw):
+        result = dispatch_main(raw, source)
         if not result:
             from openros_sections import remember_native
             remember_native(raw)
-        return result
+    show_task()
+    return result
 
 
-def dispatch_main(raw: list[str]) -> int:
+def show_task():
+    """Open the screen of a task when the line asked for it, now that no lock is held."""
+    tasks = sys.modules.get("openros_tasks")
+    if tasks:
+        tasks.show()
+
+
+def dispatch_main(raw: list[str], source: str | None = None) -> int:
     if raw[:1] in (["interface"], ["mpls"]) and "export" in raw:
         from openros_script_routing import selection
         selected = selection(raw)
@@ -1223,7 +1290,8 @@ def dispatch_main(raw: list[str]) -> int:
         from openros_scripts import evaluate
         if raw[0] == "script-eval":
             if raw[1:2] == ["--stdin"]:
-                source = sys.stdin.read(65537)
+                if source is None:
+                    source = sys.stdin.read(65537)
                 if raw[2:]:
                     from openros_scripts import file_job, import_options
                     _, controls = import_options(["stdin.rsc", *(arg.removeprefix("--") for arg in raw[2:])])
@@ -1347,5 +1415,12 @@ def dispatch_main(raw: list[str]) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted")
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        script = sys.modules.get("openros_script")
+        if script and isinstance(exc, script.ScriptError):
+            # What a script answers is the text of the reference, with nothing in front of it.
+            sys.stderr.write(f"{exc}\n")
+            sys.exit(1)
         die(str(exc))

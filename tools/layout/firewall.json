@@ -1,0 +1,214 @@
+{
+  "ip/firewall/connection": {
+    "style": "brief",
+    "readonly": {"protocol": "raw", "src-address": "raw", "src-port": "num", "dst-address": "raw", "dst-port": "num",
+      "reply-src-address": "raw", "reply-src-port": "num", "reply-dst-address": "raw", "reply-dst-port": "num", "tcp-state": "raw",
+      "icmp-type": "num", "icmp-code": "num", "icmp-id": "num", "gre-key": "num", "connection-mark": "str", "connection-type": "str",
+      "timeout": "time", "orig-packets": "num", "orig-bytes": "num", "orig-fasttrack-packets": "num", "orig-fasttrack-bytes": "num",
+      "repl-packets": "num", "repl-bytes": "num", "repl-fasttrack-packets": "num", "repl-fasttrack-bytes": "num", "orig-rate": "num",
+      "repl-rate": "num", "expected": "bool", "seen-reply": "bool", "assured": "bool", "confirmed": "bool", "dying": "bool",
+      "fasttrack": "bool", "srcnat": "bool", "dstnat": "bool", "hw-offload": "bool", "uses-helper": "bool"},
+    "forms": {"orig-packets": "grouped", "orig-bytes": "grouped", "orig-fasttrack-packets": "grouped", "orig-fasttrack-bytes": "grouped",
+      "repl-packets": "grouped", "repl-bytes": "grouped", "repl-fasttrack-packets": "grouped", "repl-fasttrack-bytes": "grouped",
+      "orig-rate": "rate", "repl-rate": "rate"},
+    "flags": [[2, "E:expected"], [1, "S:seen-reply"], [1, "A:assured"], [1, "C:confirmed"], [1, "D:dying"], [1, "F:fasttrack"],
+      [1, "s:srcnat"], [1, "d:dstnat"], [1, "H:hw-offload"], [1, "h:uses-helper"]],
+    "columns": ["protocol", "src-address", "src-port", "dst-address", "dst-port", "tcp-state", "timeout", "orig-rate", "repl-rate",
+      "orig-packets", "orig-bytes", "repl-packets", "repl-bytes"],
+    "order": ["protocol", "src-address", "src-port", "dst-address", "dst-port", "reply-src-address", "reply-src-port",
+      "reply-dst-address", "reply-dst-port", "tcp-state", "icmp-type", "icmp-code", "icmp-id", "gre-key", "connection-mark",
+      "connection-type", "timeout", "orig-packets", "orig-bytes", "orig-fasttrack-packets", "orig-fasttrack-bytes", "repl-packets",
+      "repl-bytes", "repl-fasttrack-packets", "repl-fasttrack-bytes", "orig-rate", "repl-rate"]
+  },
+  "ipv6/firewall/connection": {
+    "style": "brief",
+    "readonly": {"protocol": "raw", "src-address": "raw", "src-port": "num", "dst-address": "raw", "dst-port": "num",
+      "reply-src-address": "raw", "reply-src-port": "num", "reply-dst-address": "raw", "reply-dst-port": "num", "tcp-state": "raw",
+      "icmp-type": "num", "icmp-code": "num", "icmp-id": "num", "gre-key": "num", "connection-mark": "str", "connection-type": "str",
+      "timeout": "time", "orig-packets": "num", "orig-bytes": "num", "orig-fasttrack-packets": "num", "orig-fasttrack-bytes": "num",
+      "repl-packets": "num", "repl-bytes": "num", "repl-fasttrack-packets": "num", "repl-fasttrack-bytes": "num", "orig-rate": "num",
+      "repl-rate": "num", "expected": "bool", "seen-reply": "bool", "assured": "bool", "confirmed": "bool", "dying": "bool",
+      "fasttrack": "bool", "srcnat": "bool", "dstnat": "bool", "hw-offload": "bool", "uses-helper": "bool"},
+    "forms": {"orig-packets": "grouped", "orig-bytes": "grouped", "orig-fasttrack-packets": "grouped", "orig-fasttrack-bytes": "grouped",
+      "repl-packets": "grouped", "repl-bytes": "grouped", "repl-fasttrack-packets": "grouped", "repl-fasttrack-bytes": "grouped",
+      "orig-rate": "rate", "repl-rate": "rate"},
+    "flags": [[2, "E:expected"], [1, "S:seen-reply"], [1, "A:assured"], [1, "C:confirmed"], [1, "D:dying"], [1, "F:fasttrack"],
+      [1, "s:srcnat"], [1, "d:dstnat"], [1, "H:hw-offload"], [1, "h:uses-helper"]],
+    "columns": ["protocol", "src-address", "src-port", "dst-address", "dst-port", "tcp-state", "timeout", "orig-rate", "repl-rate",
+      "orig-packets", "orig-bytes", "repl-packets", "repl-bytes"],
+    "order": ["protocol", "src-address", "src-port", "dst-address", "dst-port", "reply-src-address", "reply-src-port",
+      "reply-dst-address", "reply-dst-port", "tcp-state", "icmp-type", "icmp-code", "icmp-id", "gre-key", "connection-mark",
+      "connection-type", "timeout", "orig-packets", "orig-bytes", "orig-fasttrack-packets", "orig-fasttrack-bytes", "repl-packets",
+      "repl-bytes", "repl-fasttrack-packets", "repl-fasttrack-bytes", "orig-rate", "repl-rate"]
+  },
+  "ip/firewall/layer7-protocol": {
+    "defaults": {"name": "", "regexp": ""}
+  },
+  "ip/firewall/mangle": {
+    "kinds": {"ingress-priority": "raw", "hotspot": "list",
+      "address-list": "raw", "address-list-timeout": "raw:words", "connection-bytes": "raw", "connection-limit": "raw",
+      "connection-mark": "raw", "connection-nat-state": "raw:words", "connection-rate": "raw",
+      "connection-state": "raw:words", "connection-type": "raw:words", "dscp": "raw", "dst-address": "raw",
+      "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports",
+      "fragment": "bool", "icmp-options": "raw", "in-interface": "raw", "in-interface-list": "raw",
+      "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool", "new-dscp": "raw:words",
+      "new-mss": "raw:words", "new-priority": "raw:words", "new-ttl": "raw:words", "nth": "raw",
+      "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "passthrough": "bool", "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw",
+      "protocol": "raw:words", "psd": "raw", "random": "raw", "routing-mark": "raw", "src-address": "raw",
+      "src-address-list": "raw", "src-address-type": "raw:words", "src-mac-address": "raw", "src-port": "ports",
+      "tcp-flags": "raw:words", "tcp-mss": "raw", "time": "raw", "tos": "raw", "ttl": "raw:words",
+      "new-connection-mark": "raw", "new-packet-mark": "raw", "new-routing-mark": "raw", "realm": "raw"},
+    "explicit": ["disabled"],
+    "defaults": {"passthrough": "true"},
+    "sparse": ["passthrough"]
+  },
+  "ip/firewall/nat": {
+    "kinds": {"ingress-priority": "raw", "hotspot": "list",
+      "address-list": "raw", "address-list-timeout": "raw:words", "connection-bytes": "raw", "connection-limit": "raw",
+      "connection-mark": "raw", "connection-rate": "raw", "connection-type": "raw:words", "dscp": "raw",
+      "dst-address": "raw", "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw",
+      "dst-port": "ports", "fragment": "bool", "icmp-options": "raw", "in-interface": "raw",
+      "in-interface-list": "raw", "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool",
+      "nth": "raw", "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw", "protocol": "raw:words",
+      "psd": "raw", "random": "raw", "randomise-ports": "bool", "routing-mark": "raw", "same-not-by-dst": "bool",
+      "src-address": "raw", "src-address-list": "raw", "src-address-type": "raw:words", "src-mac-address": "raw",
+      "src-port": "ports", "tcp-mss": "raw", "time": "raw", "to-addresses": "raw", "to-ports": "raw", "tos": "raw",
+      "ttl": "raw:words", "realm": "raw"},
+    "explicit": ["disabled"]
+  },
+  "ip/firewall/raw": {
+    "kinds": {"ingress-priority": "raw", "hotspot": "list",
+      "address-list": "raw", "address-list-timeout": "raw:words", "dscp": "raw", "dst-address": "raw",
+      "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports",
+      "fragment": "bool", "icmp-options": "raw", "in-interface": "raw", "in-interface-list": "raw",
+      "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool", "nth": "raw",
+      "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw", "protocol": "raw:words",
+      "psd": "raw", "random": "raw", "src-address": "raw", "src-address-list": "raw",
+      "src-address-type": "raw:words", "src-mac-address": "raw", "src-port": "ports", "tcp-flags": "raw:words",
+      "tcp-mss": "raw", "time": "raw", "tos": "raw", "ttl": "raw:words"},
+    "explicit": ["disabled"]
+  },
+  "ipv6/dhcp-client": {
+    "required": ["interface", "request"]
+  },
+  "ipv6/dhcp-server": {
+    "export": {"always": ["allow-dual-stack-queue"]}
+  },
+  "ipv6/dhcp-server/binding": {
+    "export": {"always": ["allow-dual-stack-queue"]}
+  },
+  "ipv6/firewall/address-list": {
+    "stored": ["creation-time"],
+    "volatile": ["creation-time"],
+    "own-dynamic": true,
+    "kinds": {"timeout": "time"},
+    "reset": {"keep": ["list"]}
+  },
+  "ipv6/firewall/filter": {
+    "kinds": {"ingress-priority": "raw",
+      "address-list": "raw", "address-list-timeout": "raw:words", "connection-bytes": "raw", "connection-limit": "raw",
+      "connection-mark": "raw", "connection-nat-state": "raw:words", "connection-rate": "raw",
+      "connection-state": "raw:words", "connection-type": "raw:words", "dscp": "raw", "dst-address": "raw",
+      "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports",
+      "headers": "raw:words", "hop-limit": "raw:words", "icmp-options": "raw", "in-interface": "raw",
+      "in-interface-list": "raw", "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool",
+      "nth": "raw", "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw", "protocol": "raw:words",
+      "random": "raw", "routing-mark": "raw", "src-address": "raw", "src-address-list": "raw",
+      "src-address-type": "raw:words", "src-mac-address": "raw", "src-port": "ports", "tcp-flags": "raw:words",
+      "tcp-mss": "raw", "time": "raw", "tos": "raw"},
+    "explicit": ["disabled"]
+  },
+  "ipv6/firewall/mangle": {
+    "kinds": {"ingress-priority": "raw",
+      "address-list": "raw", "address-list-timeout": "raw:words", "connection-bytes": "raw", "connection-limit": "raw",
+      "connection-mark": "raw", "connection-nat-state": "raw:words", "connection-rate": "raw",
+      "connection-state": "raw:words", "connection-type": "raw:words", "dscp": "raw", "dst-address": "raw",
+      "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports",
+      "headers": "raw:words", "hop-limit": "raw:words", "icmp-options": "raw", "in-interface": "raw",
+      "in-interface-list": "raw", "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool",
+      "new-dscp": "raw", "new-hop-limit": "raw:words", "new-mss": "raw:words", "new-priority": "raw:words",
+      "nth": "raw", "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "passthrough": "bool", "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw",
+      "protocol": "raw:words", "random": "raw", "routing-mark": "raw", "src-address": "raw",
+      "src-address-list": "raw", "src-address-type": "raw:words", "src-mac-address": "raw", "src-port": "ports",
+      "tcp-flags": "raw:words", "tcp-mss": "raw", "time": "raw", "tos": "raw", "new-connection-mark": "raw",
+      "new-packet-mark": "raw", "new-routing-mark": "raw"},
+    "explicit": ["disabled"],
+    "defaults": {"passthrough": "true"},
+    "sparse": ["passthrough"]
+  },
+  "ipv6/firewall/nat": {
+    "kinds": {"ingress-priority": "raw",
+      "address-list": "raw", "address-list-timeout": "raw:words", "connection-bytes": "raw", "connection-limit": "raw",
+      "connection-mark": "raw", "connection-rate": "raw", "connection-state": "raw:words",
+      "connection-type": "raw:words", "dscp": "raw", "dst-address": "raw", "dst-address-list": "raw",
+      "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports", "headers": "raw:words",
+      "hop-limit": "raw:words", "icmp-options": "raw", "in-interface": "raw", "in-interface-list": "raw",
+      "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool", "nth": "raw",
+      "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw", "protocol": "raw:words",
+      "random": "raw", "routing-mark": "raw", "src-address": "raw", "src-address-list": "raw",
+      "src-address-type": "raw:words", "src-mac-address": "raw", "src-port": "ports", "tcp-flags": "raw:words",
+      "tcp-mss": "raw", "time": "raw", "to-address": "raw", "to-ports": "raw", "tos": "raw"},
+    "explicit": ["disabled"]
+  },
+  "ipv6/firewall/raw": {
+    "kinds": {"ingress-priority": "raw",
+      "address-list": "raw", "address-list-timeout": "raw:words", "dscp": "raw", "dst-address": "raw",
+      "dst-address-list": "raw", "dst-address-type": "raw:words", "dst-limit": "raw", "dst-port": "ports",
+      "headers": "raw:words", "hop-limit": "raw:words", "icmp-options": "raw", "in-interface": "raw",
+      "in-interface-list": "raw", "ipsec-policy": "raw:words", "jump-target": "raw", "limit": "raw", "log": "bool",
+      "nth": "raw", "out-interface": "raw", "out-interface-list": "raw", "packet-mark": "raw", "packet-size": "raw",
+      "per-connection-classifier": "raw:words", "port": "ports", "priority": "raw", "protocol": "raw:words",
+      "random": "raw", "src-address": "raw", "src-address-list": "raw", "src-address-type": "raw:words",
+      "src-mac-address": "raw", "src-port": "ports", "tcp-flags": "raw:words", "tcp-mss": "raw", "time": "raw",
+      "tos": "raw"},
+    "explicit": ["disabled"]
+  },
+  "ipv6/nd": {"ids": {"first": "2"},
+    "defaults": {"advertise-mac-address": "true", "advertise-dns": "no", "disabled": "false", "hop-limit": "unspecified",
+      "managed-address-configuration": "false", "mtu": "unspecified", "other-configuration": "false",
+      "ra-delay": "3s", "ra-interval": "3m20s-10m", "ra-lifetime": "30m", "ra-preference": "medium",
+      "reachable-time": "unspecified", "retransmit-interval": "unspecified"}
+  },
+  "ipv6/pool/used": {
+    "numbered": false,
+    "order": ["pool", "prefix", "owner", "info", "about"],
+    "columns": ["pool", "prefix", "owner", "info"],
+    "readonly": {"owner": "str", "info": "str"}
+  },
+  "queue/interface": {
+    "order": ["interface", "queue", "default-queue", "active-queue"],
+    "name": "interface"
+  },
+  "queue/simple": {
+    "forms": {"limit-at": "speed", "max-limit": "speed", "burst-limit": "speed", "burst-threshold": "speed",
+      "total-limit-at": "speed", "total-max-limit": "speed", "total-burst-limit": "speed",
+      "total-burst-threshold": "speed", "rate": "rate", "total-rate": "rate"},
+    "order": ["name", "target", "dst", "parent", "packet-marks", "priority", "queue", "limit-at", "max-limit", "burst-limit",
+      "burst-threshold", "burst-time", "bucket-size", "total-priority", "total-queue", "total-limit-at",
+      "total-max-limit", "total-burst-limit", "total-burst-threshold", "total-burst-time", "total-bucket-size",
+      "time"]
+  },
+  "queue/tree": {
+    "forms": {"limit-at": "speed", "max-limit": "speed", "burst-limit": "speed", "burst-threshold": "speed"},
+    "order": ["name", "parent", "packet-mark", "limit-at", "queue", "priority", "max-limit", "burst-limit", "burst-threshold",
+      "burst-time", "bucket-size"],
+    "views": {"bytes": {"columns": ["name", "parent", "packet-mark", "bytes"]}, "packets": {"columns": ["name", "parent",
+      "packet-mark", "packets"]}, "rate": {"columns": ["name", "parent", "packet-mark", "rate"]},
+      "stats": {"order": ["name", "parent", "packet-mark", "rate", "packet-rate", "queued-bytes", "queued-packets",
+      "bytes", "packets", "dropped"]}}
+  },
+  "ipv6/address": {
+    "export": {"verbose": "*", "host": ["address"]}
+  },
+  "queue/type": {
+    "unsaid": {"cake-atm": "none", "cake-rtt-scheme": "none", "cake-autorate-ingress": "false"},
+    "forms": {"pcq-rate": "speed", "pcq-burst-rate": "speed", "pcq-burst-threshold": "speed", "pcq-limit": "KiB",
+      "pcq-total-limit": "KiB"}
+  }
+}

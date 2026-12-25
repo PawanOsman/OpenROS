@@ -14,6 +14,7 @@ import sys
 import time
 
 import openros_dude_catalog as catalog
+import openros_dude_monitor as monitor
 import openros_extras as extras
 import openros_packages as packages
 import openros_provider as provider
@@ -26,27 +27,30 @@ CHART, LINE = "dude/charts/chart", "dude/charts/chart-line"
 SOURCE, HISTORY = "dude/charts/data-source", "dude/charts/history"
 SCHEMAS = {
     SETTINGS: ("set", "?enabled !data-directory !status !last-sample !samples !active-alarms"),
-    SERVER: ("set", "?polling-enabled #probe-interval #probe-down-count !history-limit !event-limit"),
+    SERVER: ("set", "?polling-enabled default-snmp-profile #probe-interval #probe-timeout #probe-down-count !history-limit !event-limit"),
     LINKS: ("", "!name !device !type !speed !state !carrier !rx-bytes !tx-bytes !rx-errors !tx-errors !style !thickness"),
-    SERVICES: ("", "!device !probe !status !probe-port !process-count !data-source"),
+    SERVICES: (provider.EDIT, monitor.SERVICE + " !status !probe-port !process-count !data-source " + monitor.SEEN),
     CHART: ("add set remove", "*name !lines !samples"),
     LINE: ("add set remove", "*chart *data-source !unit !last-value !minimum !maximum !average"),
     SOURCE: ("", "!name !type !unit !device !interval !last-value-time !last-value"),
     HISTORY: ("", "!time !chart !data-source !value !unit"),
-    PROBES: (provider.EDIT, "*name *data-source *#threshold condition ?disabled !unit !last-value !status !consecutive"),
-    EVENTS: ("", "!time !name !data-source !status !value !unit !threshold !condition"),
+    PROBES: (provider.EDIT, "*name data-source #threshold condition ?disabled " + monitor.PROBE + " !unit !last-value !status !consecutive"),
+    EVENTS: (provider.EDIT, monitor.ALERT + " !time !data-source !status !value !unit !threshold !condition"),
     **catalog.SCHEMAS,
 }
 SINGLE = {SETTINGS, SERVER}
 HINTS = {
-    SETTINGS: "Opt-in monitoring of this router. Chart and probe definitions survive reboot on a data disk. Samples and events are held in RAM.",
+    SETTINGS: "Opt-in monitoring of this router and of added devices that have a probe. Chart and probe definitions survive reboot on a data disk. Samples and events are held in RAM.",
     SERVER: "Use a sampling interval of 5–3600 seconds and 1–20 consecutive violations before raising an alarm.",
     CHART: "Group local data sources into named charts. Remove chart lines before deleting a chart.",
     LINE: "Choose a chart name and one of the measured data source names. Statistics cover the latest 60 samples.",
-    PROBES: "Use above or below. For a required service, use service-sshd or another service source with below and threshold 1.",
-    EVENTS: "Latest 128 local alarm and recovery events. No messages leave the router.",
+    PROBES: "Type local watches a data source of this router: use above or below, or for a required service service-sshd with below "
+            "and threshold 1. The other types test a device: icmp, tcp and udp with send and receive, dns, snmp, random, or logic over other probes.",
+    EVENTS: "Definitions of type log, syslog, email or group, followed by the latest 128 alarm and recovery events. Use them on services "
+            "and devices. Email goes to the recipient set under Tools E-mail. Texts accept [Device.Name], [Device.Address], [Probe.Name], "
+            "[Service.Status] and [Service.ProblemDescription].",
     HISTORY: "Timestamped chart points since startup. Missing readings and counter resets produce gaps.",
-    SERVICES: "Local process counts and listening ports. No connections or service requests.",
+    SERVICES: "Add a device and a probe to test it while the Dude is enabled. The other rows are processes of this router with their ports.",
     SOURCE: "Traffic aggregates non-loopback interfaces. A packet crossing several interfaces can be counted more than once.",
     **catalog.HINTS,
 }
@@ -58,10 +62,14 @@ UNITS = {"cpu-load": "%", "memory-used": "%", "disk-used": "%", "free-memory": "
          "temperature": "C", **{"service-" + name: "processes" for name in SERVERS}}
 DEFAULTS = {SETTINGS: {"enabled": False},
             SERVER: {"polling-enabled": True, "probe-interval": 30, "probe-down-count": 3},
-            CHART: {}, LINE: {}, PROBES: {"condition": "above", "disabled": False}, **catalog.DEFAULTS}
+            CHART: {}, LINE: {}, PROBES: {"condition": "above", "disabled": False}, SERVICES: {"disabled": False}, EVENTS: {},
+            **catalog.DEFAULTS}
 INITIAL = {CHART: [{"name": "System"}, {"name": "Traffic"}],
            LINE: [{"chart": "System", "data-source": key} for key in ("cpu-load", "memory-used", "disk-used")]
-                 + [{"chart": "Traffic", "data-source": key} for key in ("rx-rate", "tx-rate")]}
+                 + [{"chart": "Traffic", "data-source": key} for key in ("rx-rate", "tx-rate")],
+           PROBES: [{"name": "ping", "type": "icmp"}]
+                   + [{"name": name, "type": "tcp", "port": port, "connect-only": True} for name, port in (
+                       ("ftp", 21), ("ssh", 22), ("telnet", 23), ("smtp", 25), ("http", 80), ("https", 443), ("winbox", 8291))]}
 RAM = Path("/run/openros-dude.json")
 SAMPLES, MAX_EVENTS = 60, 128
 
@@ -72,8 +80,8 @@ def _validate(tables):
     server = tables[SERVER][0]
     if not 5 <= server["probe-interval"] <= 3600 or not 1 <= server["probe-down-count"] <= 20:
         raise ValueError("Invalid sampling interval or probe count")
-    if len(tables[PROBES]) > 32 or len(tables[CHART]) > 8 or len(tables[LINE]) > 16:
-        raise ValueError("Use at most 32 probes, 8 charts and 16 lines")
+    if len(tables[PROBES]) > 64 or len(tables[CHART]) > 8 or len(tables[LINE]) > 16:
+        raise ValueError("Use at most 64 probes, 8 charts and 16 lines")
     charts = {row["name"] for row in tables[CHART]}
     selected = set()
     for row in tables[LINE]:
@@ -81,8 +89,13 @@ def _validate(tables):
         if key in selected or key[0] not in charts or key[1] not in units:
             raise ValueError("Select an existing chart and a distinct local source for each line")
         selected.add(key)
+    monitor.validate(tables)
     for row in tables[PROBES]:
-        if row["data-source"] not in units or row["condition"] not in ("above", "below"):
+        if row.get("type", "local") != "local":
+            continue
+        if "threshold" not in row:
+            raise ValueError("Choose a local data source and a threshold, or another type of probe")
+        if row.get("data-source") not in units or row["condition"] not in ("above", "below"):
             raise ValueError("Choose a local data source with condition above or below")
         if units[row["data-source"]] == "%" and row["threshold"] > 100:
             raise ValueError("Percentage thresholds cannot exceed 100")
@@ -95,11 +108,32 @@ class DudeDatabase(provider.Database):
         tables = data.get("tables") if isinstance(data, dict) else None
         if isinstance(tables, dict) and tables.keys() == {SETTINGS, SERVER, CHART, LINE, PROBES}:
             tables.update({name: [] for name in catalog.DEFAULTS})
+        if isinstance(tables, dict):
+            for name in (SERVICES, EVENTS):
+                tables.setdefault(name, [])
         super().validate_settings(data)
 
 
-DB = DudeDatabase("dude", SCHEMAS, DEFAULTS, SINGLE, _validate, initial=INITIAL)
+SECRET_FIELDS = catalog.mibs.SECRET_FIELDS
+DB = DudeDatabase("dude", SCHEMAS, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS, initial=INITIAL)
 validate_settings = DB.validate_settings
+
+
+def dump():
+    """Every table of the Dude as one file. It has the passwords of devices, so it is for a private file."""
+    with provider.locked("dude"):
+        return (json.dumps({"schema": 1, "tables": DB.load()}, sort_keys=True) + "\n").encode()
+
+
+def restore(raw):
+    """Take the tables of such a file in place of those there are."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise ValueError("This file is no export of the Dude") from None
+    DB.validate_settings(data)
+    with provider.locked("dude"):
+        storage._write(DB.path, (json.dumps(data, sort_keys=True) + "\n").encode())
 
 
 def _runtime():
@@ -135,7 +169,7 @@ def _service_rows():
 
 def _links():
     for dev in sorted(Path("/sys/class/net").glob("*")):
-        if dev.name == "lo":
+        if dev.name == "lo" or not dev.is_dir():
             continue
         fields = {}
         for key in ("rx-bytes", "tx-bytes", "rx-errors", "tx-errors"):
@@ -204,7 +238,7 @@ def _sample(tables, ram):
     units = catalog.units(tables, UNITS)
     updated = {}
     for row in tables[PROBES]:
-        if row["disabled"]:
+        if row["disabled"] or row.get("type", "local") != "local":
             continue
         key, source = row[".id"], row["data-source"]
         previous = ram["probes"].get(key, {})
@@ -257,6 +291,7 @@ def _apply(tables, previous=None):
     if _enabled(tables):
         provider.worker(__file__, "dude")
         catalog.mibs.schedule(tables)
+    monitor.start(tables)
 
 
 def change(path, verb, attrs):
@@ -264,7 +299,10 @@ def change(path, verb, attrs):
     if path == catalog.mibs.PROFILES and verb == "refresh":
         with provider.locked("dude"):
             return catalog.mibs.refresh(DB.load(), attrs)
+    if verb == "move":
+        return _move(path, attrs)
     def linked(tables,previous,row):
+        monitor.tidy(path, row, DEFAULTS[path])
         if verb!="set" or not attrs.get("name"):
             return
         old = next((r.get("name") for r in previous[path] if r[".id"]==row[".id"]),None)
@@ -283,14 +321,36 @@ def change(path, verb, attrs):
                 if source==old:
                     function["code"] = f"{op}({name},{width})"
         refs = {catalog.MAPS:((catalog.ELEMENTS,"network-map"),(catalog.PASSIVE,"network-map")),
-                catalog.GROUPS:((catalog.TOOLS,"device"),), DEVICE:((catalog.TOOLS,"device"),(catalog.ELEMENTS,"device")),
-                catalog.mibs.PROFILES:((catalog.LINKS,"snmp-profile"),), catalog.TYPES:((DEVICE,"type"),),
-                CHART:((LINE,"chart"),),catalog.FUNCTIONS:((LINE,"data-source"),(PROBES,"data-source"))}
+                catalog.GROUPS:((catalog.TOOLS,"device"),), DEVICE:((catalog.TOOLS,"device"),(catalog.ELEMENTS,"device"),(SERVICES,"device")),
+                catalog.mibs.PROFILES:((catalog.LINKS,"snmp-profile"),(PROBES,"snmp-profile"),(DEVICE,"snmp-profile"),(SERVER,"default-snmp-profile")), catalog.TYPES:((DEVICE,"type"),),
+                PROBES:((SERVICES,"probe"),), CHART:((LINE,"chart"),),catalog.FUNCTIONS:((LINE,"data-source"),(PROBES,"data-source"))}
         for target,field in refs.get(path,()):
             for item in tables[target]:
                 if item.get(field)==old:
                     item[field] = name
+        lists = {EVENTS:((SERVICES,"notifications"),(DEVICE,"notifications"),(EVENTS,"members")),DEVICE:((DEVICE,"parents"),),
+                 PROBES:((PROBES,"probes"),)}
+        for target,field in lists.get(path,()):
+            for item in tables[target]:
+                if item.get(field):
+                    item[field] = ",".join(name if member==old else member for member in catalog._list(item[field]))
     return DB.change(path, verb, attrs, apply=_apply,linked=linked)
+
+
+def _move(path, attrs):
+    """Put one row of an ordered table before another, or at the end."""
+    with provider.locked("dude"):
+        tables = DB.load()
+        rows = tables[path]
+        row = next((r for r in rows if r[".id"] == attrs[".id"]), None)
+        target = next((r for r in rows if r[".id"] == attrs["destination"]), None)
+        if row is None or target is None and attrs["destination"] != "end":
+            raise ValueError("No such entry")
+        if row is not target:
+            rows.remove(row)
+            rows.insert(rows.index(target) if target else len(rows), row)
+        storage._write(DB.path, (json.dumps({"schema": 1, "tables": tables}, sort_keys=True) + "\n").encode())
+    return {".id": row[".id"]}
 
 
 def boot():
@@ -322,11 +382,11 @@ def read(path):
     packages.require("dude")
     if path not in SCHEMAS:
         raise ValueError("Unknown monitoring view")
-    if path == SERVICES:
-        return list(_service_rows())
     with provider.locked("dude"):
         tables = DB.load()
         ram = _runtime()
+    if path == SERVICES:
+        return [*monitor.services(tables, _enabled(tables)), *_service_rows()]
     server = tables[SERVER][0]
     interval = server["probe-interval"]
     frames = catalog.enrich(tables, ram["history"])
@@ -339,6 +399,8 @@ def read(path):
               "stale" if age > interval * 2 + 5 else "sampling")
     probes = {}
     for row in tables[PROBES]:
+        if row.get("type", "local") != "local":
+            continue
         saved = ram["probes"].get(row[".id"], {})
         if saved.get("signature") == _signature(row, server, tables) and not row["disabled"]:
             probes[row[".id"]] = saved
@@ -376,12 +438,21 @@ def read(path):
                 for key, unit in units.items()]
     if path == LINKS or path in catalog.SCHEMAS:
         health = "alarm" if alarms and status == "sampling" else status
-        return catalog.inventory(path, tables, _links, health, alarms, ram)
+        rows = catalog.inventory(path, tables, _links, health, alarms, ram)
+        if path == DEVICE:
+            states = monitor.device_states(tables, _enabled(tables))
+            for row in rows:
+                row["monitoring"] = states.get(row["name"] if not row["dynamic"] else "local", "unknown")
+        return rows
     if path == EVENTS:
-        return list(reversed(ram["events"]))
+        return [*tables[path], *sorted([*ram["events"], *monitor.events()], key=lambda row: row["time"], reverse=True)[:MAX_EVENTS]]
     if path == PROBES:
         rows = []
         for row in tables[path]:
+            if row.get("type", "local") != "local":
+                used = sum(service["probe"] == row["name"] for service in tables[SERVICES])
+                rows.append({**row, "status": "disabled" if row["disabled"] else f"{used} service{'s' * (used != 1)}"})
+                continue
             source = row["data-source"]
             probe = probes.get(row[".id"], {})
             health = "disabled" if row["disabled"] else status

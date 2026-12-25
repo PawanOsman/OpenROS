@@ -98,7 +98,10 @@ def _snapshot(row, folder, remaining, slots):
     source = BASE / row["path"]
     volume = Path("/rw").stat().st_dev
     for parent in (Path("/rw"), BASE, source):
-        entry = parent.lstat()
+        try:
+            entry = parent.lstat()
+        except FileNotFoundError:
+            raise ValueError(f"There is no folder {parent}") from None
         if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid or entry.st_mode & 0o022
                 or entry.st_dev != volume or os.path.ismount(parent) and parent != Path("/rw")):
             raise ValueError("Use a dedicated root-owned media directory on the trusted volume")
@@ -176,7 +179,7 @@ add rule inet openros_media rx tcp dport {port} drop
 add rule inet openros_media rx iifname "{dev}" ip saddr {prefix} ip daddr {{ {ip}, 239.255.255.250 }} udp dport 1900 accept
 add rule inet openros_media rx udp dport 1900 drop
 add rule inet openros_media tx meta skuid {uid} oifname "{dev}" ip daddr {prefix} tcp sport {port} ct state established accept
-add rule inet openros_media tx meta skuid {uid} oifname "{dev}" ip daddr {prefix} udp accept
+add rule inet openros_media tx meta skuid {uid} oifname "{dev}" ip daddr {prefix} meta l4proto udp accept
 add rule inet openros_media tx meta skuid {uid} oifname "{dev}" ip daddr 239.255.255.250 udp dport 1900 accept
 add rule inet openros_media tx meta skuid {uid} drop
 """)
@@ -373,8 +376,6 @@ def read(path):
 
 
 def change(path, verb, attrs):
-    if path == MEDIA and verb == "add" and attrs.get("disabled", True) is not True:
-        raise ValueError("Create disabled, then enable a publication separately")
     with provider.locked("network"):
         if path==MEDIA and verb=="refresh":
             with provider.locked(DB.name):

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Local storage telemetry. No changes to block devices, arrays or mounts.
+"""Local storage: telemetry here, volumes and formatting in openros_system_disks.
 
 SMART reads require an explicit refresh or an opt-in polling configuration.
 The accounting reset and health snapshots live only under /run.
@@ -17,11 +17,13 @@ import stat
 import subprocess
 import sys
 import syslog
+import threading
 import time
 
 import openros_extras as linux
 import openros_files as files
 import openros_provider as provider
+import openros_system_disks as volumes
 from openros_network import atomic, number
 
 DISK, SETTINGS, SMART = "disk", "disk/settings", "disk/smart-info"
@@ -41,9 +43,13 @@ HEALTH = ("!health !last-seen !temperature !power-cycles !power-on-time !critica
           "!critical-temperature-time !reallocated-sectors !pending-sectors !uncorrectable-sectors !alarm")
 IO = " ".join("!" + key for key in COUNTERS) + " !io-ops !read-rate !write-rate !read-ops-per-second !write-ops-per-second"
 SCHEMAS = {
-    DISK: ("reset-counters", "!name !slot !type !state !model !serial !fw-version !size !read-only !removable "
-           "!sector-size !partitions !mount-point !fs !rotational !physical-sector-size !io-errors !monitored " + HEALTH + " " + IO),
-    SETTINGS: ("set", "?enabled devices #interval #temperature-threshold #wear-threshold !status !last-poll"),
+    DISK: ("add set remove enable disable reset-counters " + volumes.ACTIONS,
+           "!name " + volumes.EDITABLE + " !default-slot !state !model !serial !fw-version !size !free !use !label !uuid !fs "
+           "!mount-point !read-only !removable !sector-size !partitions !partition-number !rotational !physical-sector-size "
+           "!io-errors !monitored !block-device !partition !mounted !empty !swap-enabled !guid-partition-table !raid-member "
+           "!raid-uuid !raid-member-state !encrypted "
+           + HEALTH + " " + IO),
+    SETTINGS: ("set", "default-mount-point-template ?enabled devices #interval #temperature-threshold #wear-threshold !status !last-poll"),
     SMART: ("refresh", "!slot !type !model !fw-version !status !monitored !smart-enabled !attributes !~output " + HEALTH),
     PART: ("", "!name !slot !parent !partition-number !partition-offset !partition-size !read-only !mount-point !fs"),
     RAID: ("", linux.SCHEMAS[RAID][1] + " !metadata-version !layout !sync-speed !mismatch-count !component-size "
@@ -58,8 +64,11 @@ SCHEMAS = {
     SUBVOL: ("", linux.SCHEMAS[SUBVOL][1] + " !path !fullname !top-level"),
 }
 HINTS = {
-    DISK: "Kernel block accounting. Rates use bytes per second and times use milliseconds. "
-          "Reset Counters starts a new OpenROS baseline for that drive without touching hardware counters.",
+    DISK: "Disks, partitions and volumes. Add a tmpfs, RAM disk, file, NFS, SMB or SSH share, an iSCSI or NVMe disk of a server, "
+          "a RAID array, an encrypted disk or a partition. A volume is mounted in the "
+          "files directory without devices, set-user-id files or programs. A disk stays untouched until it is set up here. "
+          "Everybody who reaches the port of an export can read and write that disk. "
+          "Rates use bytes per second and times use milliseconds.",
     SETTINGS: "Choose up to eight comma-separated local drive slots or MD arrays. Monitoring starts disabled. "
               "Interval is 60–86400 seconds. Warnings on health transitions go to the system log.",
     SMART: "Refresh a selected local drive to request health, identity and attributes. Listing reads cached data. "
@@ -73,7 +82,8 @@ HINTS = {
     DEVICES: "Btrfs device membership and accumulated error counters. Blank counters are unavailable.",
     SUBVOL: "Currently mounted Btrfs subvolumes, including the root path and subvolume number.",
 }
-DEFAULTS = {SETTINGS: {"enabled": False, "devices": "", "interval": 600, "temperature-threshold": 65,
+DEFAULTS = {DISK: volumes.DEFAULTS,
+            SETTINGS: {"default-mount-point-template": "[slot]", "enabled": False, "devices": "", "interval": 600, "temperature-threshold": 65,
                        "wear-threshold": 95}}
 SLOT = re.compile(r"(?:sd[a-z]{1,4}|nvme[0-9]{1,5}n[0-9]{1,6}|md[0-9]{1,6})")
 _text, _num = linux._text, linux._integer_attr
@@ -84,7 +94,9 @@ def _selected(row):
 
 
 def _validate(tables):
+    volumes.check(tables[DISK])
     row = tables[SETTINGS][0]
+    volumes._place(row["default-mount-point-template"], {})
     number(row["interval"], 60, 86400)
     number(row["temperature-threshold"], 20, 110)
     number(row["wear-threshold"], 1, 100)
@@ -94,7 +106,19 @@ def _validate(tables):
         raise ValueError("Choose one to eight unique sd, local nvme namespace or md slots")
 
 
-DB = provider.Database("disks", SCHEMAS, DEFAULTS, SINGLE, _validate)
+class Database(provider.Database):
+    def validate_settings(self, data):
+        # Settings that were saved before the menu had volumes lack that table and the mount point.
+        if isinstance(data, dict) and isinstance(data.get("tables"), dict) and data["tables"].keys() == {SETTINGS}:
+            data["tables"][DISK] = []
+            for row in data["tables"][SETTINGS] if isinstance(data["tables"][SETTINGS], list) else ():
+                if isinstance(row, dict):
+                    row.setdefault("default-mount-point-template", DEFAULTS[SETTINGS]["default-mount-point-template"])
+        super().validate_settings(data)
+
+
+SECRET_FIELDS = {DISK: volumes.PRIVATE}
+DB = Database("disks", {**SCHEMAS, DISK: volumes.STORED}, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS)
 validate_settings = DB.validate_settings
 
 
@@ -129,7 +153,9 @@ def _statistics(rows):
         previous, baseline, samples = _cached("stats"), _cached("baseline"), {}
         now = time.monotonic()
         for row in rows:
-            dev = BLOCK / row["name"]
+            if not row["_device"]:
+                continue
+            dev = BLOCK / row["_device"]
             key = _identity(dev)
             raw = _block_stats(dev)
             samples[key] = {"time": now, "values": raw}
@@ -397,9 +423,32 @@ def _refresh(slot, settings, background=False):
         return row
 
 
+def table():
+    """The rows of the Disks menu, with the device and the kind of each one for the operations."""
+    settings = DB.read(SETTINGS)[0]
+    monitored = _selected(settings) if settings["enabled"] else []
+    rows = files._disks()
+    for row in rows:
+        slot = row["slot"]
+        dev = BLOCK / slot
+        row.update({"state": _text(dev / "device/state") or _text(dev / "md/array_state") or "present",
+                    "fw-version": _text(dev / "device/rev") or _text(dev / "device/firmware_rev"),
+                    "monitored": slot in monitored, "physical-sector-size": _num(dev / "queue/physical_block_size"),
+                    "io-errors": _num(dev / "device/ioerr_cnt"),
+                    "rotational": {"0": False, "1": True}.get(_text(dev / "queue/rotational"), "")})
+        row.update({k: v for k, v in _health(slot).items() if "!" + k in HEALTH.split()})
+    rows = volumes.rows(rows)
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _statistics(rows)
+    return rows
+
+
 def read(path):
     if path not in SCHEMAS:
         raise ValueError("Unknown disk menu")
+    if path == DISK:
+        shown = {".id", *(field.lstrip("!?#") for field in SCHEMAS[DISK][1].split())}
+        return [{key: value for key, value in row.items() if key in shown} for row in table()]
     if path == PART:
         return _partitions()
     if path in (BTRFS, DEVICES):
@@ -426,24 +475,9 @@ def read(path):
         settings["status"] = ("polling" if fresh else "waiting") if settings["enabled"] else "disabled"
         settings["last-poll"] = sample.get("when", "")
         return [settings]
-    rows = files._disks()
-    if path == SMART:
-        return [_report({".id": r[".id"], "slot": r["slot"], "model": r["model"], "type": r["type"],
-                         "monitored": r["slot"] in monitored, "status": "not sampled", **_health(r["slot"])})
-                for r in rows if _local(r["slot"]) or r["slot"] in monitored]
-    mounts = _mounts()
-    for row in rows:
-        slot = row["slot"]
-        dev = BLOCK / slot
-        row.update(_mount_info(mounts, slot))
-        row.update({"state": _text(dev / "device/state") or _text(dev / "md/array_state") or "present",
-                    "fw-version": _text(dev / "device/rev") or _text(dev / "device/firmware_rev"),
-                    "monitored": slot in monitored, "physical-sector-size": _num(dev / "queue/physical_block_size"),
-                    "io-errors": _num(dev / "device/ioerr_cnt"),
-                    "rotational": {"0": False, "1": True}.get(_text(dev / "queue/rotational"), "")})
-        row.update({k: v for k, v in _health(slot).items() if "!" + k in HEALTH.split()})
-    _statistics(rows)
-    return rows
+    return [_report({".id": r[".id"], "slot": r["slot"], "model": r["model"], "type": r["type"],
+                     "monitored": r["slot"] in monitored, "status": "not sampled", **_health(r["slot"])})
+            for r in files._disks() if _local(r["slot"]) or r["slot"] in monitored]
 
 
 def change(path, verb, attrs):
@@ -458,16 +492,24 @@ def change(path, verb, attrs):
         result = DB.change(path, verb, attrs, apply=prepare)
         boot()
         return result
-    row = next((r for r in files._disks() if r[".id"] == attrs.get(".id")), None)
-    if not row or set(attrs) != {".id"}:
+    if path == DISK and verb != "reset-counters":
+        rows = table()
+        if verb not in volumes.ACTIONS.split():
+            return volumes.change(verb, attrs, rows)
+        row = next((r for r in rows if r[".id"] == attrs.get(".id")), None)
+        if attrs.keys() - {".id"} or row is None and verb != "scan":
+            raise ValueError("Select one disk")
+        return volumes.action(verb, row)
+    row = next((r for r in table() if r[".id"] == attrs.get(".id")), None)
+    if not row or set(attrs) != {".id"} or not row["_device"]:
         raise ValueError("Select one local disk")
-    slot = row["slot"]
+    slot = row["_device"]
     if path == SMART:
         if not _local(slot):
-            raise ValueError("Unsupported local device")
+            raise ValueError("This disk has no health data")
         return _report({".id": row[".id"], "slot": slot, **_refresh(slot, DB.read(SETTINGS)[0])})
+    present = {_identity(BLOCK / r["_device"]) for r in table() if r["_device"]}
     with provider.locked("disk-statistics"):
-        present = {_identity(BLOCK / r["slot"]) for r in files._disks()}
         baseline = {k: v for k, v in _cached("baseline").items() if k in present}
         dev = BLOCK / slot
         baseline[_identity(dev)] = _block_stats(dev)
@@ -476,16 +518,30 @@ def change(path, verb, attrs):
 
 
 def boot():
-    if DB.path.is_file() and DB.read(SETTINGS)[0]["enabled"]:
+    if DB.path.is_file() and (DB.read(SETTINGS)[0]["enabled"] or volumes.stored()):
         RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
         provider.worker(__file__, "disks")
 
 
+def _volumes():
+    # Disks that are plugged in later and servers that come back get their volumes.
+    while True:
+        try:
+            volumes.settle()
+        except (OSError, ValueError) as exc:
+            syslog.syslog(syslog.LOG_WARNING, "OpenROS volumes: " + type(exc).__name__)
+        time.sleep(10)
+
+
 def _worker():
+    threading.Thread(target=_volumes, daemon=True).start()
     while True:
         settings = DB.read(SETTINGS)[0]
         if not settings["enabled"]:
-            return
+            if not volumes.stored():
+                return
+            time.sleep(5)
+            continue
         for slot in _selected(settings):
             if DB.read(SETTINGS)[0] != settings:
                 break

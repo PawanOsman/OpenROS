@@ -23,11 +23,14 @@ NODES = "dude/mibs/mib-node"
 MODULES = "dude/mibs/mib-module"
 PROFILES = "dude/snmp-profiles"
 LAST = Path("/run/openros-dude-snmp.json")
+DEVICE_FIELDS = {"port", "community", "security", "auth-method", "auth-password", "crypt-method", "crypt-password"}
+SECRET_FIELDS = {PROFILES: {"auth-password", "crypt-password"}}
 SCHEMAS = {
     NODES: ("", "!name !parent !number !modules !type !access !status !description !hint !unit !default-value "
             "!indexes !augments !varbinds !ranges !enums !oid !syntax"),
     MODULES: ("", "!name !imports !missing-imports !nodes !file !resolved !unresolved !omitted-nodes !conventions"),
-    PROFILES: ("add set remove refresh", "*name *identity-id version #tries #try-timeout #poll-interval interface !status !uptime-ticks !time "
+    PROFILES: ("add set remove refresh", "*name identity-id version #tries #try-timeout #poll-interval interface #port community "
+                                         "security auth-method auth-password crypt-method crypt-password !status !uptime-ticks !time "
                                          "!in-octets !out-octets !in-errors !out-errors !in-rate !out-rate "
                                          "!if-index !if-type !if-speed !if-oper-status !if-admin-status !if-mtu !elapsed-ms"),
 }
@@ -35,7 +38,7 @@ DEFAULTS = {PROFILES: {"version": "2c", "tries": 1, "try-timeout": 1}}
 HINTS = {
     NODES: "Object definitions in installed MIB text. Numeric OIDs require a resolvable local parent or unambiguous import. Unknown values remain blank.",
     MODULES: "Installed text modules and their import dependencies. No downloading or compiling external modules.",
-    PROFILES: "Use a local SNMP Community ID and version 2c or 3. Poll interval is in seconds (30–3600, 0 for manual). Refresh checks managed loopback SNMP "
+    PROFILES: "Enter a community for the SNMP probes of devices, or an SNMP Community ID to check this router. Version 1, 2c or 3. Poll interval is in seconds (30–3600, 0 for manual). Refresh checks managed loopback SNMP "
               "uptime and optional local interface status, type, MTU and bit rate. Results become stale in five minutes.",
 }
 DECLARATION = re.compile(
@@ -262,12 +265,40 @@ def validate(tables):
             raise ValueError("Choose manual refresh or a polling period between 30 and 3600 seconds")
         if profile.get("interface") and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._:-]{0,14}", profile["interface"]):
             raise ValueError("Choose a simple local interface name")
+        if "identity-id" not in profile:
+            _device_profile(profile)
+            continue
+        if profile.keys() & DEVICE_FIELDS:
+            raise ValueError("Use an SNMP identity of this router or credentials for other devices, not both")
         if (profile["version"] not in ("2c", "3") or not re.fullmatch(r"\*[0-9A-F]{8}", profile["identity-id"])
                 or not 1 <= profile["tries"] <= 2 or not 1 <= profile["try-timeout"] <= 2):
             raise ValueError("Use an SNMP identity record ID, version 2c or 3, 1–2 tries and a 1–2 second timeout")
 
 
+def _device_profile(profile):
+    """How the SNMP probes of the Dude reach a device."""
+    if profile.get("poll-interval") or profile.get("interface"):
+        raise ValueError("Polling and an interface need an SNMP identity of this router")
+    if (profile["version"] not in ("1", "2c", "3") or not 1 <= profile["tries"] <= 10 or not 1 <= profile["try-timeout"] <= 10
+            or not 1 <= profile.get("port", 161) <= 65535):
+        raise ValueError("Use version 1, 2c or 3, 1–10 tries, a timeout of 1–10 seconds and a port")
+    for key in ("community", "auth-password", "crypt-password"):
+        value = profile.get(key, "")
+        if value and not re.fullmatch(r"[!#-\[\]-~]{1,64}", value):
+            raise ValueError("Use up to 64 printable characters without spaces, quotes or backslashes for " + key)
+    security = profile.get("security", "none")
+    if (security not in ("none", "authorize", "private") or profile.get("auth-method", "sha1") not in ("md5", "sha1")
+            or profile.get("crypt-method", "aes") not in ("des", "aes")):
+        raise ValueError("Choose security none, authorize or private with md5 or sha1, and des or aes")
+    if profile["version"] == "3":
+        needed = {"none": (), "authorize": ("auth-password",), "private": ("auth-password", "crypt-password")}[security]
+        if not profile.get("community") or any(len(profile.get(key, "")) < 8 for key in needed):
+            raise ValueError("Version 3 needs a user name as community and passwords of at least 8 characters")
+
+
 def _poll(profile):
+    if "identity-id" not in profile:
+        raise ValueError("This profile is for the SNMP probes of devices. Add a service with such a probe to use it")
     fields = {"uptime-ticks": ".1.3.6.1.2.1.1.3.0"}
     name = profile.get("interface")
     if name:
@@ -408,7 +439,8 @@ def read(path, tables):
         rows = []
         for row in tables[path]:
             sample = saved.get(row[".id"], {})
-            result = dict(sample["result"]) if sample.get("profile") == row else {"status": "pending"}
+            result = dict(sample["result"]) if sample.get("profile") == row else {
+                "status": "pending" if "identity-id" in row else "for devices"}
             if result["status"] == "ok":
                 age = (datetime.now(timezone.utc) - datetime.fromisoformat(result["time"])).total_seconds()
                 if not 0 <= age <= max(300,2*row.get("poll-interval",0)):

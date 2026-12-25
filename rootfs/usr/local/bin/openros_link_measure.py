@@ -1,7 +1,7 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Small paired-link samples, restricted to the FigMan mutual TLS channel."""
+"""Small paired-link samples over the FigMan mutual TLS channel, and the settings of the iperf3 server."""
 import ipaddress as ip
 import json
 from pathlib import Path
@@ -12,24 +12,33 @@ import time
 import openros_figman as fig
 import openros_provider as provider
 import openros_storage as storage
+import openros_tools_speed as speed
 
 SERVER = "tool/bandwidth-server"
 SESSION = SERVER + "/session"
 BAND, PING, SPEED = "tool/bandwidth-test", "tool/ping-speed", "tool/speed-test"
 SINGLE = {SERVER, BAND, PING, SPEED}
 SCHEMAS = {
-    SERVER: ("set", "?enabled peer-id ipv4-allowed-networks !authenticate !max-sessions !status"),
-    SESSION: ("", "!address !port !protocol !direction !user !bytes !tx-bytes !rx-bytes !time !duration !status"),
+    SERVER: ("set", "?enabled peer-id ipv4-allowed-networks ipv6-allowed-networks !authenticate #max-sessions #port !status"),
+    SESSION: ("remove", "!address !port !protocol !direction !user !bytes !tx-bytes !rx-bytes !time !duration !status "
+              "!connections !packet-size !lost-packets !tx-current !tx-10-second-average !tx-total-average "
+              "!rx-current !rx-10-second-average !rx-total-average"),
     BAND: ("set", "connection direction !tx-rx-current !tx-rx-10s-average !tx-rx-total-average !bytes !tx-bytes !rx-bytes !duration !local-cpu-load !status !time"),
     PING: ("set", "connection #count !current !average !minimum !maximum !duration !status !time"),
     SPEED: ("set", "connection #count !ping-min-avg-max !jitter-min-avg-max !tcp-download !tcp-upload !tx-bytes !rx-bytes !duration !status !time"),
 }
 HINTS = {
-    SERVER: "One pinned FigMan peer and up to eight comma-separated private IPv4 /32 sources. One session at a time. One transfer per direction per minute.",
-    SESSION: "Authenticated sessions for the current peer, including individual round trips and interrupted transfers. Records expire after one minute.",
-    BAND: "Transmit, receive or both. One 64 KiB TLS transfer per direction. Rates include setup. Averages use up to 16 recent transfers per peer and direction in the last hour.",
-    PING: "Set an outgoing FigMan connection for one to three HTTPS round trips. Times include TLS setup and server processing.",
-    SPEED: "Set an outgoing FigMan connection to measure TLS round trip, variation and 64 KiB transfers. These are short application samples, not link capacity.",
+    SERVER: "Without a peer-id, an iperf3 server for the named networks, on one TCP and UDP port per session from 5201 on. "
+            "Up to 1000 sessions. Four servers wait, and more start as tests begin while 64 MiB of memory are free. "
+            "With a peer-id, one pinned FigMan peer and up to eight comma-separated private IPv4 /32 sources. One session at a time. One transfer per direction per minute.",
+    SESSION: "The running iperf3 tests of the server. Remove ends one. With a peer-id, the round trips and transfers of that peer in the last minute.",
+    BAND: "This page tests a paired router. Choose its outgoing FigMan connection and transmit, receive or both. One 64 KiB TLS transfer per direction. "
+          "Rates include setup. Averages use up to 16 recent transfers per peer and direction in the last hour. "
+          "For iperf3 with any address use /tool/bandwidth-test in the terminal.",
+    PING: "This page tests a paired router. Set its outgoing FigMan connection for one to three HTTPS round trips. Times include TLS setup and server "
+          "processing. For any other address use /tool/ping-speed in the terminal.",
+    SPEED: "This page tests a paired router. Set its outgoing FigMan connection to measure TLS round trip, variation and 64 KiB transfers. "
+           "These are short application samples, not link capacity. For iperf3 with any address use /tool/speed-test in the terminal.",
 }
 DEFAULTS = {SERVER: {"enabled": False, "peer-id": "", "ipv4-allowed-networks": ""}}
 DATA = bytes(range(256)) * 256
@@ -46,9 +55,17 @@ def _sources(c):
 
 def _validate(t):
     c = t[SERVER][0]
-    if c["enabled"] or c["peer-id"]:
-        if not re.fullmatch("[0-9a-f]{64}", c["peer-id"]):
-            raise ValueError("Enter the peer's full SHA-256 identifier")
+    if not 1000 <= c.get("port", speed.PORT) <= 64000:
+        raise ValueError("Use a first port from 1000 to 64000")
+    if not c["peer-id"]:
+        speed.sessions_allowed(c)
+        if not speed.networks(c) and c["enabled"]:
+            raise ValueError("Name the networks that may start tests")
+        return
+    if not re.fullmatch("[0-9a-f]{64}", c["peer-id"]):
+        raise ValueError("Enter the peer's full SHA-256 identifier")
+    if c.get("ipv6-allowed-networks") or c.get("max-sessions", 1) != 1 or "port" in c:
+        raise ValueError("A FigMan peer uses private IPv4 addresses, one session and the port of the web server")
     if c["enabled"] or c["ipv4-allowed-networks"]:
         _sources(c)
 
@@ -58,8 +75,8 @@ validate_settings = DB.validate_settings
 
 
 def boot():
-    # No independent listener. Authorization is reloaded on every request.
-    DB.load()
+    # A FigMan peer has no listener of its own. Authorization is reloaded on every request.
+    speed.serve(DB.load()[SERVER][0])
 
 
 def _state(name, data=None):
@@ -247,10 +264,15 @@ def _measure(path, args):
 
 def change(path, verb, attrs):
     args = dict(attrs)
+    if path == SESSION and verb == "remove" and args.keys() == {".id"}:
+        speed.end(args[".id"])
+        return {".id": args[".id"], "removed": True}
     if verb != "set" or path not in SINGLE or args.pop(".id", "*1") != "*1":
         raise ValueError("Unsupported measurement setting")
     if path == SERVER:
-        return DB.change(path, verb, args)
+        result = DB.change(path, verb, args)
+        speed.serve(DB.load()[SERVER][0])
+        return result
     with provider.locked("link-measure-client", wait=False):
         return _measure(path, args)
 
@@ -258,9 +280,13 @@ def change(path, verb, attrs):
 def read(path):
     if path == SERVER:
         c = DB.read(path)[0]
+        if not c["peer-id"]:
+            return [{"max-sessions": 1, "ipv6-allowed-networks": "", "port": speed.PORT, **c, "authenticate": False,
+                     "status": "disabled" if not c["enabled"] else "listening" if speed.listening(c.get("port", speed.PORT)) else "starting"}]
         listening = c["enabled"] and any(r["peer-id"] == c["peer-id"] for r in fig._listen(fig.DB.load()))
         return [{**c, "authenticate": True, "max-sessions": 1, "status": "disabled" if not c["enabled"]
                  else "listener configured" if listening else "needs enabled FigMan listener"}]
     if path == SESSION:
-        return _sessions(DB.read(SERVER)[0])
+        c = DB.read(SERVER)[0]
+        return _sessions(c) if c["peer-id"] else speed.sessions()
     return [_state(path.split("/")[-1]) or {".id": "*1", "status": "idle"}]

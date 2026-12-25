@@ -169,14 +169,16 @@ def issue(config, ca, key, cert, ticket):
             .sign(key, hashes.SHA256()))
 
 
-def reply(ca, key, cert, fields, leaf=None):
+def reply(ca, key, cert, fields, leaf=None, refused=None):
+    """The answer to a request: the certificate, that it waits, or the number of a reason why there is none."""
     payload = _wrap(cert, _certset(leaf)) if leaf is not None else b""
     authority_der = asn.Certificate.load(ca.public_bytes(DER))
     attrs = cms.CMSAttributes([
         cms.CMSAttribute({"type": "content_type", "values": ["data"]}),
         cms.CMSAttribute({"type": "message_digest", "values": [hashlib.sha256(payload).digest()]}),
         cms.CMSAttribute({"type": OID + "2", "values": [core.PrintableString("3")]}),
-        cms.CMSAttribute({"type": OID + "3", "values": [core.PrintableString("0" if leaf else "3")]}),
+        cms.CMSAttribute({"type": OID + "3", "values": [core.PrintableString("0" if leaf else "3" if refused is None else "2")]}),
+        *([cms.CMSAttribute({"type": OID + "4", "values": [core.PrintableString(str(refused))]})] if refused is not None else []),
         cms.CMSAttribute({"type": OID + "7", "values": [core.PrintableString(fields["transaction-id"])]}),
         cms.CMSAttribute({"type": OID + "5", "values": [core.OctetString(os.urandom(16))]}),
         cms.CMSAttribute({"type": OID + "6", "values": [core.OctetString(bytes.fromhex(fields["sender-nonce"]))]})])

@@ -50,8 +50,9 @@ cli("interface add wireguard name=keptwg listen-port=51519")
 public = command("wg", "show", "keptwg", "public-key")
 safe.begin(token)
 assert marker.exists()
-cli("system identity set outsider", reject=True)
-cli("ip address print")
+# What another session changes goes back with the rest.
+cli("ip firewall filter add chain=input protocol=tcp dst-port=12346 action=drop")
+assert "12346" in command("nft", "list", "table", "inet", "openros")
 with safe.session(token):
     cli("system identity set provisional")
     cli("ip address remove lab 192.0.2.1/24")
@@ -68,17 +69,23 @@ safe.disconnect(safe.new_owner())
 assert marker.exists()
 safe.disconnect(token)
 assert not marker.exists() and command("hostname") == "before"
-assert "12345" not in command("nft", "list", "table", "inet", "openros")
+assert not {"12345", "12346"} & set(command("nft", "list", "table", "inet", "openros").split())
 assert "mtu 1500" in command("ip", "link", "show", "dev", "lab")
 addresses = command("ip", "-o", "addr", "show", "dev", "lab")
 assert "192.0.2.1/24" in addresses and "198.51.100.1/24" not in addresses
 assert command("wg", "show", "keptwg", "public-key") == public
 assert not Path("/sys/class/net/tempwg").exists() and not Path("/etc/wireguard/tempwg.key").exists()
 safe.begin(token)
+other = safe.new_owner()
 with safe.session(token):
     cli("system identity set committed")
-safe.commit(token)
+# Another session takes it over and keeps the changes, and the end of the first one changes nothing.
+safe.begin(other, ("api", "admin"), "release")
 safe.disconnect(token)
+assert marker.exists() and command("hostname") == "committed"
+with safe.session(other):
+    cli("system identity set theirs")
+safe.rollback(token, safe.holder()["id"])
 assert command("hostname") == "committed"
 subprocess.run([sys.executable, "-B", __file__, "crash"], timeout=30, check=True)
 for _ in range(100):
@@ -101,7 +108,7 @@ def main():
         with boot(args.iso.resolve(), args.uefi) as g:
             upload(g, "safe_test.py", GUEST.encode())
             g.check("safe mode", "python3 -B /run/safe_test.py test", pattern="PASS transaction", timeout=180)
-            passed("Owner isolation, live disconnect, WireGuard keys, firewall, commit and process death")
+            passed("Changes of every session, take-over, live disconnect, WireGuard keys, firewall, commit and process death")
             old = g.check("current boot", "cat /proc/sys/kernel/random/boot_id").strip()
             g.send("!python3 -B /run/safe_test.py reboot && sleep 30")
             g.prompt("Safe Mode recovery boot", 160)

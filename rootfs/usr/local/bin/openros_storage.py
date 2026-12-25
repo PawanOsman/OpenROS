@@ -27,9 +27,12 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from openros_ports import migrate
+
 ETC = Path("/etc")
 RW = Path("/rw")
 IMAGE = Path("/run/openros-image")
+DEFAULTS = Path("/run/openros-image-defaults")
 LIMIT = 16 << 20
 FILE_LIMIT = 4 << 20
 MAGIC = b"OpenROS-backup\x01"
@@ -37,7 +40,7 @@ VOLUME = b"OpenROS configuration volume v1\n"
 # Only these files may enter the backup or survive image upgrades. Never
 # restore shell startup files, system service scripts or arbitrary ZIP paths.
 MANAGED = {
-    "openros": r"(?:access|config|dhcp6|network|firewall|ipsec|ipv6|openflow|scripts|scheduler|packages|sections|time|wifi|winbox-users|dhcp-edge|redundancy|hotspot|cwmp|qos|mqtt|containers|snmp|logging|peripherals|dude|pppoe|eoip|mpls|mpls-mangle|hardware|switch-chip|switch-dcb|switch-mirror|discovery|capsman|l2tp|disks|ptp|rsvp|board-peer|capsman-routeros|bgp-vpls|capsman-enrollment|capsman-ap|script-events|site|policy|observer|iot|lines|detect-internet|apps|flow|switch-rules|lte|exchange|fabric|shares|display|ovpn|crl|reverse|gateway|media|mail|figman|home|fans|presentation|link-measure|scep|routing-sstp|webcache|routing-switch|routing-l2tp|iot-lora|iot-wiliot|apptraffic|serial-access|radio-observations|keymat|traces|lab|socks|sms|ppp-tunnels)\.json|management\.conf|note\.txt|authorized_keys",
+    "openros": r"(?:access|config|ports|dhcp6|engine|network|firewall|ipsec|ipv6|openflow|scripts|scheduler|packages|sections|time|wifi|winbox-users|dhcp-edge|redundancy|hotspot|cwmp|qos|mqtt|containers|snmp|logging|peripherals|dude|pppoe|eoip|mpls|mpls-mangle|hardware|switch-chip|switch-dcb|switch-mirror|discovery|capsman|l2tp|disks|ptp|rsvp|board-peer|capsman-routeros|bgp-vpls|capsman-enrollment|capsman-ap|script-events|site|policy|observer|iot|lines|detect-internet|apps|flow|switch-rules|lte|exchange|fabric|shares|display|ovpn|crl|reverse|gateway|media|mail|figman|home|fans|presentation|link-measure|scep|routing-sstp|webcache|webproxy|routing-switch|routing-l2tp|iot-lora|iot-wiliot|apptraffic|serial-access|radio-observations|keymat|traces|lab|socks|sms|ppp-tunnels|note|listeners)\.json|management\.conf|note\.txt|authorized_keys",
     "openros/certs": r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}\.(?:crt|key|pem)",
     "openros/client-keys": r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}\.key",
     "wireguard": r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}\.(?:key|psk|conf)",
@@ -215,6 +218,9 @@ def _validate(files):
         elif name == "openros/wifi.json":
             from openros_wifi import validate_settings
             validate_settings(json.loads(data))
+        elif name == "openros/listeners.json":
+            from openros_listeners import validate_settings
+            validate_settings(json.loads(data))
         elif name == "openros/time.json":
             from openros_time import validate_settings
             validate_settings(json.loads(data))
@@ -233,7 +239,7 @@ def _validate(files):
     network = json.loads(files.get("openros/network.json", b"{}"))
     from openros_network import validate_routes
     validate_routes(network)
-    if "dns-policies" in network or network.get("dns-static"):
+    if "dns-policies" in network or network.get("dns-static") or network.get("dns"):
         from openros_resolver import options
         options(network)
     from openros_crl import validate_archive as validate_revocations
@@ -358,8 +364,11 @@ def _open(data, password):
                 name = item.filename
                 if (name in files or item.orig_filename != name or item.file_size > FILE_LIMIT
                         or item.compress_type != zipfile.ZIP_STORED or item.flag_bits & 1
-                        or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)
-                        or (name != "auth.json" and not _managed(name))):
+                        or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)):
+                    raise ValueError("unexpected archive entry")
+                if name != "auth.json" and not _managed(name):
+                    if re.fullmatch(r"openros/[a-z0-9-]{1,40}\.json", name):
+                        raise ValueError(f"the backup comes from a newer OpenROS, {name} is not known here")
                     raise ValueError("unexpected archive entry")
                 # Never extract filesystem paths or permissions from the archive.
                 files[name] = z.read(item)
@@ -392,9 +401,12 @@ def backup(action, name=None, password=None):
         files["auth.json"] = _accounts()
         _write(path, _seal(files, password))
         return dict(info, saved=True, files=len(files))
-    files = _open(_read(path, LIMIT + 128), password)
+    files = migrate(_open(_read(path, LIMIT + 128), password))
     if action == "verify":
         return dict(info, verified=True, files=len(files))
+    if "openros/listeners.json" in files:
+        from openros_listeners import restored
+        files["openros/listeners.json"] = restored(files["openros/listeners.json"])
     if persistent:
         # Keep the currently active state intact. Never store the passphrase.
         _write(RW / ".restore", _seal(files, None))
@@ -454,11 +466,10 @@ def boot():
     _check_volume()
     # Capture only the allowlisted defaults from this boot's immutable image,
     # before the data volume replaces /etc. Never take defaults from a backup.
-    defaults = Path("/run/openros-image-defaults")
-    if not defaults.exists():
-        defaults.mkdir(mode=0o700)
+    if not DEFAULTS.exists():
+        DEFAULTS.mkdir(mode=0o700)
         for name, raw in _collect(ETC).items():
-            dest = defaults / name
+            dest = DEFAULTS / name
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _write(dest, raw)
     active, previous = RW / ".state", RW / ".previous"
@@ -471,14 +482,25 @@ def boot():
     safe = RW / ".safe-mode"
     if safe.exists() and (pending.exists() or not active.exists()):
         raise ValueError("inconsistent Safe Mode and backup state")
+    files = None
     if pending.exists():
-        files = _open(_read(pending, LIMIT + 128), None)
+        try:
+            files = migrate(_open(_read(pending, LIMIT + 128), None))
+        except (OSError, ValueError) as exc:
+            if not active.exists():
+                raise
+            # It would fail at every boot. The router keeps what it has, and stays reachable.
+            print(f"OpenROS storage: the backup was not restored, {exc}. The configuration is unchanged.", file=sys.stderr)
+            pending.unlink()
+    if files is not None:
+        pass
     elif active.exists():
         files = _collect(active)
         files["auth.json"] = _read(active / "auth.json")
         if safe.exists():
             from openros_safemode import boot_files
             files = boot_files(files)
+        files = migrate(files)
         _validate(files)
     else:
         files = _collect(ETC)

@@ -16,7 +16,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin"))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin"), str(Path(__file__).resolve().parent)]
+import sandbox  # noqa: F401
+import openros_conntrack as conntrack
 import openros_firewall as fw
 
 
@@ -30,6 +32,13 @@ class FirewallTests(unittest.TestCase):
         nft = patch.object(fw.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))
         self.nft = nft.start()
         self.addCleanup(nft.stop)
+        # What was found for the DNS names of the address lists, and the lookup a new name starts.
+        self.enterContext(patch.object(fw, "_static", lambda name, family=4: []))
+        # No test may read or write what belongs to the machine it runs on.
+        for module, names in ((fw, ("NAMES", "TIMED", "ROUTES", "GROUPS")), (fw.rules, ("NUMBERS",)), (conntrack, ("STATE",))):
+            for name in names:
+                self.enterContext(patch.object(module, name, Path(folder.name) / f"{module.__name__}-{name.lower()}.json"))
+        self.later = self.enterContext(patch.object(fw, "_look_up_later"))
 
     def cli(self, *words, **flags):
         opts = dict(w.split("=", 1) for w in words if "=" in w)
@@ -102,12 +111,47 @@ class FirewallTests(unittest.TestCase):
         fw.replay()
         self.assertEqual(tx, self.transaction())
 
+    def test_address_list_ranges_and_names(self):
+        self.cli("address-list", "add", "list=lab", "address=192.0.2.9-192.0.2.5")
+        self.assertIn("192.0.2.5/32, 192.0.2.6/31, 192.0.2.8/31", self.transaction())
+        self.later.assert_not_called()
+        named = self.cli("address-list", "add", "list=lab", "address=Router.Lab")
+        self.later.assert_called_once()
+        with self.assertRaisesRegex(SystemExit, "already in list"):
+            self.cli("address-list", "add", "list=lab", "address=router.lab.")
+        # A name adds nothing to its set until it was looked up, and the set is filled again when the answer changes.
+        self.assertNotIn("198.51.100.7", self.transaction())
+        with patch.object(fw, "_lookup", return_value=["198.51.100.7", "198.51.100.8"]) as lookup:
+            self.assertTrue(fw.refresh_names())
+            lookup.assert_called_once_with("router.lab")
+            self.assertIn("198.51.100.7/32, 198.51.100.8/32", self.transaction())
+            self.assertFalse(fw.refresh_names())
+        self.assertEqual(fw._names(), {"router.lab": ["198.51.100.7", "198.51.100.8"]})
+        fw.replay()
+        self.assertIn("198.51.100.7/32", self.transaction())
+        self.cli("address-list", "disable", "id=" + named[".id"])
+        self.assertNotIn("198.51.100.7", self.transaction())
+        with patch.object(fw, "_lookup", return_value=["198.51.100.7"]) as lookup:
+            self.assertTrue(fw.refresh_names())
+            lookup.assert_not_called()
+        self.assertEqual(fw._names(), {})
+        # Names may hold what nftables would take for a word of its own. The kernel sees numbers.
+        self.cli("address-list", "add", "list=a b; flush ruleset", "address=192.0.2.77")
+        self.assertIn("addr_" + "a b; flush ruleset".encode().hex() + " { 192.0.2.77/32 }", self.transaction())
+        self.assertNotIn("flush", self.transaction())
+        # The router's own DNS table answers before any resolver is asked.
+        with patch.object(fw, "_static", return_value=["10.7.7.7"]):
+            self.assertEqual(fw._lookup("router.lab"), ["10.7.7.7"])
+        self.assertEqual(fw._lookup("router.lab"), [])
+
     def test_bad_inputs_never_reach_nft(self):
         for words in (
             ("filter", "add", "chain=srcnat", "action=masquerade"),
-            ("address-list", "add", "list=bad;name", "address=192.0.2.1"),
-            ("address-list", "add", "list=lab", "address=no"),
-            ("filter", "add", "src-address-list=bad name"),
+            ("address-list", "add", "list=!bad;name", "address=192.0.2.1"),
+            ("address-list", "add", "list=lab", "address=no name"),
+            ("address-list", "add", "list=lab", "address=a..b"),
+            ("address-list", "add", "list=lab", "address=192.0.2.1/24"),
+            ("filter", "add", "src-address-list=bad\tname"),
             ("nat", "add", "chain=dstnat", "action=dst-nat"),
             ("add", "src-address=invalid"),
             ("add", "dst-port=65536"),

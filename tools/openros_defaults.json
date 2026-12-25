@@ -1,0 +1,129 @@
+{
+ "caps-man/aaa": {
+  "accounting-port": "1813",
+  "authentication-port": "1812",
+  "called-id-format": "default",
+  "disabled": "yes"
+ },
+ "caps-man/manager": {
+  "identity": "controller",
+  "port": "15246"
+ },
+ "certificate/settings": {
+  "builtin-trust-store-group": "default"
+ },
+ "disk/settings": {
+  "interval": "600",
+  "temperature-threshold": "65",
+  "wear-threshold": "95"
+ },
+ "interface/detect-internet": {
+  "cloud-request-interval": "2m",
+  "minimum-replies": "1",
+  "probe-address": "none"
+ },
+ "interface/lte/settings": {
+  "network-mode": "any",
+  "sim-slot": "auto"
+ },
+ "interface/pptp-server/server": {
+  "max-sessions": "32"
+ },
+ "interface/sstp-server/server": {
+  "max-sessions": "32"
+ },
+ "interface/wifi/cap": {
+  "identity": "cap",
+  "port": "15246"
+ },
+ "interface/wifi/capsman": {
+  "identity": "controller",
+  "port": "15246"
+ },
+ "interface/wifi/radio/settings": {
+  "allowed-frequencies": "any"
+ },
+ "interface/wireless/cap": {
+  "identity": "cap",
+  "port": "15246"
+ },
+ "iot/modbus": {
+  "baud-rate": "9600",
+  "parity": "even",
+  "stop-bits": "1",
+  "unit-id": "1"
+ },
+ "iot/wiliot": {
+  "disabled": "yes"
+ },
+ "iot/wiliot/options": {
+  "bluetooth-traffic-log-packet-limit": "128",
+  "mqtt-traffic-log-packet-limit": "128"
+ },
+ "ip/cloud": {
+  "ddns-records": "A",
+  "listen-port": "51821",
+  "network": "192.168.216.0/24"
+ },
+ "ip/ipsec/settings": {
+  "enabled": "yes"
+ },
+ "ip/media/settings": {
+  "max-connections": "12",
+  "notify-interval": "895",
+  "port": "8200"
+ },
+ "ip/neighbor/discovery-settings": {
+  "discovery-interface-list": "none"
+ },
+ "ip/settings": {
+  "ipv4-fragment-threshold-bytes": "4194304",
+  "ipv4-fragment-timeout": "30"
+ },
+ "ip/socks": {
+  "authentication-method": "password",
+  "interface": "",
+  "local-address": "0.0.0.0"
+ },
+ "ip/tftp/settings": {
+  "max-upload-size": "65536"
+ },
+ "ip/traffic-flow": {
+  "tracking-level": "full"
+ },
+ "ipv6/nd/prefix/default": {
+  "on-link": "yes"
+ },
+ "ipv6/nd/settings": {
+  "ra-dns-interfaces": "none"
+ },
+ "mpls/settings": {
+  "default-ttl": "255"
+ },
+ "system/clock": {
+  "dst-delta": "+00:00",
+  "dst-end": "1970-01-01 00:00:00",
+  "dst-start": "1970-01-01 00:00:00",
+  "time-zone": "+00:00"
+ },
+ "tool/sms": {
+  "modem-type": "mbim"
+ },
+ "tool/sniffer": {
+  "direction": "any",
+  "filter-operation": "or",
+  "interface": "trace",
+  "source": "interface"
+ },
+ "user-manager/advanced": {
+  "currency": "USD",
+  "require-message-authenticator": "no"
+ },
+ "user/aaa": {
+  "idle-timeout": "300",
+  "port": "2083"
+ },
+ "user/settings": {
+  "minimum-length": "12"
+ }
+}

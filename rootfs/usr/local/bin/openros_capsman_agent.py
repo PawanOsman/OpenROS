@@ -11,6 +11,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 import openros_capsman as cm
@@ -25,7 +26,8 @@ MAX_FRAME = 192 * 1024
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError,
           RecursionError, subprocess.SubprocessError, RuntimeError)
 STATION_KEYS = ("mac-address", "rx-signal", "tx-rate", "rx-rate", "uptime", "authorized", "tx-rx-bytes", "tx-rx-packets")
-STATUS = ("waiting", "monitoring", "no rule", "assigned disabled", "running", "apply failed", "radio unavailable")
+STATUS = ("waiting", "monitoring", "no rule", "assigned disabled", "running", "apply failed", "radio unavailable",
+          "configuration not usable")
 
 
 def _write(name, **values):
@@ -122,7 +124,7 @@ def _assignment(tables, peer, request, address, common_name):
     try:
         bundle = wifi.cap_bundle(rule["master-configuration"], request["interface"])
     except ValueError:
-        return result
+        return dict(result, status="configuration not usable")
     revision = cm.snapshot(cm.peer_file(peer) + ".revision").get("revision", "")
     return dict(result, status="running", bundle=bundle, revision=revision)
 
@@ -164,7 +166,8 @@ def _listen(tables):
         sent = 0
         while True:
             fresh = cm.DB.load()
-            if fresh[MANAGER] != tables[MANAGER] or fresh[REMOTE] != tables[REMOTE]:
+            if (fresh[MANAGER] != tables[MANAGER] or fresh[REMOTE] != tables[REMOTE]
+                    or fresh[CAP][0]["enabled"] != tables[CAP][0]["enabled"]):
                 return
             if time.monotonic() - sent > 5:
                 _write("manager", status="listening")
@@ -226,8 +229,15 @@ def _poll(tables, cap, previous, radios):
     context = cm.tls_context(tables, CAP)
     request = _request(cap, previous, radios)
     key = wifi._id(cap["interfaces"], cap["radio-mac"])
-    address = cap["capsman-addresses"]
-    with socket.create_connection((address, cap["port"]), timeout=3) as raw:
+    address, port, own = cap["capsman-addresses"], cap["port"], cm.own_controller(tables)
+    if own:
+        address, port = tables[MANAGER][0]["listen-address"], tables[MANAGER][0]["port"]
+    with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM) as raw:
+        raw.settimeout(3)
+        if own:
+            # The controller answers on this interface only, also to its own router.
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, tables[MANAGER][0]["interfaces"].encode() + b"\0")
+        raw.connect((address, port))
         with context.wrap_socket(raw) as stream:
             if not _pinned(stream, cap):
                 raise ValueError("Controller certificate mismatch")
@@ -252,7 +262,7 @@ def _poll(tables, cap, previous, radios):
                 raise ValueError("CAP settings changed")
             if status == "running" and cap["allow-provision"] and request["status"] != "radio unavailable":
                 try:
-                    info["configuration"] = wifi.cap_apply(cap, manager, response["bundle"], response["revision"], cm.LEASE)
+                    info["configuration"] = wifi.cap_apply({**cap, "bridge": None} if own else cap, manager, response["bundle"], response["revision"], cm.LEASE)
                 except ERRORS:
                     wifi.cap_release(radio=key)
                     status = "apply failed"
@@ -287,30 +297,58 @@ def _poll_all(tables, previous):
     return answers
 
 
-def _wait(seconds, cap):
+def _wait(seconds, tables):
     for _ in range(seconds):
         time.sleep(1)
-        if cm.DB.load()[CAP][0] != cap:
+        now = cm.DB.load()
+        if any(now[role] != tables[role] for role in (CAP, MANAGER)):
             return
 
 
-def run():
+def _follow():
+    """Poll as a CAP for as long as this router is a controller too."""
     previous = {}
     while True:
         tables = cm.DB.load()
         cap = tables[CAP][0]
+        if not cap["enabled"] or not tables[MANAGER][0]["enabled"]:
+            return
+        before = previous
+        try:
+            previous = _poll_all(tables, previous)
+        except ERRORS:
+            _write("client", status="retrying")
+        # The controller hears of a started network with the poll after it.
+        settled = previous and {row["status"] for polled in (before or {"": {"status": ""}}, previous) for row in polled.values()} == {"running"}
+        _wait(10 if settled or not cm.own_controller(tables) else 2, tables)
+
+
+def run():
+    previous, member = {}, None
+    while True:
+        tables = cm.DB.load()
+        cap = tables[CAP][0]
         if tables[MANAGER][0]["enabled"]:
+            if cap["enabled"] and not (member and member.is_alive()):
+                member = threading.Thread(target=_follow, daemon=True)
+                member.start()
             try:
                 _listen(tables)
             except ERRORS:
                 _write("manager", status="listener unavailable")
                 time.sleep(3)
         elif cap["enabled"]:
+            if member:
+                # Not longer: the controller can be on again before the CAP has noticed that it was off.
+                member.join(1)
+                if member.is_alive():
+                    continue
+                member = None
             try:
                 previous = _poll_all(tables, previous)
             except ERRORS:
                 _write("client", status="retrying")
-            _wait(10, cap)
+            _wait(10, tables)
         else:
             (cm.RUN / "manager").unlink(missing_ok=True)
             # Briefly retain the worker lock across rapid disable/enable.

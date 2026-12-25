@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import os
+import select
 import socket
 import ssl
 import sys
 import threading
 import time
+import types
 
-from openros_management import (ApiError, account_revision, add_listener_options,
-                                execute, listeners, scalar, verify_password)
+import openros_safemode as safe
+import openros_spawn
+import openros_system_accounts as accounts
+import openros_sign_in as sign_in
+from openros_admin import ACTOR
+from openros_management import ApiError, NoSuch, add_listener_options, execute, listeners, scalar
 
 SLOTS = threading.BoundedSemaphore(16)
+MAX_JOBS = 16  # Commands one client may have running.
 
 
 def enc_len(n: int) -> bytes:
@@ -28,8 +36,8 @@ def enc_len(n: int) -> bytes:
     return bytes([0xF0]) + n.to_bytes(4, "big")
 
 
-def enc_word(w: str) -> bytes:
-    b = w.encode("utf-8")
+def enc_word(w: str | bytes) -> bytes:
+    b = w if isinstance(w, bytes) else w.encode("utf-8")
     return enc_len(len(b)) + b
 
 
@@ -72,8 +80,9 @@ def read_len(sock: socket.socket) -> int | None:
     return None if rest is None else int.from_bytes(rest, "big")
 
 
-def read_sentence(sock):
-    words = []
+def read_sentence(sock, signed_in=False):
+    # Whoever has not signed in yet has nothing long to say.
+    word, sentence, words = 65535 if signed_in else 8192, 1048576 if signed_in else 65536, []
     total = 0
     while True:
         length = read_len(sock)
@@ -82,7 +91,7 @@ def read_sentence(sock):
         if length == 0:
             return words
         total += length
-        if length > 8192 or total > 65536 or len(words) >= 128:
+        if length > word or total > sentence or len(words) >= 128:
             raise ApiError("Sentence too large")
         data = read_exact(sock, length)
         if data is None:
@@ -107,48 +116,214 @@ def split_words(words):
     return attrs, queries, tag
 
 
+class Line:
+    """A connection that one thread reads and several write. An encrypted socket must not do both at once, so a lock
+    covers either, and nobody waits for data while holding it."""
+
+    def __init__(self, sock):
+        self.sock, self.lock, self.timeout = sock, threading.Lock(), 10
+        self.jobs, self.entry, self.seat, self.asked = [], None, None, 0
+
+    def ended(self):
+        """Whether the account signed in here changed, or its session was ended in the list of active users."""
+        self.asked = time.monotonic()
+        return not self.seat.lasts() or self.entry is not None and not self.entry.exists()
+
+    def recv(self, size):
+        end = time.monotonic() + self.timeout
+        while True:
+            with self.lock:
+                self.sock.settimeout(0)
+                try:
+                    return self.sock.recv(size)
+                except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+                finally:
+                    self.sock.settimeout(self.timeout)
+            if self.seat and time.monotonic() - self.asked >= 1 and self.ended():
+                raise OSError("the session was ended")
+            if any(job.is_alive() for job in self.jobs):
+                # A client may listen for as long as a command runs.
+                end = time.monotonic() + self.timeout
+            elif time.monotonic() > end:
+                raise TimeoutError("nothing came")
+            select.select([self.sock], [], [], 1)
+
+    def send(self, tag, *words):
+        with self.lock:
+            # The tag follows the kind of the answer, as on the reference.
+            self.sock.sendall(enc_sentence([words[0], tag, *words[1:]] if tag is not None else list(words)))
+
+
+def value_word(value):
+    """The word with the value a command gives, which can be any octets."""
+    from openros_script import raw_bytes
+    return b"=ret=" + raw_bytes(value)
+
+
+def yield_rows(rows, send):
+    """Send the rows as they come. Return the value the command ends with."""
+    while True:
+        try:
+            row = next(rows)
+        except StopIteration as end:
+            return end.value
+        send(row)
+
+
+MARKS = ("invalid", "inactive", "running", "dynamic", "builtin", "default", "hw-crypto", "disabled", "comment", ".about")
+
+
+def arranged(cmd, rows):
+    """The rows of a print with their values in the order of the reference: the ID, those of the listing, then the marks."""
+    from openros_engine import menus
+    order = (menus().get(cmd.strip("/").rpartition("/")[0]) or {}).get("order") or ()
+    place = {key: at for at, key in enumerate((".id", *(key for key in order if key not in MARKS[-1:])))}
+    place.update((key, len(place) + 1 + at) for at, key in enumerate(MARKS) if key not in place)
+    other = len(order) + 1
+    for row in rows:
+        yield {key: row[key] for key in sorted(row, key=lambda key: place.get(key, other))}
+
+
+class Job(threading.Thread):
+    """A command that goes on for a while. Other commands are served meanwhile."""
+
+    def __init__(self, line, tag):
+        super().__init__(daemon=True)
+        self.line, self.tag, self.rows, self.ended = line, tag, None, threading.Event()
+
+    def begin(self, rows):
+        self.rows, self.context = rows, contextvars.copy_context()
+        self.line.jobs.append(self)
+        self.start()
+
+    def run(self):
+        try:
+            self.context.run(self.answer)
+        except (OSError, ssl.SSLError):
+            pass
+        except Exception as exc:
+            self.last("!trap", "=message=" + (str(exc) if isinstance(exc, ApiError) else "management operation failed"))
+            self.last("!done")
+
+    def answer(self):
+        value = yield_rows(self.rows, lambda row: self.last("!re", *(f"={k}={scalar(v)}" for k, v in row.items())))
+        self.last("!done", *([] if value is None else [value_word(value)]))
+
+    def last(self, *words):
+        # After /cancel the thread that read it answers.
+        if not self.ended.is_set():
+            self.line.send(self.tag, *words)
+
+
+def cancel(line, name, tag):
+    """End the running command with a tag, or all of them."""
+    chosen = interrupt(line, [job for job in line.jobs if job.is_alive() and (name is None or job.tag == ".tag=" + name)])
+    line.send(tag, "!done")
+    for job in chosen:
+        line.send(job.tag, "!done")
+
+
+def interrupt(line, chosen):
+    for job in chosen:
+        job.ended.set()
+    for job in chosen:
+        job.join(5)
+    for job in chosen:
+        line.send(job.tag, "!trap", "=category=2", "=message=interrupted")
+    return chosen
+
+
 def session(sock):
-    authenticated_revision = None
+    line, token = Line(sock), safe.new_owner()
+    try:
+        with safe.session(token):
+            serve_session(line)
+    finally:
+        for job in line.jobs:
+            job.ended.set()
+        # The end of the connection takes back what its Safe Mode covers.
+        safe.disconnect(token)
+
+
+def serve_session(line):
     tag = None
 
     def reply(*words):
-        sock.sendall(enc_sentence([*words, tag] if tag is not None else list(words)))
+        line.send(tag, *words)
 
     while True:
         tag = None
-        words = read_sentence(sock)
+        words = read_sentence(line, line.seat is not None)
         if words is None:
             return
         if not words:
             continue
+        line.jobs = [job for job in line.jobs if job.is_alive()]
         try:
             cmd = words[0]
             attrs, queries, tag = split_words(words[1:])
-            if cmd in ("/quit", "/exit"):
+            if cmd == "/exit":
                 reply("!done")
+                continue
+            if cmd == "/quit":
+                reply("!fatal", "session terminated on request")
                 return
             if cmd == "/login":
-                revision = account_revision()
-                if revision is None or not verify_password(attrs.get("name"), attrs.get("password")):
+                address = line.sock.getpeername()[0]
+                seat = sign_in.seat(attrs.get("name"), attrs.get("password"), address, "api")
+                if seat is None:
+                    sign_in.refused(attrs.get("name"), address, "api")
                     time.sleep(0.4)
                     reply("!trap", "=message=invalid user name or password")
                     reply("!done")
                     return
-                authenticated_revision = revision
+                if line.entry is not None:
+                    line.entry.unlink(missing_ok=True)
+                if line.seat and line.seat.name != seat.name:
+                    # What runs for one account is not for another.
+                    for job in interrupt(line, line.jobs):
+                        line.send(job.tag, "!done")
+                line.seat, line.entry = seat, accounts.enter("api", seat.name, address)
                 del words, attrs
-                sock.settimeout(120)
+                line.timeout = 120
                 reply("!done")
                 continue
-            if authenticated_revision is None or account_revision() != authenticated_revision:
+            if line.seat is None or line.ended():
                 reply("!fatal", "=message=not logged in")
                 return
-            rows, changed = execute(cmd, attrs, queries, encrypted=isinstance(sock, ssl.SSLSocket))
-            for row in rows:
+            if cmd == "/cancel":
+                cancel(line, attrs.get("tag"), tag)
+                continue
+            if len(line.jobs) >= MAX_JOBS:
+                raise ApiError("Too many commands are running")
+            job = Job(line, tag)
+            before = ACTOR.set(("api", line.seat.name))  # Only for the history.
+            here, acting = accounts.SESSION.set(line.entry), accounts.ACTING.set(line.seat.name)
+            try:
+                rows, changed = execute(cmd, attrs, queries, encrypted=isinstance(line.sock, ssl.SSLSocket), reference=True,
+                                        stopped=job.ended.is_set)
+                if isinstance(rows, types.GeneratorType):
+                    job.begin(rows)
+                    continue
+            finally:
+                ACTOR.reset(before)
+                accounts.SESSION.reset(here)
+                accounts.ACTING.reset(acting)
+            for row in arranged(cmd, rows) if cmd.rpartition("/")[2] in ("print", "getall") else rows:
                 reply("!re", *(f"={k}={scalar(v)}" for k, v in row.items()))
-            ret = changed.get(".id") if isinstance(changed, dict) else None
+            if not rows and changed is None and cmd.rpartition("/")[2] in ("print", "getall"):
+                reply("!empty")
+            # As on the reference, only an add answers with the new item.
+            ret = changed.get(".id" if cmd.rstrip("/").endswith("/add") else "ret") if isinstance(changed, dict) else None
             if "count-only" in attrs:
                 ret = changed
-            reply("!done", *([] if ret is None else ["=ret=" + str(ret)]))
+            reply("!done", *([] if ret is None else [value_word(ret)]))
+        except NoSuch as exc:
+            if exc.word is not None:
+                reply("!trap", "=category=0", f"=message=no such command or directory ({exc.word})")
+            reply("!trap", "=message=" + exc.text)
+            reply("!done")
         except ApiError as exc:
             reply("!trap", "=message=" + str(exc))
             reply("!done")
@@ -162,7 +337,8 @@ def session(sock):
             reply("!done")
 
 
-def worker(client, context):
+def worker(client, context, done):
+    openros_spawn.warm()
     try:
         with client:
             client.settimeout(10)
@@ -174,7 +350,11 @@ def worker(client, context):
     except (OSError, ValueError):
         pass
     finally:
-        SLOTS.release()
+        done()
+
+
+def begin(conn, address, context, done):
+    threading.Thread(target=worker, args=(conn, context, done), daemon=True).start()
 
 
 def serve(server, context):
@@ -184,15 +364,22 @@ def serve(server, context):
             if not SLOTS.acquire(blocking=False):
                 conn.close()
                 continue
-            threading.Thread(target=worker, args=(conn, context), daemon=True).start()
+            begin(conn, None, context, SLOTS.release)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=int(os.environ.get("OPENROS_ROSAPI_PORT", "8728")))
     parser.add_argument("--tls-port", type=int, default=int(os.environ.get("OPENROS_ROSAPI_TLS_PORT", "8729")))
+    parser.add_argument("--managed", action="store_true", help="Listen as /ip service says and follow its changes")
     add_listener_options(parser)
     args = parser.parse_args()
+    accounts.serving()
+    openros_spawn.start()
+    if args.managed:
+        import openros_listeners
+        openros_listeners.serve("openros-rosapi", begin)
+        return
     jobs = []
     for port, context in listeners(args, args.port):
         server = socket.create_server((str(args.listen), port), backlog=16)

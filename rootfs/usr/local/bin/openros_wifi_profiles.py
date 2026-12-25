@@ -2,18 +2,20 @@
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
 """Strict WiFi profile translation for local hostapd and enrolled OpenROS CAPs."""
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
 import re
+import socket
 import time
 from urllib.parse import urlsplit
 
-from openros_network import atomic
-
 AAA = "interface/wifi/aaa"
 DEFAULT_AAA = "capsman-default"
+# The profile RouterOS always has: no keys. It is saved once somebody changes it.
+DEFAULT_SECURITY = {".id": "*0", "name": "default", "group-key-update": 300}
 CAP_AAA = "caps-man/aaa"
 INTERWORK = "interface/wifi/interworking"
 STEER = "interface/wifi/steering"
@@ -32,8 +34,8 @@ HS_FIELDS = ("?dgaf operator-names wan-status ?wan-symmetric ?wan-at-capacity #w
              "operational-classes")
 HS_KEYS = {key.lstrip("?#") for key in HS_FIELDS.split()}
 WAN_KEYS = {key for key in HS_KEYS if key.startswith("wan-") and key != "wan-status"}
-RADIUS_FIELDS = ("*address *src-address *secret #authentication-port ?accounting #accounting-port called-format mac-format "
-                 "#interim-update *nas-identifier ?allow-cap ?disabled !secret-set comment")
+RADIUS_FIELDS = ("address src-address secret #authentication-port ?accounting #accounting-port called-format mac-format "
+                 "#interim-update nas-identifier ?allow-cap ?disabled !secret-set comment")
 SCHEMAS = {
     AAA: (EDIT, "*name " + RADIUS_FIELDS),
     CAP_AAA: ("set", "!name " + RADIUS_FIELDS.replace("*", "").replace("called-format", "called-id-format")),
@@ -43,16 +45,18 @@ SCHEMAS = {
     STEER: (EDIT, "*name neighbor-group ?rrm ?wnm transition-threshold transition-threshold-time "
             "transition-threshold-period transition-request-period #transition-request-count "
             "transition-time ?disabled comment"),
-    MULTI: (EDIT, "*name *security *passphrase mac-address expires ?isolation !expired !has-passphrase !key-id "
+    MULTI: (EDIT, "name group security *passphrase mac-address expires ?isolation !expired !has-passphrase !key-id "
             "?disabled comment"),
 }
 HINTS = {
-    AAA: "WPA2 Enterprise with an external EAP RADIUS server. Use a local source IPv4 address, "
+    AAA: "WPA2 Enterprise with an external EAP RADIUS server. Without an address the servers with service=wireless in "
+         "/radius are asked. With one also set a local source IPv4 address, "
          "a per-AP NAS identifier and a unique secret. Use a trusted private network. "
          "Allow CAP permits a pinned OpenROS controller to select this local profile by name. Called Format "
          "selects the called station identifier for RADIUS requests. Use default, mac, ssid, mac:ssid or interface.",
     CAP_AAA: "Edits the WiFi AAA profile capsman-default. Select this name in an EAP configuration. "
-             "Configure matching local AAA on each OpenROS CAP and opt in with Allow CAP. "
+             "Configure matching local AAA on each OpenROS CAP and opt in with Allow CAP. Without a profile a CAP asks "
+             "the servers with service=wireless in its own /radius. "
              "Called ID Format selects default, mac, ssid, mac:ssid or interface.",
     INTERWORK: "802.11u ANQP. Use numeric access network type, venue group:type, comma-separated "
                "hex roaming OIs or domains, and language:text venue names separated by |. Use Hotspot 2.0 "
@@ -126,21 +130,62 @@ def _formatted_mac(address, style):
     return "".join(next(digits).upper() if c == "X" else next(digits) if c == "x" else c for c in style)
 
 
-def radius(profile, binding=None, ssid=None):
-    """The EAP server and any accounting endpoint share one host and secret."""
-    destination = _address(profile, "address")
-    source = _address(profile, "src-address")
-    identifier = _text(profile, "nas-identifier", r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,47}", "Invalid NAS identifier")
-    secret = _text(profile, "secret", r"[!-~]{16,128}", "Use a 16-128 character printable ASCII secret without spaces")
-    auth_port = _number(profile, "authentication-port", 1812, 1, 65535)
-    accounting_port = _number(profile, "accounting-port", 1813, 1, 65535)
+def own_server(profile):
+    """Whether an AAA profile names its server itself. The servers of /radius are asked otherwise."""
+    if profile.get("address"):
+        return True
+    if profile.get("secret") or profile.get("src-address"):
+        raise ValueError("An AAA profile with a secret or a source address also needs the address of its server")
+    return False
+
+
+def _servers(profile, service):
+    """The servers of a profile, the address they are asked from and the name the router tells them."""
+    pattern, wrong = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,47}", "Invalid NAS identifier"
+    if own_server(profile):
+        row = {"address": _address(profile, "address"),
+               "secret": _text(profile, "secret", r"[!-~]{16,128}", "Use a 16-128 character printable ASCII secret without spaces"),
+               "authentication-port": _number(profile, "authentication-port", 1812, 1, 65535),
+               "accounting-port": _number(profile, "accounting-port", 1813, 1, 65535)}
+        return [row], _address(profile, "src-address"), _text(profile, "nas-identifier", pattern, wrong)
+    import openros_access as access
+    rows = access.servers(service)
+    name = (_text(profile, "nas-identifier", pattern, wrong) if profile.get("nas-identifier")
+            else re.sub("[^ -~]", "", socket.gethostname()).strip()[:48] or "OpenROS")
+    return rows, rows[0].get("src-address", "") if rows else "", name
+
+
+def _towards(address):
+    """The address of this router that a server sees, where a route leads to it. Nothing is sent for that."""
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((address, 9))
+        return probe.getsockname()[0]
+    return ""
+
+
+def radius(profile, binding=None, ssid=None, service="wireless"):
+    """The EAP servers of a network or port. Accounting goes to the same hosts with the same secrets. Without a server
+    hostapd answers itself. It knows no users then, so it lets nobody in."""
+    servers, source, identifier = _servers(profile, service)
     _flag(profile, "allow-cap")
-    lines = ["ieee8021x=1", "own_ip_addr=" + source, "radius_client_addr=" + source,
-             "nas_identifier=" + identifier, "auth_server_addr=" + destination,
-             "auth_server_port=" + str(auth_port), "auth_server_shared_secret=" + secret]
+    known = source or servers and _towards(servers[0]["address"])
+    lines = ["ieee8021x=1", *(["own_ip_addr=" + known] if known else []), *(["radius_client_addr=" + source] if source else []),
+             "nas_identifier=" + identifier]
+    if service == "dot1x" and binding:
+        # hostapd tells every server that it is a radio.
+        port = binding["name"].encode().hex()
+        lines += [f"radius_{kind}_req_attr={value}" for kind in ("auth", *(["acct"] if profile.get("accounting") else []))
+                  for value in ("61:d:15", "87:x:" + port)]
+    for row in servers:
+        lines += ["auth_server_addr=" + row["address"], f"auth_server_port={row['authentication-port']}",
+                  "auth_server_shared_secret=" + row["secret"]]
+    if not servers:
+        lines.append("eap_server=1")
     mode = profile.get("called-format", "default")
     if mode not in ("default", "mac", "ssid", "mac:ssid", "interface"):
         raise ValueError("Expected default, mac, ssid, mac:ssid or interface for Called Format")
+    if mode == "default" and service == "dot1x" and not own_server(profile):
+        mode = "mac"
     template = profile.get("mac-format", "XX-XX-XX-XX-XX-XX")
     if "mac-format" in profile:
         _formatted_mac("02:00:00:00:00:00", template)
@@ -160,8 +205,9 @@ def radius(profile, binding=None, ssid=None):
         if profile.get("accounting"):
             lines.append("radius_acct_req_attr=30:x:" + value.encode().hex())
     if _flag(profile, "accounting"):
-        lines.extend(["acct_server_addr=" + destination, "acct_server_port=" + str(accounting_port),
-                      "acct_server_shared_secret=" + secret])
+        for row in servers:
+            lines.extend(["acct_server_addr=" + row["address"], f"acct_server_port={row['accounting-port']}",
+                          "acct_server_shared_secret=" + row["secret"]])
         if "interim-update" in profile:
             seconds = _number(profile, "interim-update", 600, 60, 86400)
             lines.append("radius_acct_interim_interval=" + str(seconds))
@@ -406,8 +452,6 @@ def steering(row):
         _text(row, "neighbor-group", "[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", "Expected a simple neighbor group name")
         if not rrm:
             raise ValueError("Enable RRM to advertise local neighbors")
-    if not rrm and not wnm:
-        raise ValueError("Select RRM or WNM for the steering profile")
     transitions(row)
     return ([f"rrm_neighbor_report={rrm}", f"rrm_beacon_report={rrm}"] if rrm else []) + (
         ["bss_transition=1"] if wnm else [])
@@ -417,7 +461,10 @@ def validate(path, row, profile):
     if path == INTERWORK:
         interworking(row)
     elif path == AAA:
-        radius(row)
+        # A profile without a server can be saved. Using it needs all of these, or a server in /radius. The network says
+        # then whether there is accounting.
+        radius({"address": "192.0.2.1", "src-address": "192.0.2.2", "nas-identifier": "none", "secret": "0" * 16, **row,
+                **({"accounting": True} if "interim-update" in row and not row.get("address") else {})})
     elif path == STEER:
         steering(row)
     elif path == MULTI:
@@ -426,16 +473,32 @@ def validate(path, row, profile):
         _text(row, "passphrase", r"[ -~]{12,63}", "Expected 12-63 printable ASCII characters for the extra key")
         if "mac-address" in row:
             _station(row["mac-address"])
-        source = profile("security", row.get("security"))
-        if source.get("authentication-types", "wpa2-psk") != "wpa2-psk" or source.get("ft-enabled"):
-            raise ValueError("Extra keys require WPA2-PSK without fast transition")
-        if source.get("passphrase") == row["passphrase"]:
-            raise ValueError("Additional credentials must differ from the main key")
+        if "group" in row:
+            _text(row, "group", "[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", "Use letters, digits, dots and dashes for the name of a group")
+            if "security" in row:
+                raise ValueError("Choose a group or one security profile for an extra key")
+        elif not row.get("security"):
+            raise ValueError("Choose the group of an extra key")
+        else:
+            extra_key(profile("security", row["security"]), row)
+
+
+def extra_key(source, row):
+    """Whether a security profile can have this key besides its own."""
+    if (source.get("authentication-types") or "wpa2-psk") != "wpa2-psk" or source.get("ft-enabled"):
+        raise ValueError("Extra keys require WPA2-PSK without fast transition")
+    if source.get("passphrase") == row["passphrase"]:
+        raise ValueError("Additional credentials must differ from the main key")
 
 
 def additional(data, security):
-    return [row for row in data.get("multi-passphrase", [])
-            if row["security"] == security["name"] and not row.get("disabled")]
+    """The extra keys of a security profile: those that name it, and those of the group it names."""
+    wanted = security.get("multi-passphrase-group")
+    return [row for row in data.get("multi-passphrase", []) if not row.get("disabled")
+            and (row["group"] == wanted if "group" in row else row["security"] == security.get("name"))]
+
+
+OWN_KEY = "own"
 
 
 def key_identifier(row):
@@ -444,15 +507,13 @@ def key_identifier(row):
     return "ors-" + row[".id"][1:]
 
 
-def psk_lines(data, config, security, destination, dev):
+def psk_lines(data, config, security, destination, dev, own):
+    """The keys of a network: its own, additional ones and those of single stations ({address: passphrase}).
+    Returns the lines for hostapd, the key file and the schedule for keys that expire."""
     def psk(row):
         return hashlib.pbkdf2_hmac("sha1", row["passphrase"].encode(), config["ssid"].encode(), 4096, 32).hex()
 
-    marker = destination.with_suffix(".expiry")
-    marker.unlink(missing_ok=True)
-    entries = additional(data, security)
-    if not entries:
-        return ["wpa_psk=" + psk(security)]
+    entries = [*additional(data, security), *({"passphrase": key, "mac-address": mac, "own": True} for mac, key in own.items())]
     # Keep positional deadlines outside the PSK file. They apply equally to a
     # locally managed AP and to a CAP with a temporary controller assignment.
     now = time.time()
@@ -464,14 +525,11 @@ def psk_lines(data, config, security, destination, dev):
         if deadline and deadline <= now:
             continue
         deadlines.append(deadline)
-        label = "" if row is security else "keyid=" + key_identifier(row) + " "
+        label = "" if row is security else "keyid=" + (OWN_KEY if row.get("own") else key_identifier(row)) + " "
         lines.append(label + row.get("mac-address", "00:00:00:00:00:00") + " " + psk(row) + "\n")
     payload = "".join(lines)
-    atomic(destination, payload)
-    if any(deadlines):
-        atomic(marker, json.dumps({"dev": dev, "deadlines": deadlines,
-                                   "digest": hashlib.sha256(payload.encode()).hexdigest()}))
-    return ["wpa_psk_file=" + str(destination)]
+    schedule = {"dev": dev, "deadlines": deadlines, "digest": hashlib.sha256(payload.encode()).hexdigest()}
+    return ["wpa_psk_file=" + str(destination)], payload, json.dumps(schedule) if any(deadlines) else None
 
 
 def directives(extra, binding=None, ssid=None):

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Bounded, offline packet-header reporting for administrator-supplied PCAP files."""
+"""Bounded packet-header reporting for administrator-supplied PCAP files, and the settings of the live sniffer."""
 import base64
 from collections import Counter, defaultdict, deque
 import hashlib
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import struct
 import subprocess
 import sys
@@ -33,8 +34,11 @@ FRAME = ("!num !time !interface !direction !src-mac-address !dst-mac-address !vl
          "!ecn !fragment-offset !ttl !identification !tcp-flags !capture-interface")
 FILTERS = ("mac-address src-mac-address dst-mac-address mac-protocol ip-address src-ip-address dst-ip-address "
            "ipv6-address src-ipv6-address dst-ipv6-address ip-protocol src-port dst-port vlan").split()
+LIVE = (" source ?only-headers ?streaming-enabled streaming-server #streaming-port ?filter-stream filter-interface port cpu size "
+        "#max-packet-size #quick-rows ?quick-show-frame !?running")
 SCHEMAS = {
-    TOOL: ("set start stop clear", SUMMARY+" interface direction filter-operation "+" ".join(FILTERS)),
+    TOOL: ("set start stop clear", SUMMARY.replace("!only-headers !streaming-enabled ", "")
+           + " interface direction filter-operation " + " ".join(FILTERS) + LIVE),
     PACKET: ("", FRAME),
     CONNECTION: ("", "!src-address !src-port !dst-address !dst-port !ip-protocol !bytes !packets !resends !mss !capture-interface"),
     HOST: ("", "!address !rate !peak-rate !total !packets !sent !received !capture-interface"),
@@ -45,8 +49,8 @@ SCHEMAS = {
     LEGACY: ("", "!time !interface !channel !signal-strength !rate !dst !src !type !size !error !interval !capture-interface !direction"),
 }
 DEFAULTS = {
-    TOOL: {"file-name": "", "file-limit": 4096, "memory-limit": 512, "memory-scroll": True,
-           "direction": "any", "filter-operation": "and", "interface": "trace"},
+    TOOL: {"file-name": "", "file-limit": 1000, "memory-limit": 100, "memory-scroll": True,
+           "direction": "any", "filter-operation": "or", "interface": "trace"},
     RADIO: {"file-name": "", "file-limit": 4096, "memory-limit": 512, "memory-scroll": True,
             "interface": "trace", "multiple-channels": True, "receive-errors": False, "channel-time": "1s"},
 }
@@ -54,7 +58,9 @@ HINTS = {k: "Offline header analysis only. Use .pcap or .pcapng in private diagn
          "For PCAPNG choose a zero-based section/interface such as 0/1, or all. Limits are KiB. Stop cancels analysis. Payloads are never returned."
          for k in SCHEMAS}
 HINTS[RADIO] += " Use raw 802.11 or radiotap captures. Channel time groups records into intervals."
-HINTS[TOOL] += " Ethernet and Linux cooked captures. Direction requires cooked or Enhanced Packet metadata. Interface labels the input."
+HINTS[TOOL] = ("Source interface captures live traffic. Filter Interface limits it to some interfaces and File Name also writes a "
+               "PCAP file to private diagnostics. Source file analyzes a trace instead. " + HINTS[TOOL]
+               + " Ethernet and Linux cooked captures. Direction requires cooked or Enhanced Packet metadata. Interface labels the input.")
 HINTS[CONNECTION] += " A repeated TCP sequence with identical payload length is counted as a possible resend."
 HINTS[HOST] += " Rates are bit/s over the retained sample. Peak rate uses one-second buckets."
 RUN = Path("/run/openros-traces")
@@ -130,9 +136,20 @@ def _filter(row):
     return matches
 
 
+def _live(row):
+    """Whether the sniffer listens to interfaces. Settings saved before it could name a file to analyze."""
+    return (row.get("source") or ("file" if row["file-name"] else "interface")) == "interface"
+
+
 def _validate(tables):
     for path, rows in tables.items():
         row = rows[0]
+        if row.get("source", "") not in ("", "interface", "file"):
+            raise ValueError("Choose interface or file as the source")
+        if path==TOOL and _live(row):
+            import openros_tools_sniffer as sniffer
+            sniffer.validate(row)
+            continue
         if row["file-name"] and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,60}\.pcap(?:ng)?(?:\.b64)?", row["file-name"]):
             raise ValueError("Choose a simple PCAP or PCAPNG filename, optionally ending in .b64")
         provider.label(row["interface"])
@@ -579,6 +596,19 @@ def boot():
 def read(path):
     group = RADIO if path in (WIFI,RADIO,LEGACY) else TOOL
     with provider.locked(DB.name):
+        if group==TOOL:
+            row = DB.load()[TOOL][0]
+            if _live(row):
+                import openros_tools_sniffer as sniffer
+                running = sniffer.status()["running"]
+                if path==TOOL:
+                    return [{**row, "source":"interface", "running":running, "status":"running" if running else "stopped"}]
+                headers = [{k:v for k,v in item.items() if k!="raw"} for item in sniffer.packets()]
+                names = dict(socket.if_nameindex())
+                for item in headers:
+                    item.update({".id":"*%X"%item["num"], "time":"%.6f"%item["time"],
+                                 "interface":names.get(item["interface"],"")})
+                return _view(path,headers)
         state = _status(group)
         headers = state.pop("headers",[])
         if path in SINGLE:
@@ -598,8 +628,19 @@ def change(path,verb,attrs):
             if tables[path]!=previous[path]:
                 _save(path,{"status":"idle"})
         return DB.change(path,verb,attrs,apply=apply)
-    if attrs not in ({},{".id":"*1"}) or verb not in ("clear","start","stop"):
+    given = {k:v for k,v in attrs.items() if k!=".id"} if path==TOOL and verb=="start" else {}
+    if {k:v for k,v in attrs.items() if k not in given} not in ({},{".id":"*1"}) or verb not in ("clear","start","stop"):
         raise ValueError("Select a trace operation")
+    if path==TOOL:
+        with provider.locked(DB.name):
+            row = DB.load()[TOOL][0]
+        if given.keys() - {"filter-interface","direction","filter-operation","port","cpu","size",*FILTERS} or given and not _live(row):
+            raise ValueError("Start takes only filters")
+        row = {**row,**given}
+        if _live(row):
+            import openros_tools_sniffer as sniffer
+            {"start":lambda: sniffer.start(row), "stop":sniffer.stop, "clear":sniffer.clear}[verb]()
+            return {".id":"*1","accepted":True}
     with provider.locked(DB.name):
         previous = _status(path)
         if verb=="clear":

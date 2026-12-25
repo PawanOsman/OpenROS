@@ -1,0 +1,652 @@
+{
+  "caps-man/aaa": {
+    "stored": [
+      "mac-mode",
+      "mac-caching"
+    ]
+  },
+  "caps-man/access-list": {
+    "kinds": {},
+    "stored": [
+      "action",
+      "interface",
+      "radius-accounting",
+      "vlan-mode"
+    ]
+  },
+  "caps-man/actual-interface-configuration": {
+    "style": "detail",
+    "flags": [
+      [
+        1,
+        "M:master"
+      ],
+      [
+        1,
+        "D:dynamic"
+      ],
+      [
+        1,
+        "B:bound"
+      ],
+      [
+        1,
+        "X:disabled",
+        "I:inactive",
+        "R:running"
+      ]
+    ],
+    "readonly": {
+      "bound": "bool",
+      "master": "bool",
+      "running": "bool",
+      "inactive": "bool"
+    }
+  },
+  "caps-man/channel": {
+    "kinds": {
+      "reselect-interval": "time"
+    },
+    "stored": [
+      "secondary-frequency",
+      "control-channel-width",
+      "save-selected",
+      "skip-dfs-channels"
+    ]
+  },
+  "caps-man/configuration": {
+    "kinds": {
+      "disconnect-timeout": "time",
+      "frame-lifetime": "time",
+      "channel.reselect-interval": "time",
+      "security.group-key-update": "time"
+    },
+    "stored": [
+      "country",
+      "multicast-helper",
+      "distance",
+      "guard-interval",
+      "hw-protection-mode",
+      "installation",
+      "keepalive-frames",
+      "channel.secondary-frequency",
+      "channel.control-channel-width",
+      "channel.save-selected",
+      "channel.skip-dfs-channels",
+      "security.encryption",
+      "security.group-encryption",
+      "security.eap-methods",
+      "security.eap-radius-accounting",
+      "security.tls-mode",
+      "security.tls-certificate",
+      "datapath.vlan-mode",
+      "datapath.arp",
+      "datapath.bridge-horizon",
+      "datapath.local-forwarding"
+    ]
+  },
+  "caps-man/datapath": {
+    "stored": [
+      "vlan-mode",
+      "arp",
+      "bridge-horizon",
+      "local-forwarding"
+    ]
+  },
+  "caps-man/interface": {
+    "kinds": {
+      "configuration.disconnect-timeout": "time",
+      "configuration.frame-lifetime": "time",
+      "channel.reselect-interval": "time",
+      "security.group-key-update": "time"
+    },
+    "flags": [
+      [
+        1,
+        "M:master"
+      ],
+      [
+        1,
+        "D:dynamic"
+      ],
+      [
+        1,
+        "B:bound"
+      ],
+      [
+        1,
+        "X:disabled",
+        "I:inactive",
+        "R:running"
+      ]
+    ]
+  },
+  "caps-man/manager": {
+    "stored": [
+      "ca-certificate",
+      "package-path",
+      "upgrade-policy"
+    ]
+  },
+  "caps-man/manager/interface": {
+    "ids": {"first": "2"},
+    "defaults": {
+      "dynamic": "false"
+    }
+  },
+  "caps-man/provisioning": {
+    "defaults": {
+      "common-name-regexp": "",
+      "hw-supported-modes": "",
+      "identity-regexp": "",
+      "ip-address-ranges": "",
+      "name-prefix": "",
+      "slave-configurations": ""
+    },
+    "stored": [
+      "radio-mac",
+      "master-configuration",
+      "name-format",
+      "name-prefix"
+    ]
+  },
+  "caps-man/radio": {
+    "style": "brief",
+    "flags": [
+      [
+        1,
+        "L:local",
+        "P:provisioned"
+      ]
+    ],
+    "columns": [
+      "radio-mac",
+      "interface",
+      "remote-cap-name",
+      "remote-cap-identity"
+    ]
+  },
+  "caps-man/registration-table": {
+    "style": "brief",
+    "columns": [
+      "interface",
+      "ssid",
+      "mac-address",
+      "uptime",
+      "tx-rate",
+      "rx-rate",
+      "rx-signal"
+    ],
+    "readonly": {
+      "uptime": "time"
+    }
+  },
+  "caps-man/remote-cap": {
+    "style": "brief",
+    "columns": [
+      "address",
+      "name",
+      "board",
+      "version",
+      "state",
+      "radios"
+    ]
+  },
+  "caps-man/security": {
+    "kinds": {
+      "group-key-update": "time"
+    },
+    "stored": [
+      "encryption",
+      "group-encryption",
+      "eap-methods",
+      "eap-radius-accounting",
+      "tls-mode",
+      "tls-certificate"
+    ]
+  },
+  "interface/wifi": {
+    "kinds": {
+      "configuration.beacon-interval": "time",
+      "security.group-key-update": "time",
+      "security.ft-r0-key-lifetime": "time",
+      "security.ft-reassociation-deadline": "time",
+      "channel.reselect-interval": "time",
+      "channel.reselect-time": "clock",
+      "aaa.interim-update": "time"
+    },
+    "flags": [
+      [
+        1,
+        "M:master"
+      ],
+      [
+        1,
+        "D:dynamic"
+      ],
+      [
+        1,
+        "B:bound"
+      ],
+      [
+        1,
+        "X:disabled",
+        "I:inactive",
+        "R:running"
+      ]
+    ],
+    "stored": [
+      "arp",
+      "arp-timeout",
+      "disable-running-check",
+      "configuration.qos-classifier",
+      "configuration.station-roaming",
+      "configuration.hw-protection-mode",
+      "configuration.manager",
+      "channel.secondary-frequency",
+      "channel.skip-dfs-channels",
+      "channel.deprioritize-unii-3-4",
+      "channel.preamble-puncturing",
+      "channel.afc",
+      "security.encryption",
+      "security.group-encryption",
+      "security.wps",
+      "security.sae-max-failure-rate",
+      "security.eap-certificate-mode",
+      "security.eap-accounting",
+      "security.ft-preserve-vlanid",
+      "datapath.bridge",
+      "datapath.vlan-id",
+      "datapath.bridge-horizon",
+      "datapath.traffic-processing"
+    ]
+  },
+  "interface/wifi/aaa": {
+    "kinds": {
+      "interim-update": "time"
+    },
+    "stored": [
+      "interim-update"
+    ]
+  },
+  "interface/wifi/access-list": {
+    "stored": [
+      "interface",
+      "radius-accounting",
+      "vlan-id"
+    ]
+  },
+  "interface/wifi/cap": {
+    "stored": [
+      "discovery-interfaces",
+      "slaves-static",
+      "slaves-datapath",
+      "mld-static",
+      "mld-datapath",
+      "lock-to-caps-man"
+    ]
+  },
+  "interface/wifi/capsman": {
+    "stored": [
+      "ca-certificate",
+      "package-path",
+      "upgrade-policy"
+    ]
+  },
+  "interface/wifi/capsman/remote-cap": {
+    "style": "brief",
+    "columns": [
+      "address",
+      "identity",
+      "state",
+      "board-name",
+      "version"
+    ]
+  },
+  "interface/wifi/channel": {
+    "kinds": {
+      "reselect-interval": "time",
+      "reselect-time": "clock"
+    },
+    "stored": [
+      "secondary-frequency",
+      "skip-dfs-channels",
+      "deprioritize-unii-3-4",
+      "preamble-puncturing",
+      "afc"
+    ]
+  },
+  "interface/wifi/configuration": {
+    "kinds": {
+      "beacon-interval": "time",
+      "security.group-key-update": "time",
+      "security.ft-r0-key-lifetime": "time",
+      "security.ft-reassociation-deadline": "time",
+      "channel.reselect-interval": "time",
+      "channel.reselect-time": "clock",
+      "aaa.interim-update": "time"
+    },
+    "stored": [
+      "qos-classifier",
+      "station-roaming",
+      "hw-protection-mode",
+      "manager",
+      "channel.secondary-frequency",
+      "channel.skip-dfs-channels",
+      "channel.deprioritize-unii-3-4",
+      "channel.preamble-puncturing",
+      "channel.afc",
+      "security.encryption",
+      "security.group-encryption",
+      "security.wps",
+      "security.sae-max-failure-rate",
+      "security.eap-certificate-mode",
+      "security.eap-accounting",
+      "security.ft-preserve-vlanid",
+      "datapath.bridge",
+      "datapath.vlan-id",
+      "datapath.bridge-horizon",
+      "datapath.traffic-processing"
+    ]
+  },
+  "interface/wifi/datapath": {
+    "stored": [
+      "bridge",
+      "vlan-id",
+      "bridge-horizon",
+      "traffic-processing"
+    ]
+  },
+  "interface/wifi/network": {
+    "kinds": {
+      "beacon-interval": "time",
+      "security.group-key-update": "time",
+      "security.ft-r0-key-lifetime": "time",
+      "security.ft-reassociation-deadline": "time"
+    },
+    "defaults": {
+      "managed": "false"
+    }
+  },
+  "interface/wifi/network/radio": {
+    "kinds": {
+      "channel.reselect-interval": "time",
+      "channel.reselect-time": "clock"
+    },
+    "defaults": {
+      "managed": "false"
+    }
+  },
+  "interface/wifi/provisioning": {
+    "stored": [
+      "radio-mac",
+      "master-configuration",
+      "multi-link-mode",
+      "name-format",
+      "slave-name-format"
+    ]
+  },
+  "interface/wifi/radio": {
+    "style": "brief",
+    "flags": [
+      [
+        1,
+        "L:local"
+      ]
+    ],
+    "columns": [
+      "cap",
+      "radio-mac",
+      "interface"
+    ]
+  },
+  "interface/wifi/registration-table": {
+    "style": "brief",
+    "flags": [
+      [
+        1,
+        "A:authorized"
+      ]
+    ],
+    "columns": [
+      "interface",
+      "ssid",
+      "mac-address",
+      "uptime",
+      "signal"
+    ],
+    "readonly": {
+      "authorized": "bool",
+      "last-activity": "time",
+      "uptime": "time"
+    }
+  },
+  "interface/wifi/security": {
+    "kinds": {
+      "group-key-update": "time",
+      "ft-r0-key-lifetime": "time",
+      "ft-reassociation-deadline": "time"
+    },
+    "stored": [
+      "encryption",
+      "group-encryption",
+      "wps",
+      "sae-max-failure-rate",
+      "eap-certificate-mode",
+      "eap-accounting",
+      "ft-preserve-vlanid"
+    ]
+  },
+  "interface/wifi/security/multi-passphrase": {
+    "defaults": {
+      "expired": "false"
+    },
+    "stored": [
+      "vlan-id"
+    ]
+  },
+  "interface/wifi/steering": {
+    "stored": [
+      "2g-probe-delay"
+    ]
+  },
+  "interface/wireless": {
+    "style": "detail",
+    "flags": [
+      [
+        2,
+        "X:disabled",
+        "R:running"
+      ]
+    ],
+    "defaults": {
+      "security-profile": "default"
+    },
+    "stored": [
+      "country",
+      "interworking-profile",
+      "default-forwarding",
+      "default-authentication",
+      "wireless-protocol",
+      "wps-mode",
+      "arp",
+      "arp-timeout",
+      "frequency-mode"
+    ]
+  },
+  "interface/wireless/access-list": {
+    "defaults": {
+      "management-protection-key": "",
+      "private-pre-shared-key": "",
+      "private-key": "",
+      "vlan-id": "1",
+      "mac-address": "00:00:00:00:00:00"
+    },
+    "export": {
+      "never": [
+        "management-protection-key",
+        "private-pre-shared-key"
+      ],
+      "verbose": "*"
+    },
+    "stored": [
+      "interface",
+      "mac-address",
+      "forwarding",
+      "signal-range",
+      "allow-signal-out-of-range",
+      "ap-tx-limit",
+      "client-tx-limit",
+      "private-algo",
+      "vlan-mode",
+      "vlan-id"
+    ]
+  },
+  "interface/wireless/cap": {
+    "stored": [
+      "discovery-interfaces",
+      "static-virtual",
+      "lock-to-caps-man"
+    ]
+  },
+  "interface/wireless/channels": {
+    "stored": [
+      "width"
+    ]
+  },
+  "interface/wireless/connect-list": {
+    "stored": [
+      "connect",
+      "wireless-protocol",
+      "area-prefix",
+      "3gpp",
+      "interworking",
+      "iw-asra",
+      "iw-authentication-types",
+      "iw-connection-capabilities",
+      "iw-esr",
+      "iw-hessid",
+      "iw-hotspot20",
+      "iw-hotspot20-dgaf",
+      "iw-internet",
+      "iw-ipv4-availability",
+      "iw-ipv6-availability",
+      "iw-network-type",
+      "iw-realms",
+      "iw-roaming-ois",
+      "iw-uesa",
+      "iw-venue"
+    ]
+  },
+  "interface/wireless/interworking-profiles": {
+    "defaults": {
+      "3gpp-raw": "",
+      "domain-names": "",
+      "operational-classes": "",
+      "realms-raw": "",
+      "roaming-ois": ""
+    },
+    "stored": [
+      "hessid",
+      "wan-symmetric",
+      "wan-at-capacity",
+      "wan-downlink",
+      "wan-downlink-load",
+      "wan-uplink",
+      "wan-uplink-load",
+      "wan-measurement-duration",
+      "venue",
+      "wan-status"
+    ]
+  },
+  "interface/wireless/nstreme-dual": {
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/wireless/registration-table": {
+    "style": "brief",
+    "columns": [
+      "interface",
+      "radio-name",
+      "mac-address",
+      "ap",
+      "signal-strength",
+      "tx-rate",
+      "uptime"
+    ],
+    "readonly": {
+      "802.1x-port-enabled": "bool",
+      "ap": "bool",
+      "management-protection": "bool",
+      "wds": "bool",
+      "wmm-enabled": "bool",
+      "wmm-ps-enabled": "bool",
+      "nstreme": "bool",
+      "nstreme-plus": "bool",
+      "compression": "bool",
+      "last-activity": "time",
+      "uptime": "time"
+    }
+  },
+  "interface/wireless/security-profiles": {
+    "kinds": {
+      "group-key-update": "time"
+    },
+    "defaults": {
+      "authentication-types": "",
+      "default": "false",
+      "management-protection-key": "",
+      "mschapv2-username": "",
+      "mschapv2-password": "",
+      "static-key-0": "",
+      "static-key-1": "",
+      "static-key-2": "",
+      "static-key-3": "",
+      "static-sta-private-key": "",
+      "static-transmit-key": "key-0",
+      "wpa-pre-shared-key": "",
+      "wpa2-pre-shared-key": ""
+    },
+    "stored": [
+      "unicast-ciphers",
+      "group-ciphers",
+      "management-protection",
+      "eap-methods",
+      "tls-mode",
+      "tls-certificate",
+      "supplicant-identity",
+      "radius-mac-authentication",
+      "radius-mac-accounting",
+      "radius-mac-format",
+      "radius-mac-mode",
+      "radius-mac-caching",
+      "radius-called-format",
+      "radius-eap-accounting",
+      "interim-update",
+      "static-algo-0",
+      "static-algo-1",
+      "static-algo-2",
+      "static-algo-3",
+      "static-transmit-key",
+      "static-sta-private-algo"
+    ]
+  },
+  "interface/wireless/sniffer/packet": {
+    "style": "brief",
+    "columns": [
+      "interface",
+      "time",
+      "channel",
+      "src",
+      "dst",
+      "type",
+      "signal-at-rate"
+    ]
+  },
+  "interface/wireless/wds": {
+    "defaults": {
+      "running": "false"
+    }
+  }
+}

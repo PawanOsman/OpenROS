@@ -1,23 +1,22 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Bounded Netwatch monitoring of explicitly enabled IP endpoints."""
+"""Bounded Netwatch monitoring of explicitly enabled endpoints."""
 from datetime import datetime, timezone
 import hashlib
 import ipaddress as ip
 import json
-import math
 import re
 import statistics
-import subprocess
-import syslog
 import time
 
+from openros_logging import note
 import openros_observer_services as services
+import openros_tools_live as live
 
 WATCH = "tool/netwatch"
 FIELDS = ("name *host type src-address interval timeout start-delay startup-delay ?ignore-initial-up "
-          "up-script down-script test-script script-policy "
+          "~up-script ~down-script ~test-script "
           "?ignore-initial-down packet-interval #packet-count #packet-size thr-max thr-avg thr-stdev "
           "thr-jitter #thr-loss-percent #thr-loss-count #ttl ?accept-icmp-time-exceeded ?early-success-detection "
           "?early-failure-detection ?disabled comment !status !since !last-check !time-exceeded-count !early-result "
@@ -28,10 +27,12 @@ DEFAULTS = {"type": "simple", "interval": "30s", "timeout": "2s", "start-delay":
             "packet-count": 1, "packet-size": 56, "packet-interval": "500ms", "ttl": 64,
             "thr-loss-percent": 100, "disabled": True}
 LATENCY = ("max", "avg", "jitter", "stdev")
-HINT = ("Enable one authorized endpoint. Use simple, icmp, tcp-conn, http-get or https-get with an IP address. "
+INTERVAL, WAIT, SPACING, MAX_ROWS = (1, 86400), services.WAIT, (0.02, 10), 64
+HINT = ("Enable one authorized endpoint. Use simple, icmp, tcp-conn, http-get or https-get with an IP address or a host name, "
+        "with %interface or @vrf where one is needed. "
         "DNS requires a hostname, DNS server IP and optional A, AAAA, NS or MX record type. "
-        "Timers accept ms, s, m or h. HTTPS verifies the certificate. Optional scripts use saved names only. "
-        "Test Script runs after each probe. Up and Down scripts run on transitions. Default policy is read.")
+        "Timers accept ms, s, m or h. HTTPS verifies the certificate. Scripts are the name of a saved script or inline source. "
+        "Test Script runs after each probe. Up and Down scripts run on transitions.")
 
 
 def duration(text, low, high):
@@ -63,37 +64,42 @@ def endpoint(text):
     return address
 
 
+def target(text):
+    """The address, or None for a host name, of an endpoint with an optional interface. Nothing is looked up here."""
+    host, scoped, link = text.replace("@", "%", 1).partition("%")
+    if scoped and not live.DEVICE.fullmatch(link):
+        raise ValueError("Use %interface or @vrf after the address")
+    try:
+        address = ip.ip_address(host)
+    except ValueError:
+        if services._hostname(host).rpartition(".")[2].isdigit():
+            raise ValueError("Use a valid IP address or host name") from None
+        return None
+    return address if scoped and address.version == 6 and address.is_link_local else endpoint(host)
+
+
 def validate(rows):
-    if len(rows) > 16:
-        raise ValueError("Netwatch supports at most 16 endpoints")
-    seen = set()
+    if len(rows) > MAX_ROWS:
+        raise ValueError(f"Netwatch supports at most {MAX_ROWS} endpoints")
     for row in rows:
-        if row.get("script-policy","read") not in ("read","read,write"):
-            raise ValueError("Use read or read,write for the Netwatch event policy")
         for field in ("test-script","up-script","down-script"):
-            if row.get(field) and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,62}",row[field]):
-                raise ValueError("Select a saved Netwatch script by name")
+            if row.get(field):
+                from openros_script_events import validate_lease_script
+                validate_lease_script(row[field])
         if row["type"] in ("simple", "icmp"):
-            host = endpoint(row["host"])
-            if row.get("src-address") and endpoint(row["src-address"]).version != host.version:
+            host = target(row["host"])
+            if row.get("src-address") and host and endpoint(row["src-address"]).version != host.version:
                 raise ValueError("Source and target address families differ")
-            key = ("icmp", host)
         else:
-            key = services.validate(row, endpoint, duration)
-        if key in seen:
-            raise ValueError("Only one Netwatch entry per service endpoint")
-        seen.add(key)
-        duration(row["interval"], 10, 86400)
-        duration(row["timeout"], 0.2, 5)
+            services.validate(row, endpoint, target, duration)
+        duration(row["interval"], *INTERVAL)
+        duration(row["timeout"], *WAIT)
         duration(row["start-delay"], 0, 86400)
         duration(row["startup-delay"], 0, 86400)
-        duration(row["packet-interval"], 0.2, 1)
-        count = row["packet-count"]
-        if row["type"] == "simple" and count != 1:
-            raise ValueError("Select simple for one echo or icmp for multiple packets")
-        if not 1 <= count <= 5 or not 1 <= row["ttl"] <= 255 or not 24 <= row["packet-size"] <= 1200:
-            raise ValueError("Use 1–5 packets, TTL 1–255 and a 24–1200 byte payload")
-        if row["thr-loss-percent"] > 100 or row.get("thr-loss-count", 0) > count:
+        duration(row["packet-interval"], *SPACING)
+        if not 1 <= row["packet-count"] <= 1000 or not 1 <= row["ttl"] <= 255 or not 24 <= row["packet-size"] <= 65535:
+            raise ValueError("Use 1–1000 packets, TTL 1–255 and packets of 24–65535 bytes")
+        if row["thr-loss-percent"] > 100:
             raise ValueError("Invalid loss threshold")
         for metric in LATENCY:
             if row.get("thr-" + metric):
@@ -106,77 +112,56 @@ def signature(row):
 
 
 def _ping(row):
-    """No shell, DNS lookup, target list, user flags or unbounded output."""
-    address = endpoint(row["host"])
-    spacing = duration(row["packet-interval"], 0.2, 1)
-    wait = duration(row["timeout"], 0.2, 5)
-    count = row["packet-count"]
-    deadline = math.ceil((count - 1) * spacing + wait)
-    args = ["ping", "-" + str(address.version), "-n", "-c", "1", "-s", str(row["packet-size"]),
-            "-i", str(spacing), "-W", str(wait), "-w", str(deadline), "-t", str(row["ttl"])]
-    if row.get("src-address"):
-        args.extend(["-I", str(endpoint(row["src-address"]))])
-    sent = received = lost = exceeded = 0
-    readings, pending = [], []
-    due = time.monotonic()
-    finish = due + deadline + 1
+    """Send echo requests. An early decision skips only requests whose answer cannot change the result."""
+    address, link = live.target(row["host"], names=True)
+    spacing, wait, count = duration(row["packet-interval"], *SPACING), duration(row["timeout"], *WAIT), row["packet-count"]
+    # The size of the whole packet, which holds at least the headers.
+    size = max(row["packet-size"], 48 if address.version == 6 else 28)
     threshold = min(row.get("thr-loss-count", count), int(row["thr-loss-percent"] * count / 100), count - 1)
-    early = ""
+    sent = received = lost = exceeded = 0
+    readings, waiting, early, refused, due = [], {}, "", "", time.monotonic()
+    echo = live.Echo(address, link, row.get("src-address", ""), ttl=row["ttl"])
     try:
-        while sent < count or pending:
+        while sent < count or waiting:
             now = time.monotonic()
-            if now > finish:
-                return {"status": "error", "reason": "Echo deadline exceeded"}
-            for proc in list(pending):
-                if proc.poll() is None:
-                    continue
-                pending.remove(proc)
-                text = proc.communicate()[0][:16384].decode("ascii", errors="ignore")
-                stats = re.search(r"1 packets transmitted,\s*([01]) received", text)
-                ttl = bool(re.search(r"(time to live exceeded|time exceeded|hop limit exceeded)", text, re.I))
-                if proc.returncode not in (0, 1) or not stats:
-                    return {"status": "error", "reason": "Cannot send echo or read ping statistics"}
-                if stats[1] == "1":
-                    received += 1
-                    reading = re.search(r"\btime[=<](\d+(?:\.\d+)?)\s*ms", text)
-                    if reading:
-                        readings.append(float(reading[1]))
-                elif ttl and row.get("accept-icmp-time-exceeded"):
-                    received += 1
-                    exceeded += 1
-                else:
-                    lost += 1
-            # Never label an outstanding response as lost. Early decisions
-            # skip only unsent echoes with a mathematically settled result.
-            if sent < count:
-                if not pending and row.get("early-failure-detection"):
-                    if lost > threshold or (readings and row.get("thr-max") and
-                                            max(readings) > duration(row["thr-max"], 0.001, 60)*1000):
-                        early = "failure"
-                        break
-                if (not pending and row.get("early-success-detection") and count - received <= threshold
-                        and not any(row.get("thr-" + k) for k in LATENCY)):
+            for seq in [seq for seq, start in waiting.items() if now - start > wait]:
+                del waiting[seq]
+                lost += 1
+            if sent < count and not waiting:
+                slow = readings and row.get("thr-max") and max(readings) > 1000 * duration(row["thr-max"], 0.001, 60)
+                if row.get("early-failure-detection") and (lost > threshold or slow):
+                    early = "failure"
+                    break
+                if (row.get("early-success-detection") and count - received <= threshold
+                        and not any(row.get("thr-" + key) for key in LATENCY)):
                     early = "success"
                     break
-                if now >= due:
-                    pending.append(subprocess.Popen([*args, str(address)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                    stderr=subprocess.DEVNULL, env={"LC_ALL": "C",
-                                                    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}))
-                    sent += 1
-                    due = now + spacing
-            if pending or sent < count:
-                time.sleep(0.02)
+            if sent < count and now >= due:
+                refused = echo.send(sent, size)
+                if refused:
+                    lost += 1
+                else:
+                    waiting[sent] = time.monotonic()
+                sent, due = sent + 1, now + spacing
+            for seq, _, _, _, status in echo.receive(0.02):
+                if seq not in waiting:
+                    continue
+                elapsed = 1000 * (time.monotonic() - waiting.pop(seq))
+                if not status:
+                    readings.append(elapsed)
+                    received += 1
+                elif status == "TTL exceeded" and row.get("accept-icmp-time-exceeded"):
+                    received, exceeded = received + 1, exceeded + 1
+                else:
+                    lost, refused = lost + 1, status
     finally:
-        for proc in pending:
-            if proc.poll() is None:
-                proc.kill()
-            proc.communicate()
+        echo.close()
     out = {"sent-count": sent, "response-count": received, "loss-count": lost,
-           "time-exceeded-count": exceeded, "early-result": early,
-           "loss-percent": round(100 * lost / sent, 3)}
+           "time-exceeded-count": exceeded, "early-result": early, "loss-percent": round(100 * lost / max(1, sent), 3),
+           "ip-address" if address.version == 4 else "ipv6-address": str(address)}
     reasons = []
     if not received:
-        reasons.append("no reply")
+        reasons.append(refused or "no reply")
     if lost > row.get("thr-loss-count", count) or lost * 100 > row["thr-loss-percent"] * sent:
         reasons.append("loss")
     if len(readings) != received and any(row.get("thr-" + key) for key in LATENCY):
@@ -192,7 +177,47 @@ def _ping(row):
 
 
 def probe(row):
-    return services.probe(row, duration) if row["type"] in services.SERVICES else _ping(row)
+    if row["type"] == "simple":
+        # One echo, which any answer satisfies. The limits belong to the other types.
+        row = {**{key: value for key, value in row.items() if not key.startswith("thr-")}, "packet-count": 1, "thr-loss-percent": 100}
+    try:
+        return services.probe(row, duration) if row["type"] in services.SERVICES else _ping(row)
+    except ValueError as exc:
+        # A name that does not resolve or an interface that is gone: the endpoint cannot be reached.
+        return {"status": "down", "reason": str(exc)[:200]}
+
+
+def title(row):
+    """What the log and the scripts call an endpoint."""
+    return row.get("name") or f"type: {row['type'].replace('-', '_')}, host: {row['host']}"
+
+
+def seen(row, result):
+    """The variables of the scripts. All are texts, and times are in microseconds or, as set, in hundredths of a second."""
+    values = {"id": row[".id"], "name": title(row), "comment": row.get("comment", ""), "host": row["host"],
+              "type": row["type"].replace("-", "_"), "status": result["status"] if result["status"] in ("up", "down") else "unknown",
+              "since": f"{datetime.fromisoformat(result['since']).astimezone():%Y-%m-%d %H:%M:%S}",
+              "done-tests": result["done-tests"], "failed-tests": result["failed-tests"],
+              "interval": round(duration(row["interval"], *INTERVAL) * 100), "timeout": round(duration(row["timeout"], *WAIT) * 100)}
+    if row["type"] == "icmp":
+        values.update({key: round(result[key]) for key in ("sent-count", "response-count", "loss-count", "loss-percent") if key in result})
+    names = {f"rtt-{key}": f"rtt-{key}" for key in ("avg", "min", "max", "jitter", "stdev")} if row["type"] == "icmp" else {
+        "tcp-connect-time": "tcp-connect-time", **({"http-resp-time": "http-response-time"} if row["type"].startswith("http") else {})
+        } if row["type"] in ("tcp-conn", "http-get", "https-get") else {}
+    values.update({name: micro(result.get(key)) for name, key in names.items()})
+    if row["type"].startswith("http"):
+        values["http-status-code"] = result.get("http-status") or 0
+    if row["type"] == "dns":
+        values["ip"] = result.get("ip-address") or result.get("ipv6-address") or ""
+    return {key: str(value) for key, value in values.items()}
+
+
+def micro(value):
+    """A time such as 1.250ms in microseconds. 0 for one that was not measured."""
+    try:
+        return round(float(str(value).removesuffix("ms")) * 1000)
+    except ValueError:
+        return 0
 
 
 def completed(row, previous, result):
@@ -207,9 +232,8 @@ def completed(row, previous, result):
     if change and (previous or not row.get("ignore-initial-" + status)):
         if status in ("up","down"):
             out["_transition"] = status
-        message = f"Netwatch {row.get('name', row['host'])} {status}"
-        out["last-change"] = now + " " + message
-        syslog.syslog(syslog.LOG_NOTICE if status == "up" else syslog.LOG_WARNING, message)
+        out["last-change"] = f"{now} Netwatch {row.get('name', row['host'])} {status}"
+        note("netwatch", "info", f"event {status} [ {title(row)} ]")
         if previous:
             from openros_mail import netwatch
             netwatch(row["host"], status)

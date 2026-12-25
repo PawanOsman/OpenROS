@@ -12,11 +12,7 @@ SET, ADD, REMOVE = 0xFE0003, 0xFE0005, 0xFE0006
 CLIENT, SERVER, LEASE = "ip/dhcp-client", "ip/dhcp-server", "ip/dhcp-server/lease"
 WRITABLE = {CLIENT: {SET}, SERVER: {ADD, SET, REMOVE}, LEASE: {ADD, REMOVE}}
 
-PATHS = {
-    (84, 51): "ip/dhcp-client",
-    (84, 52): "ip/dhcp-server",
-    (84, 53): "ip/dhcp-server/lease",
-}
+MENUS = CLIENT, SERVER, LEASE
 
 # Keep the GUI and the M2 fields in the same order. These are OpenROS-local
 # field numbers, with standard flags for disabled objects and dynamic leases.
@@ -31,23 +27,6 @@ VIEWS = {
         ("Host Name", "host-name", 162), ("Server", "server", 126),
         ("Active Address", "active-address", 142))),
 }
-
-
-def menus():
-    from openros_winbox_gui import field, page
-
-    pages = []
-    for path, base in PATHS.items():
-        title, _, columns = VIEWS[base]
-        fields = []
-        for n, (label, _, width) in enumerate(columns, 1):
-            options = {"ro": 1} if base == CLIENT or (base == LEASE and n not in (1, 2, 5)) else {}
-            fields.append(field(label, "string", f"s{n:x}", width=width, **options))
-        fields.append({"type": "dynamic" if base == LEASE else "enable"})
-        options = {"nonaddable": 1} if ADD not in WRITABLE[base] else {}
-        pages.append(page(title, list(path), fields, group="IP", nameval=columns[0][0],
-                          refetchonchange=1, autorefresh=5000, **options))
-    return pages
 
 
 def records(base):

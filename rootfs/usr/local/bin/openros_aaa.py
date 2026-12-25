@@ -27,7 +27,7 @@ HINTS = {BASE: "Allowlisted HTTPS monitoring via mutually authenticated RadSec. 
                "Group read allows health, identity, clock and resource. Group health allows only health and resource. "
                "An interim update of 60–3600 seconds aggregates accounting by user and source until idle. Zero "
                "uses separate Start and Stop per GET. Every request requires fresh authentication."}
-DEFAULT = {"use-radius": False, "accounting": False, "default-group": "read", "allowed-users": "",
+DEFAULT = {"use-radius": False, "accounting": True, "default-group": "read", "allowed-users": "",
            "address": "", "port": 2083, "tls-name": "", "ca-certificate": "", "client-certificate": "", "exclude-groups": "",
            "interim-update": 0, "idle-timeout": 300}
 KEY = "management-aaa"

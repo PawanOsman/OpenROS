@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
 """Read FRR operational views and probe one explicit kernel next hop."""
+import ctypes
 import fcntl
 import ipaddress as ip
 import json
 import math
+import os
 from pathlib import Path
 import re
+import socket
+import struct
 import subprocess
 import time
 
@@ -25,6 +29,7 @@ SCHEMAS = {
           "!check-gateway !?gateway-check-ok !?interface-ok !last-check !status"),
 }
 CACHE = Path("/run/openros-gateway-checks.json")
+PIDFD_GETFD = 438  # the number of the system call, on every processor
 ROUTE_ATTRIBUTES = (
     " !contribution !route-cost !route-tag !uptime !kernel-metric !?offloaded !selection-reason"
     " !ospf-metric !ospf-type !ospf-area !isis-metric !isis-type !out-label !nexthop-group-id"
@@ -102,6 +107,119 @@ def _route_snapshot(show, daemon, command):
     return data if isinstance(data, dict) else {}
 
 
+def offers(show, family):
+    """Every route that zebra knows, the ones it does not use too: (table, network, route)."""
+    found = []
+    for vrf, prefixes in _route_snapshot(show, "zebra", f"show {family} route vrf all json").items():
+        for prefix, candidates in prefixes.items() if isinstance(prefixes, dict) else ():
+            for route in candidates if isinstance(candidates, list) else ():
+                if isinstance(route, dict):
+                    found.append(("main" if vrf == "default" else vrf, prefix, route))
+    return found
+
+
+def distances(offered):
+    """The distance of every route that FRR installed: {(table, network): number}. Linux has one metric for them all."""
+    return {(table, prefix): str(route["distance"]) for table, prefix, route in offered
+            if route.get("installed") and str(route.get("distance", "")).isdecimal()}
+
+
+# The protocols by their names in zebra, and as openros_network.route_rows calls them.
+SOURCES = {"bgp": "bgp", "rip": "rip", "ripng": "rip", "ospf": "ospf", "ospf6": "ospf", "isis": "isis"}
+# More networks than this are listed without the paths that BGP itself did not choose.
+WHOLE = 8192
+
+
+def _hops(route):
+    """The ways of a route: (gateway, interface, what the gateway leads to). BGP names routers that lie behind others.
+    A gateway that nothing leads to is a way without the last part."""
+    ways = []
+    for hop in route.get("nexthops") or ():
+        if not isinstance(hop, dict) or hop.get("duplicate"):
+            continue
+        way = hop.get("ip") or "", hop.get("interfaceName") or ""
+        if hop.get("resolver"):
+            if ways and ways[-1][2] is not None:
+                ways[-1][2].append(way)
+        else:
+            # zebra finds no way to a gateway in a network that the route itself is for. An interface leads there all the same.
+            ways.append((*way, [] if hop.get("active") or way[1] else None))
+    return ways
+
+
+def _through(way):
+    return "%".join(filter(None, way))
+
+
+def recursive(offered):
+    """The routers that the routes of BGP name, where these are not neighbors: {(table, network): {way out: router}}."""
+    found = {}
+    for table, prefix, route in offered:
+        if route.get("protocol") == "bgp" and route.get("installed"):
+            for gateway, _, behind in _hops(route):
+                for way in behind or ():
+                    found.setdefault((table, prefix), {})[_through(way)] = gateway
+    return found
+
+
+def losing(offered):
+    """The routes of the protocols that wait behind a better one, one row for each way, as openros_network.route_rows."""
+    rows = []
+    for table, prefix, route in offered:
+        source = SOURCES.get(route.get("protocol"))
+        if not source or route.get("installed") or route.get("failed"):
+            continue
+        ways = _hops(route)
+        for gateway, device, behind in ways:
+            if route["protocol"] == "ospf" and gateway in ("", "0.0.0.0"):
+                continue  # ospfd offers the networks of this router as well.
+            through = "" if behind is None else _through(behind[0] if behind else (gateway, device))
+            rows.append(_waiting(table, prefix, source, route.get("distance"), gateway, device, through, len(ways) > 1))
+    return rows
+
+
+def _waiting(table, prefix, source, distance, gateway, device, through, several=False):
+    return {".id": f"waits {table} {prefix} {source} {gateway}%{device}", "dst-address": prefix, "gateway": gateway,
+            "interface": device, "immediate-gateway": through, "routing-table": table, "belongs-to": source,
+            "told-distance": str(distance), "distance": distance, "ecmp": several, "dynamic": True, "active": False,
+            "candidate": bool(through), "nexthops": through}
+
+
+def unchosen(show, family, offered, connected):
+    """The paths of peers that bgpd did not choose, so that zebra never hears of them. connected: gives the interface
+    whose network an address is in."""
+    if len(offered) > WHOLE:
+        return []
+    rows = []
+    data = _route_snapshot(show, "bgpd", f"show bgp vrf all {'ipv4' if family == 'ip' else 'ipv6'} unicast json")
+    for vrf, table in data.items():
+        for prefix, paths in (table.get("routes") or {}).items() if isinstance(table, dict) else ():
+            for path in paths if isinstance(paths, list) else ():
+                if path.get("bestpath") or path.get("multipath") or not path.get("valid") or path.get("peerId") in (None, "", "(unspec)"):
+                    continue
+                gateway = next((hop["ip"] for hop in path.get("nexthops") or () if hop.get("used") and hop.get("ip")), "")
+                if gateway in ("", "0.0.0.0", "::"):
+                    continue
+                name = "main" if vrf == "default" else vrf
+                device = connected(name, gateway)
+                rows.append(_waiting(name, prefix, "bgp", 20 if path.get("pathFrom") == "external" else 200, gateway, "",
+                                     _through((gateway, device)) if device else gateway))  # bgpd calls it valid, so a route leads there.
+    return rows
+
+
+def heard(show, family):
+    """What the peers of BGP say about their routes: {(table, network, next hop, peer): path}. Nothing for a large table."""
+    found, data = {}, _route_snapshot(show, "bgpd", f"show bgp vrf all {'ipv4' if family == 'ip' else 'ipv6'} unicast json")
+    for vrf, table in data.items():
+        routes = (table.get("routes") or {}) if isinstance(table, dict) else {}
+        for prefix, paths in routes.items() if len(routes) <= WHOLE else ():
+            for path in paths if isinstance(paths, list) else ():
+                for hop in path.get("nexthops") or ():
+                    if path.get("peerId") not in (None, "", "(unspec)") and hop.get("ip"):
+                        found["main" if vrf == "default" else vrf, prefix, hop["ip"], path["peerId"]] = path
+    return found
+
+
 def route_table(rows, show, item):
     """Enrich kernel routes and include protocol candidates that lost selection."""
     from collections import defaultdict
@@ -167,6 +285,8 @@ def route_table(rows, show, item):
                         row.update(attrs, **{"belongs-to": proto, "kernel-metric": row["metric"]})
                         if "metric" in route:
                             row["metric"] = route["metric"]
+                        if "distance" in route:
+                            row["distance"] = route["distance"]
                     continue
                 ident = ("rib", vrf, prefix, proto, route.get("instance"), route.get("distance"), route.get("metric"), via)
                 first = hops[0] if len(hops) == 1 else {}
@@ -179,6 +299,114 @@ def route_table(rows, show, item):
                 entry[".id"] = "*R" + entry[".id"][1:]
                 rows.append(entry)
     return rows
+
+
+def traffic(process):
+    """What the TCP connections of a program carried: {(own address, port, address of the peer, port): (bytes sent, bytes
+    received)}. The kernel tells that only to one that holds the connection, so each is borrowed for a moment."""
+    found = {}
+    if not process or socket.getdefaulttimeout() is not None:
+        return found  # Python would change how the connection waits, for its owner too.
+    try:
+        handle = os.pidfd_open(int(process))
+    except OSError:
+        return found
+    try:
+        call = ctypes.CDLL(None, use_errno=True).syscall
+        for entry in list(Path(f"/proc/{process}/fd").iterdir()):
+            try:
+                number = call(PIDFD_GETFD, handle, int(entry.name), 0) if os.readlink(entry).startswith("socket:") else -1
+                if number < 0:
+                    continue
+                with socket.socket(fileno=number) as link:
+                    if link.type == socket.SOCK_STREAM and link.family in (socket.AF_INET, socket.AF_INET6):
+                        ends = [part for end in (link.getsockname(), link.getpeername()) for part in (_plain(end[0]), end[1])]
+                        info = link.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
+                        if len(info) >= 216:
+                            received, sent, again = (struct.unpack_from("=Q", info, place)[0] for place in (128, 200, 208))
+                            found[tuple(ends)] = sent - again, received
+            except OSError:
+                continue  # one that listens, or that was closed meanwhile
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+    return found
+
+
+def _plain(address):
+    """An address without its interface. IPv4 has a form of its own in a program that serves both families."""
+    address = ip.ip_address(address.partition("%")[0])
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def _marks(text):
+    """The options of a link state, the lowest bit first."""
+    return "|".join(re.sub("[^A-Za-z0-9]", "", word) for word in reversed(str(text or "").split("|")) if re.search("[A-Za-z]", word))
+
+
+def _dotted(value):
+    return str(int(ip.IPv4Address(value))) if re.fullmatch(r"\d+(\.\d+){3}", str(value)) else str(value)
+
+
+# The kinds of links in a router link state.
+_LINKS = {"anotherrouterpointtopoint": "point-to-point", "pointtopoint": "point-to-point", "atransitnetwork": "network",
+          "transitnetwork": "network", "stubnetwork": "stub", "avirtuallink": "virtual-link", "virtuallink": "virtual-link"}
+
+
+def lsa_text(version, kind, body):
+    """The contents of an OSPF link state in lines of name=value, as the reference writes them. None for a kind it does not have."""
+    def line(depth=0, **values):
+        return "    " * depth + " ".join(f"{key.replace('_', '-')}={value}" for key, value in values.items() if value is not None) + "\n"
+
+    def linked(entry):
+        return _LINKS.get(re.sub("[^a-z]", "", str(entry.get("linkType", entry.get("type"))).lower()), "unknown")
+    alone, v6 = lambda prefix: str(prefix).removesuffix("/128"), version == 3
+    options, metric = _marks(body.get("options")), body.get("tos0Metric", body.get("metric"))
+    if kind == "router":
+        flags = body.get("flags") or 0
+        bits = _marks("|".join(str(body.get("bits") or ""))) if v6 else "|".join(
+            word for bit, word in ((1, "B"), (2, "E"), (4, "V"), (16, "Nt")) if isinstance(flags, int) and flags & bit)
+        text = line(options=options, bits=bits or None)
+        if v6:
+            for entry in body.get("lsaDescription") or ():
+                text += line(1, type=linked(entry), iface_id=_dotted(entry.get("interfaceId")), neighbor_iface_if=_dotted(
+                    entry.get("neighborInterfaceId")), neighbor_router_id=entry.get("neighborRouterId"), metric=entry.get("metric"))
+            return text
+        links = body.get("routerLinks") or {}
+        for name in sorted(links, key=lambda name: int(re.sub("[^0-9]", "", name) or 0)):
+            entry = links[name]
+            text += line(1, type=linked(entry), id=next((entry[key] for key in (
+                "designatedRouterAddress", "neighborRouterId", "networkAddress") if key in entry), None),
+                data=entry.get("networkMask", entry.get("routerInterfaceAddress")), metric=entry.get("tos0Metric"))
+        return text
+    mask = str(ip.ip_network(f"0.0.0.0/{body['networkMask']}").netmask) if str(body.get("networkMask", "")).isdecimal() else None
+    if kind == "network":
+        routers = body.get("attachedRouter") if v6 else body.get("attachedRouters")
+        return line(**({"options": options} if v6 else {"netmask": mask})) + "".join(line(1, router_id=router) for router in routers or ())
+    if kind == "inter-area-prefix":
+        return line(**({"prefix": alone(body.get("prefix"))} if v6 else {"netmask": mask})) + line(metric=metric)
+    if kind == "inter-area-router":
+        return (line(router_id=body.get("destinationRouterId")) + line(metric=metric) + line(options=options)) if v6 else f"metric={metric}"
+    if kind in ("external", "nssa"):
+        second = "E" in str(body.get("bits") or "") if v6 else body.get("metricType") == "E2"
+        cost = line(metric=f"{metric} type-{2 if second else 1}")
+        if v6:
+            forward = body.get("forwardingAddress")
+            return (line(prefix=alone(body.get("prefix"))) + (line(forwarding_address=forward) if forward not in (None, "::") else "")
+                    + cost + line(tag=body.get("externalRouteTag", body.get("tag", 0))))
+        return ((line(options=options) if kind == "external" else "") + line(netmask=mask)
+                + line(forwarding_address=body.get("forwardAddress", body.get("nssaForwardAddress", "0.0.0.0"))) + cost
+                + line(route_tag=body.get("externalRouteTag", 0)))
+    if kind == "link" and v6:
+        return (line(options=options) + line(address=body.get("linkLocalAddress")) + line(priority=body.get("priority")) + "prefixes=\n"
+                + "".join(f"    {alone(entry.get('prefix'))}\n" for entry in body.get("prefix") or ()))
+    if kind == "intra-area-prefix":
+        return (line(ref_type=str(body.get("reference", "")).lower()) + line(ref_id=body.get("referenceId"))
+                + line(ref_router_id=body.get("referenceAdv")) + "".join(
+                    line(1, prefix=alone(entry.get("prefix")), options=_marks(entry.get("prefixOption")) or None)
+                    for entry in body.get("prefix") or ()))
+    return None
 
 
 def _lsa_properties(entry):
@@ -467,6 +695,8 @@ def probe(attrs, item, cfg):
         def seconds(value):
             return int(value[:-2]) / 1000 if str(value).endswith("ms") else int(value)
         interval, timeout = seconds(interval), seconds(timeout)
+        # Someone waits for this answer. The check of a route takes its time, this one is over within 12 seconds.
+        interval, count = min(interval, 2), min(count, 5)
         deadline = math.ceil(interval * (count - 1) + timeout)
         link = _gateway_link(dev)
         if not link or not row["interface-ok"]:

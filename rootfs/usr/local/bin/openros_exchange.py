@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
 """Explicit LAN TFTP exports and bounded rsync jobs with optional paired peers."""
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import fcntl
 import struct
@@ -39,14 +39,14 @@ SCHEMAS = {
              "!published-bytes !published-files !received-bytes !received-files"),
 }
 DEFAULTS = {
-    SERVICE: {"enabled": False, "interface": "", "listen-address": "", "max-block-size": 512},
+    SERVICE: {"enabled": False, "interface": "", "listen-address": "", "max-block-size": 4096},
     RULE: {"disabled": True, "read-only": True, "allow": False},
     ENGINE: {"enabled": False},
     SYNC: {"remote-address": "localhost", "mode": "push", "interval": 300, "disabled": True},
 }
 HINTS = {
-    RULE: "First match wins. Use one exact filename and up to eight LAN sources, hosts, /24–/32 or "
-          "first-last within one /24. Write access requires one exact source. TFTP is unauthenticated. "
+    RULE: "First match wins. Use one exact filename and up to eight private sources, hosts, /8–/32 or "
+          "first-last. The LAN of the service has to be among them. Write access requires one exact source. TFTP is unauthenticated. "
           "Use an isolated LAN. Uploads replace only this rule's untrusted inbox copy, never the published file.",
     SERVICE: "Use one directly attached RFC 1918 IPv4 interface address including prefix length, e.g. "
              "192.168.88.1/24. UDP 69, block size cap 512–8192. Upload size in bytes (default 65536). "
@@ -85,18 +85,19 @@ def _sources(row, lan):
         start, dash, stop = part.strip().partition("-")
         if dash:
             first, last = ip.IPv4Address(start.strip()), ip.IPv4Address(stop.strip())
-            if last < first or int(first) >> 8 != int(last) >> 8:
-                raise ValueError("Use an ordered IPv4 range within one /24")
-            sources.extend(ip.summarize_address_range(first, last))
+            if last < first:
+                raise ValueError("Use an IPv4 range from a lower to a higher address")
+            found = list(ip.summarize_address_range(first, last))
         else:
-            sources.append(ip.IPv4Network(start))
+            found = [ip.IPv4Network(start)]
+        if not all(any(source.subnet_of(net) for net in PRIVATE) for source in found):
+            raise ValueError("Use private IPv4 sources from /8 through /32")
+        if lan and not any(source.overlaps(lan.network) for source in found):
+            raise ValueError("Every TFTP source must have addresses on the selected LAN")
+        sources.extend(found)
     if len(sources) > 64:
         raise ValueError("Simplify this TFTP rule to at most 64 address prefixes")
     for source in sources:
-        if source.prefixlen < 24 or not any(source.subnet_of(net) for net in PRIVATE):
-            raise ValueError("Use private IPv4 sources from /24 through /32")
-        if lan and not source.subnet_of(lan.network):
-            raise ValueError("All TFTP sources must be on the selected LAN")
         if lan and source.prefixlen == 32 and source.network_address in (
                 lan.ip, lan.network.network_address, lan.network.broadcast_address):
             raise ValueError("Use a client address on the selected LAN")
@@ -328,6 +329,24 @@ def _inbox(row):
     return store.filename("tftp-"+row[".id"][1:]+"-"+(row.get("real-filename") or row["req-filename"]))
 
 
+def _source(name):
+    """The published file, or else the router's own file, which a TFTP rule gives out by its exact name."""
+    return store.opened(store.PUBLISHED, name) if (store.PUBLISHED / store.filename(name)).exists() else _own(name)
+
+
+@contextmanager
+def _own(name):
+    import openros_files
+    with openros_files._directory() as directory:
+        if directory is None:
+            raise FileNotFoundError(name)
+        with openros_files._open(directory, store.filename(name)) as (fd, info):
+            if info.st_size > store.MAX:
+                raise ValueError("TFTP serves files up to one MiB")
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                yield handle
+
+
 def _listener(cfg, rules, files):
     lan = _lan(cfg["listen-address"])
     _check_address(cfg["interface"], lan)
@@ -470,7 +489,7 @@ class Server:
                 if row["allow"]:
                     try:
                         name = row.get("real-filename") or row["req-filename"]
-                        handle = stack.enter_context(store.opened(store.PUBLISHED, name))
+                        handle = stack.enter_context(_source(name))
                         info = os.fstat(handle.fileno())
                         versions[row[".id"]] = info.st_ino, info.st_mtime_ns, info.st_size
                         files[row[".id"]] = handle

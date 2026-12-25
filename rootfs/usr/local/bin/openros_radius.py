@@ -13,6 +13,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 from openros_network import atomic, command
@@ -23,6 +24,7 @@ import openros_storage as storage
 import openros_subscriber_limits as limits
 import openros_subscriber_ttls as ttls
 import openros_subscriber as subscriber
+import openros_userman_counts as asked
 
 SERVER = "user-manager"
 DB = SERVER + "/database"
@@ -39,7 +41,7 @@ SINGLE = {SERVER, DB, *accounting.SINGLE, aaa.BASE}
 HINTS = {
     **accounting.HINTS,
     **aaa.HINTS,
-    SERVER: "Bind one local IPv4 address. EAP-TTLS uses a dedicated TLS server certificate with DNS SAN, matching inner and outer usernames, and group-approved inner PAP or CHAP. Require Class binds signed NAS accounting to the admitted subscriber and profile. The NAS must echo Class on every session report.",
+    SERVER: "Bind one local IPv4 address. EAP-TTLS uses a dedicated TLS server certificate with DNS SAN, matching inner and outer usernames, and group-approved inner PAP or CHAP. Require Class binds NAS accounting to the admitted subscriber and profile. The NAS must echo Class on every session report.",
     DB: "Save and load encrypted local subscriber policy snapshots by name. Load requires overwrite=yes, the service stopped and all sessions closed. Receipts and accounting history stay current. Cleanup compacts old closed records.",
     ATTRIBUTES: subscriber.HINTS[ATTRIBUTES],
 }
@@ -72,30 +74,23 @@ def validate(data):
             or row["accounting-enabled"] and row["authentication-port"] == row["accounting-port"]
             or not isinstance(row["src-address"], str)):
         raise ValueError("Invalid User Manager service settings")
-    if row["src-address"] or row["enabled"]:
+    if row["src-address"]:
         address = ipaddress.IPv4Address(row["src-address"])
         if address.is_multicast or address.is_unspecified or address.is_reserved or str(address) != row["src-address"]:
             raise ValueError("Choose a local unicast IPv4 address")
     accounting.validate(data)
-    if row["require-class"] and (not row["accounting-enabled"] or
-            not data.get("advanced", accounting.ADV_DEFAULT)["require-message-authenticator"]):
-        raise ValueError("Class binding requires signed NAS accounting")
+    # The listener takes no report without a valid digest made with the secret of the router, so what counts is that it is there.
+    if row["require-class"] and not row["accounting-enabled"]:
+        raise ValueError("Class binding requires NAS accounting")
     if row["enabled"]:
-        if _tunneled(data) and not row["ttls-certificate"]:
-            raise ValueError("Select the EAP-TTLS server credential before enabling these subscribers")
-        for name in ("user-manager/router", "user-manager/user"):
-            if not any(not r["disabled"] for r in data["tables"][name]):
-                raise ValueError("Enable a router and a subscriber before starting User Manager")
-        if limits.Policies(data["tables"]).required(data["tables"]) and (
-                not row["accounting-enabled"] or not data.get("advanced", accounting.ADV_DEFAULT)["require-message-authenticator"]):
-            raise ValueError("Profile queues, shared users, multiple limitations, timed quotas and first-accounting activation require signed accounting")
+        if limits.policies(data).required(data["tables"]) and not row["accounting-enabled"]:
+            raise ValueError("Profile queues, shared users, multiple limitations, timed quotas and first-accounting activation require accounting")
     aaa.validate(data)
 
 
 def _tunneled(data):
-    groups = {r["name"] for r in data["tables"]["user-manager/user/group"]
-              if "eap-ttls" in r.get("outer-auths", "").split(",")}
-    return sum(1 for row in data["tables"]["user-manager/user"] if not row["disabled"] and row.get("group") in groups)
+    return sum("eap-ttls" in subscriber.group_of(row, data["tables"])["outer-auths"].split(",")
+               for row in data["tables"]["user-manager/user"] if not row["disabled"])
 
 
 def check_certificate(name):
@@ -131,44 +126,25 @@ def _view(data):
             "users": sum(not r["disabled"] for r in data["tables"]["user-manager/user"])}
 
 
-def _attributes():
-    from openros_extras import _attributes as standard, _row
-    from openros_subscriber import REPLIES
-    rows = standard()
-    for label, code in (("mikrotik", 14988), ("microsoft", 311), ("cisco", 9)):
-        dictionary = Path("/usr/share/freeradius/dictionary." + label)
-        if not dictionary.is_file():
-            continue
-        vendor = None
-        for line in storage._read(dictionary).decode("utf-8").splitlines():
-            tokens = line.split()
-            if len(tokens) >= 3 and tokens[0] == "VENDOR":
-                vendor = code if tokens[2] == str(code) else None
-            if vendor and len(tokens) >= 4 and tokens[0] == "ATTRIBUTE" and tokens[2].isdecimal() and 1 <= int(tokens[2]) <= 255:
-                _, name, number, typ = tokens[:4]
-                rows.append(_row(ATTRIBUTES, (dictionary.name, name), name=name,
-                                 **{"standard-name": name, "vendor-id": vendor, "type-id": int(number), "value-type": typ}))
-    usage = {
-        "Access-Request": {"User-Name", "User-Password", "CHAP-Password", "CHAP-Challenge", "EAP-Message", "State",
-                           "Calling-Station-Id", "Message-Authenticator"},
-        "Access-Accept": REPLIES | {"Class", "EAP-Message", "Framed-IP-Address", "Idle-Timeout", "Session-Timeout", "Mikrotik-Rate-Limit", "Acct-Interim-Interval"}
-                         | {"Mikrotik-" + d + "-Limit" + high for d in ("Recv", "Xmit", "Total")
-                            for high in ("", "-Gigawords")},
-        "Accounting-Request": {"User-Name", "Class", "NAS-IP-Address", "NAS-Identifier", "NAS-Port-Type", "NAS-Port-Id",
-                               "Calling-Station-Id", "Framed-IP-Address", "Event-Timestamp", "Message-Authenticator",
-                               "Acct-Status-Type", "Acct-Session-Id", "Acct-Multi-Session-Id", "Acct-Session-Time",
-                               "Acct-Terminate-Cause", "Acct-Input-Octets", "Acct-Output-Octets",
-                               "Acct-Input-Gigawords", "Acct-Output-Gigawords"},
-        "Disconnect-Request": {"User-Name", "NAS-IP-Address", "NAS-Identifier", "Calling-Station-Id",
-                               "Framed-IP-Address", "Acct-Session-Id", "Event-Timestamp", "Message-Authenticator"},
-    }
-    usage["CoA-Request"] = usage["Disconnect-Request"] | {"Session-Timeout"}
-    for row in rows:
-        row.setdefault("vendor-id", 0)
-        row["custom"] = False
-        row["packet-types"] = ",".join(packet for packet, fields in usage.items() if row["name"] in fields)
-        row["subscriber-reply"] = row["name"] in REPLIES
-    return rows
+def _standard():
+    """{(vendor, type): name} of the attributes that the dictionaries of the server know."""
+    names = {}
+    for file, vendor in (*((path, 0) for path in sorted(Path("/usr/share/freeradius").glob("dictionary.rfc[0-9]*"))),
+                         *((Path("/usr/share/freeradius/dictionary." + label.lower()), number)
+                           for label, number in subscriber.VENDORS.items() if number)):
+        for line in storage._read(file, 2 << 20).decode("utf-8", "replace").splitlines() if file.is_file() else ():
+            fields = line.split()
+            if len(fields) >= 4 and fields[0] == "ATTRIBUTE" and fields[2].isdecimal():
+                names.setdefault((vendor, int(fields[2])), fields[1])
+    return names
+
+
+def _attributes(own):
+    """The attributes for users and groups: those that are always there, then those of the administrator."""
+    known = _standard() if own else {}
+    return ([{**row, "custom": False, "subscriber-reply": True} for row in subscriber.KNOWN]
+            + [{**row, "custom": True, "subscriber-reply": True,
+                "standard-name": known.get((row["vendor-id"], row["type-id"]), "unknown")} for row in own])
 
 
 def _directory(create=False):
@@ -237,6 +213,7 @@ def _snapshot(data, verb, attrs):
     if not isinstance(restored, dict) or restored.keys() != tables.keys():
         raise ValueError("Incompatible subscriber snapshot")
     replacement = {**data, "tables": {**data["tables"], **restored}}
+    subscriber.upgrade(replacement)
     access.validate_settings(replacement)
     access._save(replacement, access._server_files(replacement["tables"]))
     return {".id": "*1", "name": name, "loaded": True, "users": len(restored[access.USER])}
@@ -250,8 +227,7 @@ def read(path):
         return accounting.read(path)
     packages.require("user-manager")
     if path == ATTRIBUTES:
-        return _attributes() + [{**r, "custom": True, "subscriber-reply": True, "standard-name": r["name"]}
-                                for r in access.read(ATTRIBUTES)]
+        return _attributes(access.read(ATTRIBUTES))
     with access._locked():
         data = access._load()
         if path == SERVER:
@@ -285,15 +261,15 @@ def _stop():
                 raise ValueError("The managed RADIUS server is still stopping")
         finally:
             os.close(fd)
-    for name in ("owner", "authorize", "authorize-inner", "dictionary", "ttls.crt", "ttls.key", "radiusd.conf",
-                 "admission.sqlite3", "admission.sqlite3-journal"):
+    for name in ("owner", "authorize", "authorize-eap", "authorize-ttls", "authorize-peap", "accept", "dictionary", "ttls.crt",
+                 "ttls.key", "users.pem", "radiusd.conf", "admission.sqlite3", "admission.sqlite3-journal"):
         (RUN / name).unlink(missing_ok=True)
 
 
-def _config(row, clients, guarded=False):
+def _config(row, clients, guarded=False, users=False):
     # Exclude the distribution's sample clients, default virtual servers,
     # password logging, dynamic clients and external authentication modules.
-    tunnel = bool(row.get("ttls-certificate"))
+    certificate = bool(row.get("ttls-certificate"))
     guard = limits.authorize() if guarded else ""
     return f"""name = openros
 prefix = /usr
@@ -317,7 +293,20 @@ security {{
 {clients}
 modules {{
 {limits.sql() if guarded else ""}
-{ttls.modules(RUN) if tunnel else ""}
+{ttls.modules(RUN, certificate, users)}
+    totp {{
+    }}
+    mschap {{
+        use_mppe = yes
+        require_encryption = yes
+        require_strong = yes
+    }}
+    always reject {{
+        rcode = reject
+    }}
+    always ok {{
+        rcode = ok
+    }}
     files {{
         filename = {RUN}/authorize
     }}
@@ -335,65 +324,68 @@ modules {{
 server openros {{
     listen {{
         type = auth
-        ipaddr = {row['src-address']}
+        ipaddr = {row['src-address'] or "*"}
         port = {row['authentication-port']}
     }}
     authorize {{
-{ttls.DISPATCH if tunnel else ""}
-        if (&EAP-Message || (&User-Password && &CHAP-Password)) {{
+{ttls.dispatch(certificate, users, guard)}
+        if ({ttls.SINGLE}) {{
             reject
         }}
         chap
+        mschap
         files
         if (!&control:Cleartext-Password) {{
             reject
         }}
+{ttls.ONE_TIME}
 {guard}
         expiration
         logintime
         pap
     }}
     authenticate {{
-{ttls.AUTH if tunnel else ""}
-        Auth-Type PAP {{
-            pap
-        }}
-        Auth-Type CHAP {{
-            chap
+{ttls.AUTH}
+        eap
+    }}
+    post-auth {{
+{ttls.POST}
+        Post-Auth-Type REJECT {{
+{ttls.KEEP}
+            update {{
+                &reply: !* ANY
+            }}
+{ttls.REJECT}
         }}
     }}
-{ttls.REJECT if tunnel else ""}
 }}
-{ttls.inner(guard) if tunnel else ""}
-"""
-
-
-def _private_dictionary(tables):
-    private = {r["vendor-id"] for r in tables[ATTRIBUTES]}
-    if private:
-        root = Path("/usr/share/freeradius")
-        for file in root.glob("dictionary.*"):
-            if not file.is_file() or file.is_symlink():
-                continue
-            for line in storage._read(file, 2 << 20).splitlines():
-                fields = line.split()
-                if (len(fields) >= 3 and fields[0] == b"VENDOR" and fields[2].isdigit()
-                        and int(fields[2]) in private):
-                    raise ValueError("A local reply definition conflicts with an installed RADIUS vendor")
-    return subscriber.dictionary(tables).encode("ascii")
+{ttls.tunnel("ttls", guard)}
+{ttls.tunnel("peap", guard)}
+{asked.config()}"""
 
 
 def apply(data):
     from openros_access import _server_files, _server_group, _subscriber_records, START, END, FREERADIUS
     row = data.get("server", DEFAULT)
+    try:
+        asked.keep(data)
+    except (OSError, ValueError, KeyError) as problem:
+        print("OpenROS User Manager: the numbers of the routers start again:", str(problem)[:120], file=sys.stderr)
     if not row["enabled"]:
         _stop()
         return
     packages.require("user-manager")
     validate(data)
-    local = json.loads(command("ip", "-j", "-4", "addr", "show"))
-    if not any(a["local"] == row["src-address"] for d in local for a in d.get("addr_info", [])):
-        raise ValueError("User Manager needs an assigned local IPv4 address")
+    tables = data["tables"]
+    if (not any(not r["disabled"] and r.get("secret") for r in tables["user-manager/router"])
+            or not any(not r["disabled"] for r in tables["user-manager/user"])):
+        # Nobody may ask, or there is nobody to ask for. The service starts with the first router and user.
+        _stop()
+        return
+    if row["src-address"]:
+        local = json.loads(command("ip", "-j", "-4", "addr", "show"))
+        if not any(a["local"] == row["src-address"] for d in local for a in d.get("addr_info", [])):
+            raise ValueError("User Manager needs an assigned local IPv4 address")
     group = _server_group()
     user = next((u for u in pwd.getpwall() if u.pw_name in ("freerad", "freeradius") and u.pw_gid == group), None)
     if user is None or not user.pw_uid or not group:
@@ -405,17 +397,22 @@ def apply(data):
         if not body.startswith(START) or END not in body:
             raise ValueError("No active RADIUS records")
         return body[len(START):].partition(END)[0]
-    guarded = limits.Policies(data["tables"]).required(data["tables"])
-    conf = _config(row, managed("clients.conf").decode("ascii"), guarded)
-    def authorized(inner):
-        lines = _subscriber_records(data["tables"], interim, row["use-profiles"], inner=inner,
+    guarded = limits.policies(data).required(tables)
+    def authorized(mode):
+        lines = _subscriber_records(tables, interim, row["use-profiles"], mode=mode, counted=row["accounting-enabled"],
                                     class_key=data["ledger-key"] if row["require-class"] else None)
-        return ("\n".join(lines) + "\nDEFAULT Auth-Type := Reject\n").encode("ascii")
-    material = {"authorize": authorized(False), "radiusd.conf": conf.encode(),
-                "dictionary": _private_dictionary(data["tables"])}
+        # The records for EAP and for its answers only add to what the method itself decides.
+        return ("\n".join(lines) + ("\n" if mode in ("eap", "accept") else "\nDEFAULT Auth-Type := Reject\n")).encode("ascii")
+    material = {"authorize": authorized("plain"), "authorize-eap": authorized("eap"), "authorize-ttls": authorized("ttls"),
+                "authorize-peap": authorized("peap"), "accept": authorized("accept"), "dictionary": b"# No more attributes.\n"}
+    issuers = ""
     if row["ttls-certificate"]:
+        from openros_certificates import anchors
+        from openros_crl import DB as TRUST
         material.update(ttls.credential(row["ttls-certificate"]))
-        material["authorize-inner"] = authorized(True)
+        issuers = "".join(anchors("userman", TRUST.load()))
+        material["users.pem"] = issuers.encode("ascii")
+    material["radiusd.conf"] = _config(row, managed("clients.conf").decode("ascii"), guarded, bool(issuers)).encode()
     RUN.mkdir(mode=0o750, exist_ok=True)
     os.chown(RUN, 0, group)
     os.chmod(RUN, 0o750)

@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import openros_discovery as discovery
 import openros_dude_mibs as mibs
+import openros_dude_monitor as monitor
 import openros_extras as extras
 import openros_logging as logging
 import openros_provider as provider
@@ -33,25 +34,26 @@ NETWORKS = "dude/networks"
 EDIT = "add set remove"
 
 SCHEMAS = {
-    DEVICE: (provider.EDIT, "*name *addresses type ?disabled comment !status !uptime !active-alarms !groups !source !dynamic "
+    DEVICE: (provider.EDIT, "*name *addresses type ?disabled comment dns-names snmp-profile parents custom-field-1 custom-field-2 custom-field-3 "
+             + monitor.POLL + " !monitoring !status !uptime !active-alarms !groups !source !dynamic "
              "!mac-addresses !interfaces !routeros-board !routeros-connection-status !services !failed-services "
              "!missing-services !service-status !url !?mac-conflict !observations !observation-sources "
              "!routeros-serial-number !routeros-last-refresh"),
-    TYPES: (EDIT, "*name image #scale url required-services allowed-services ignored-services "
+    TYPES: (EDIT + " move", "*name image #scale url required-services allowed-services ignored-services "
                   "!devices !image-status !image-size !image-width !image-height !monitored !alarmed"),
     GROUPS: (EDIT, "*name *devices !members !expanded-devices !observed !status !unseen !disabled-members !service-alarms !alerting-devices !maps"),
     MAC: ("", "!address !mac !source-device !source-type !interface !inventory-name !host-name !?conflict !status "
           "!expires-after !state !age !age-source !last-used !last-confirmed"),
-    LINKS: (EDIT, "*name *interface style #thickness snmp-type snmp-speed snmp-profile ?require-up !state !speed !matched !profile-status !rx-rate !tx-rate"),
+    LINKS: (EDIT + " move", "*name interface style #thickness snmp-type snmp-speed snmp-profile ?require-up !state !speed !matched !profile-status !rx-rate !tx-rate"),
     FILES: ("", "!name !type !size !creation-time !modification-time !device-types !devices !network-maps !references !format "
             "!image-status !image-width !image-height !map-elements !overrides"),
     FUNCTIONS: (EDIT, "*name description *code !data-source !unit !last-value"),
-    RULES: (provider.EDIT, "source-address *regexp topics log-action action notification #minimum-matches #window-seconds #cooldown ?disabled "
+    RULES: (provider.EDIT + " move", "source-address regexp topics log-action action notification #minimum-matches #window-seconds #cooldown ?disabled "
                           "!matched !last-match !last-topics !last-action !pending !overruns !notifications-sent !suppressed !status"),
-    TOOLS: (EDIT, "*name *device *type !result !members !status"),
+    TOOLS: (EDIT, "*name *device *type command !result !members !status"),
     MAPS: (EDIT, "*name #default-zoom ?enabled probe-interval probe-timeout #probe-down-count ?use-notifications "
                  "notifications label-refresh-interval !status !elements !links !alarms !pending !last-check !networks"),
-    ELEMENTS: (EDIT, "*network-map *device label-template shape label-refresh-interval image #image-scale "
+    ELEMENTS: (EDIT, "*network-map *device label-template shape label-refresh-interval image #image-scale #item-x #item-y "
                      "!label !type !status !style !thickness !dynamic !interface !groups !addresses !services "
                      "!device-type !image-bitmap !speed !rx-rate !tx-rate !service-status !url !parent !source"),
     PASSIVE: (provider.EDIT, "*network-map *network black-list agent device-name-preference mode scan-interval "
@@ -81,25 +83,28 @@ DEFAULTS = {
 }
 HINTS = {
     DEVICE: "The built-in local router is read-only. Added devices are identified in existing neighbor caches "
-            "by comma-separated unicast IPs. An observed entry is not a reachability test.",
+            "by comma-separated unicast IPs. An observed entry is not a reachability test: Monitoring shows the result of the device's services.",
     TYPES: "Use independent lists of named Netwatch services to require, allow or ignore. "
            "Optional HTTPS reference, local Files image (.pbm, text P1, up to 32×32) and scale.",
     GROUPS: "Comma-separated inventory names, local, or group:NAME. Nested groups are expanded once per device. Circular references are rejected.",
     MAC: "Cached ARP, NDP and MNDP observations and active or reserved DHCP bindings. Conflicts compare hardware addresses on the same interface.",
     LINKS: "Style links by interface with solid, dashed or dotted lines of thickness 1–10. "
-           "Optional SNMP profile matches ifType and speed in bit/s from a recent loopback refresh.",
+           "Optional SNMP profile matches ifType and speed in bit/s from a recent loopback refresh. "
+           "Without an interface, the first entry whose snmp-type and snmp-speed fit a link applies to it.",
     FILES: "Private Files metadata with inventory references and configured map use. Contents are never returned.",
     FUNCTIONS: "Try avg(cpu-load,5), min, max, sum, delta, first, last, rate, trend, change, count, stdev, median, range or p1 through p99. "
                "Use a measured source or fn-NAME. Windows cover 1–60 frames. Rate measures a counter change per second.",
-    RULES: "Match local memory log entries in order. Use notify, count or discard. "
-           "Topics and input memory action are optional filters. Discard hides this event from subsequent Dude rules.",
+    RULES: "Match local memory log entries in order. Use accept to notify and stop, passthrough or notify to notify and go on, "
+           "count, or discard to hide the entry from later rules. Topics and input memory action are optional filters. "
+           "A notification that is defined under Dude Notifications is sent without the text of the log entry.",
     TOOLS: "Choose local, an inventory name, or group:NAME. Queries include addresses, mac, status, groups, interfaces, "
-           "services, alarms, type, maps, networks, leases, board, url, failed-services, missing-services and uptime.",
+           "services, alarms, type, maps, networks, leases, board, url, failed-services, missing-services and uptime. "
+           "Type execute keeps a command that WinBox runs on the computer of its user, never on the router.",
     MAPS: "Maps combine inventory, cached neighbors and existing service observations. Probe timing and alarm counts "
           "apply to cached service checks while Dude polling is enabled. Notifications are local event labels.",
     ELEMENTS: "Choose an inventory name or local. Labels accept {name}, {addresses}, {status}, {type}, {groups}, "
               "{services}, {service-status} and {interfaces}. Optional local PBM image and scale. Generated entries are read-only.",
-    PASSIVE: "Use local passive neighbors, active DHCP leases or both. Choose an included CIDR and optional excluded CIDRs. Prefer identity, address, "
+    PASSIVE: "Use local passive neighbors, active DHCP leases or both, or mode fast to also ping every address of an IPv4 network of up to /22. Choose an included CIDR and optional excluded CIDRs. Prefer identity, address, "
              "inventory or mac labels. Service status and link rates come from existing local measurements.",
     NEIGHBORS: "Existing MNDP and kernel neighbor cache, with exact inventory and DHCP matches. No probes are sent.",
     BOARD: "Local hardware and cached RouterBOARD profiles matched to enabled inventory addresses. No device logins.",
@@ -108,6 +113,32 @@ HINTS = {
     NETWORKS: "Locally connected subnets and enabled maps with overlapping discovery rules.",
     **mibs.HINTS,
 }
+
+
+# ifType numbers by the device type the kernel reports.
+IF_TYPES = {"1": 6, "512": 23, "768": 131, "769": 131, "772": 24, "776": 131, "778": 131, "801": 71, "802": 71, "803": 71, "823": 131}
+
+
+def _if_type(name):
+    base = Path("/sys/class/net") / name
+    if (base / "bridge").is_dir():
+        return 209
+    if (Path("/proc/net/vlan") / name).exists():
+        return 135
+    return IF_TYPES.get(extras._text(base / "type"), 1)
+
+
+def link_style(styles, name):
+    """The link type of an interface: its own entry, or the first that fits its kind and speed."""
+    own = next((row for row in styles if row.get("interface") == name), None)
+    if own:
+        return own if own["matched"] else None
+    kind, speed = _if_type(name), extras._text(Path("/sys/class/net") / name / "speed")
+    for row in styles:
+        if ("interface" not in row and int(row["snmp-type"]) == kind
+                and (not row.get("snmp-speed") or speed.isdecimal() and int(row["snmp-speed"]) == int(speed) * 10**6)):
+            return row
+    return None
 
 
 def _list(text):
@@ -266,6 +297,12 @@ def validate(tables, base):
             raise ValueError("Choose distinct existing device names")
     targets = devices | {"group:" + g["name"] for g in tables[GROUPS]}
     for row in tables[TOOLS]:
+        if row["type"] == "execute":
+            if row["device"] not in targets | {"all"} or not 1 <= len(row.get("command", "")) <= 512 or not row["command"].isprintable():
+                raise ValueError("Choose a device or all, and enter a command for the computer that runs WinBox")
+            continue
+        if row.get("command"):
+            raise ValueError("Only a tool of type execute has a command")
         if row["device"] not in targets or row["type"] not in (
                 "addresses", "mac", "status", "groups", "interfaces", "type", "alarms", "services", "maps", "board", "url", "uptime",
                 "leases","networks","service-status","failed-services","missing-services"):
@@ -275,24 +312,27 @@ def validate(tables, base):
         if not (1<=row.get("minimum-matches",1)<=64 and 1<=row.get("window-seconds",60)<=86400
                 and 0<=row.get("cooldown",0)<=86400):
             raise ValueError("Choose 1–64 matches, a window of 1–86400 seconds and cooldown of 0–86400 seconds")
-        if (row["action"] not in ("notify", "count", "discard")
+        if (row["action"] not in ("notify", "count", "discard", "accept", "passthrough", "drop")
                 or ip.ip_address("127.0.0.1") not in ip.ip_network(row["source-address"], strict=False)):
-            raise ValueError("Use a prefix containing the local 127.0.0.1 log source and notify, count or discard")
+            raise ValueError("Use a prefix containing the local 127.0.0.1 log source and accept, passthrough, notify, count, drop or discard")
         if row.get("log-action"):
             provider.label(row["log-action"])
         if row.get("topics"):
             logging._levels(row["topics"])
         if row.get("notification"):
             provider.label(row["notification"])
-        if script.pattern_cost(row["regexp"]) > 64:
+        if script.pattern_cost(row.get("regexp", "")) > 64:
             raise ValueError("Log pattern is too complex")
     seen = set()
     for row in tables[LINKS]:
-        interface = row["interface"]
-        if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._:-]{0,14}", interface) or interface in seen
+        interface = row.get("interface")
+        if interface is None and not row.get("snmp-type"):
+            raise ValueError("Choose an interface or an SNMP type for the link type")
+        if (interface is not None and (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._:-]{0,14}", interface) or interface in seen)
                 or row["style"] not in ("solid", "dashed", "dotted") or not 1 <= row["thickness"] <= 10):
             raise ValueError("Use one link type per interface, solid/dashed/dotted style and thickness 1–10")
-        seen.add(interface)
+        if interface is not None:
+            seen.add(interface)
     maps = {r["name"] for r in tables[MAPS]}
     if any(not 10 <= r["default-zoom"] <= 400 for r in tables[MAPS]):
         raise ValueError("Use zoom from 10 to 400 percent")
@@ -305,6 +345,8 @@ def validate(tables, base):
         if (len(row["label-template"]) > 128 or "{" in leftover or "}" in leftover
                 or row["shape"] not in ("rectangle", "ellipse", "diamond")):
             raise ValueError("Use a supported label template and shape")
+        if any(not 0 <= row.get(k, 0) <= 65535 for k in ("item-x", "item-y")):
+            raise ValueError("Use a position from 0 to 65535")
         seen.add(key)
     for row in tables[PASSIVE]:
         if row["network-map"] not in maps or len(_networks(row["network"])) != 1:
@@ -512,9 +554,9 @@ def _devices(tables, neighbors, status, alarms):
 
 def _links(tables, links):
     import openros_dude_maps as maps
-    styles = {row["interface"]: row for row in maps.styles(tables) if row["matched"]}
+    styles = list(maps.styles(tables))
     for item in links:
-        style = styles.get(item["name"])
+        style = link_style(styles, item["name"])
         if style:
             item.update(type=style["name"], style=style["style"], thickness=style["thickness"])
     return links
@@ -537,6 +579,9 @@ def _tools(tables, devices):
     result = []
     for row in tools:
         kind, target = row["type"], row["device"]
+        if kind == "execute":
+            result.append({**row, "status": "runs in WinBox"})
+            continue
         members = groups.get(target, [target])
         values = []
         for key in members:
@@ -586,8 +631,9 @@ def inventory(path, tables, links, status, alarms, ram=None):
         return _links(tables, list(links()))
     if path == LINKS:
         by_name = {r["name"]: r for r in links()}
-        return [{**r, "state": by_name.get(r["interface"], {}).get("state", "missing"),
-                 "speed": by_name.get(r["interface"], {}).get("speed", "")} for r in maps.styles(tables)]
+        return [{**r, **({"state": by_name.get(r["interface"], {}).get("state", "missing"),
+                          "speed": by_name.get(r["interface"], {}).get("speed", "")} if "interface" in r else {})}
+                for r in maps.styles(tables)]
     if path == NETWORKS:
         rows = extras.read(path)
         active = {row["name"] for row in tables[MAPS] if row["enabled"]}
@@ -601,7 +647,7 @@ def inventory(path, tables, links, status, alarms, ram=None):
     if path in (NEIGHBORS, MAC):
         return _bindings(path, tables, neighbors)
     devices = _devices(tables, neighbors, status, alarms)
-    watchers = maps._watchers()
+    watchers = maps._watchers(tables)
     maps.policies(tables, devices, neighbors, watchers)
     if path == TYPES:
         result = _assets(path, tables)
@@ -686,21 +732,22 @@ def process_logs(tables, ram, events, max_events):
                 continue
             if key in levels and not levels[key].intersection(item["topics"].split(",")):
                 continue
-            if not script.safe_match(item["message"][:512], row["regexp"]):
+            if row.get("regexp") and not script.safe_match(item["message"][:512], row["regexp"]):
                 continue
             state["matched"] += 1
             state["last-match"] = item["time"]
             state["last-topics"] = item["topics"]
             state["last-action"] = item["action"]
-            if row["action"] == "discard":
+            if row["action"] in ("discard", "drop"):
                 break
-            if row["action"] == "notify":
-                import time
+            if row["action"] != "count":
                 now = time.monotonic()
                 recent = [ts for ts in state.get("recent",[]) if 0<=now-ts<=row.get("window-seconds",60)]
                 state["recent"] = (recent+[now])[-64:]
                 if len(state["recent"])<row.get("minimum-matches",1) or now<state.get("resume",0):
                     state["suppressed"] = state.get("suppressed",0)+1
+                    if row["action"] == "accept":
+                        break
                     continue
                 state["resume"] = now+row.get("cooldown",0)
                 state["notifications-sent"] = state.get("notifications-sent",0)+1
@@ -709,4 +756,7 @@ def process_logs(tables, ram, events, max_events):
                                     status="matched", value=state["matched"], unit="events",
                                     name=row.get("notification") or key, **{"data-source": "local-log"})
                 ram["events"] = (ram["events"] + [event])[-max_events:]
+                event["condition"] = monitor.matched(row, now, state, tables)
+                if row["action"] == "accept":
+                    break
     ram["rules"] = updates

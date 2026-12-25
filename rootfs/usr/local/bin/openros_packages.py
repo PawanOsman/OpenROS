@@ -51,15 +51,15 @@ MODULES = {
     "container": Module(3, "Local OCI containers via Podman and crun",
                         "podman crun conmon slirp4netns fuse-overlayfs", "podman crun conmon",
                         ("container", "app")),
-    "dude": Module(4, "Local charts and alarms, no Dude server or Windows client protocol",
+    "dude": Module(4, "Local monitor with devices, maps, probes, charts and notifications, no Windows client protocol",
                    "collectd rrdtool zabbix-agent", "collectd rrdtool zabbix_agentd",
                    ("dude", "tool/dude"), ("zabbix", "collectd")),
     "gps": Module(5, "GPS receiver service and client tools",
                   "gpsd gpsd-clients", "gpsd gpspipe", ("gps", "routing/gps"), ("gpsd",)),
-    "iot": Module(6, "MQTT publish and subscribe, Modbus tools and Bluetooth inventory",
+    "iot": Module(6, "MQTT, Modbus gateway, LoRa gateway and Bluetooth scanning and advertising",
                   "mosquitto mosquitto-clients libmodbus5 bluez python3-paho-mqtt ca-certificates", "mosquitto mosquitto_pub mosquitto_sub",
                   ("iot", "lora", "tool/lora", "tool/bleak"), ("mosquitto", "bluetoothd")),
-    "openflow": Module(7, "Open vSwitch virtual switches and loopback controllers",
+    "openflow": Module(7, "Open vSwitch virtual switches with local and remote controllers",
                        "openvswitch-common openvswitch-switch", "ovs-vswitchd ovsdb-server ovs-vsctl",
                        ("openflow",), ("openvswitch",)),
     "rose-storage": Module(8, "Storage, RAID, iSCSI, NVMe, SMB, NFS and rsync tools",
@@ -98,8 +98,9 @@ BUNDLES = {
 }
 EXTRAS = set(MODULES) - {"openros"}
 ACTIONS = {"enable", "disable", "install", "uninstall"}
-WEB_FILES = ("index.html","graphs.html","webfig.css","webfig.js","webfig-menu.js",
-             "webfig-graphs.js","webfig-dude.css","webfig-dude.js")
+WEB_FILES = ("index.html","login.html","graphs.html","webfig.css","webfig.js","webfig-menu.js",
+             "webfig-dom.js","webfig-values.js","webfig-model.js","webfig-fields.js","webfig-form.js",
+             "webfig-table.js","webfig-terminal.js","webfig-graphs.js","webfig-dude.css","webfig-dude.js")
 PROVIDERS = {
     "openros": ("openros","openros-api","openros-console","openros-winbox","openros-rosapi",
                 "openros_sections.py","openros_management.py","openros_packages.py","openros_network.py",
@@ -442,8 +443,9 @@ def command(args):
             available = _rows(index,_state())
             selected = _selection(available,words) if words else available
             result = _verify(index,[r["name"] for r in selected])
-            rows = [{".id":r[".id"],"name":r["name"],**result[r["name"]]} for r in selected]
-            return rows[0] if len(rows)==1 else rows
+            # Not named rows: that would hide the module's rows() from print below.
+            checked = [{".id":r[".id"],"name":r["name"],**result[r["name"]]} for r in selected]
+            return checked[0] if len(checked)==1 else checked
     if action == "print":
         items = rows()
         args = [arg for arg in words if arg not in ("as-value", "detail", "without-paging", "count-only")]

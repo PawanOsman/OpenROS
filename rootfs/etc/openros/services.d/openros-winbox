@@ -1,4 +1,3 @@
 #!/bin/busybox sh
 [ -x /usr/local/bin/openros-winbox ] || exit 0
-exec /usr/local/bin/openros-winbox --port "${OPENROS_WINBOX_PORT:-8291}" \
-    --users /etc/openros/winbox-users.json
+exec /usr/local/bin/openros-winbox --managed --users /etc/openros/winbox-users.json

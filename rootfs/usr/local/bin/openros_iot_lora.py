@@ -48,8 +48,8 @@ SCHEMAS = {
     SERVERS: (provider.EDIT + " reset", "*name *address protocol #up-port #port netid joineui "
               "?disabled comment #refresh-interval !sent !acked !expired !errors !last-ack !pending !ack-percent "
               "!response-ms !status !statistics-sent !last-stat !last-data !last-gateway"),
-    JOIN: ("add set remove", "*name *joineui-range type ?logging comment !matched !blocked !last-match !last-value !servers"),
-    NET: ("add set remove", "*name *netid-range type ?logging comment !matched !blocked !last-match !last-value !servers"),
+    JOIN: ("add set remove", "*name joineui-range type ?logging comment !matched !blocked !last-match !last-value !servers"),
+    NET: ("add set remove", "*name netid-range type ?logging comment !matched !blocked !last-match !last-value !servers"),
 }
 DEFAULTS = {
     DEVICES: {"network-servers": "", "forward": "none", "disabled": True},
@@ -57,8 +57,8 @@ DEFAULTS = {
     OPTIONS: {"show-crc-errors": False, "show-payload": False, LIMIT: 128},
     NODES: {"dev-addr": "", "net-id": "", "dev-eui": "", "join-eui": "", "disabled": True},
     SERVERS: {"protocol": "udp", "up-port": 1700, "netid": "", "joineui": "", "disabled": True},
-    JOIN: {"type": "whitelist", "logging": False},
-    NET: {"type": "whitelist", "logging": False},
+    JOIN: {"type": "whitelist", "logging": False, "joineui-range": ""},
+    NET: {"type": "whitelist", "logging": False, "netid-range": ""},
 }
 HINTS = {
     DEVICES: "Private local Semtech UDP v2 PUSH_DATA receiver on 127.0.0.1:1700. Set a 16-digit hex "
@@ -94,7 +94,8 @@ def _hex(value, length):
 def _bounds(path, row):
     size = 16 if path == JOIN else 6
     pairs = []
-    for item in row[path.split("/")[-1] + "-range"].split(","):
+    # A filter without a range matches nothing.
+    for item in filter(None, row[path.split("/")[-1] + "-range"].split(",")):
         pieces = item.strip().split("-")
         low, high = _hex(pieces[0], size), _hex(pieces[-1], size)
         if (len(pieces) > 2 or high < low or len(pairs) >= 32

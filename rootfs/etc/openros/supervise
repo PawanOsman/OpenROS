@@ -1,0 +1,30 @@
+#!/bin/busybox sh
+# supervise <service>: run /etc/openros/services.d/<service> and start it again when it crashes.
+# A service that ends by itself without an error, or that was asked to stop, stays stopped. So does one that
+# keeps failing right after it starts, such as an API that refuses to listen without a certificate.
+svc=$1
+script="${OPENROS_SERVICES:-/etc/openros/services.d}/$svc"
+log="${OPENROS_RUN:-/run}/openros-$svc.log"
+say() { echo "<4>OpenROS: service $svc $1" 2>/dev/null >>"${OPENROS_KMSG:-/dev/kmsg}"; }
+[ -x "$script" ] || exit 0
+# A service works for nobody, whoever started it.
+unset OPENROS_ACCOUNT OPENROS_SESSION
+wait=1
+tries=0
+: >"$log"
+while true; do
+    begun=$(/bin/busybox date +%s)
+    "$script" >>"$log" 2>&1 </dev/null
+    code=$?
+    case $code in 0|130|143) exit 0 ;; esac
+    if [ $(($(/bin/busybox date +%s) - begun)) -ge 60 ]; then wait=1; tries=0; fi
+    tries=$((tries + 1))
+    if [ "$tries" -gt "${OPENROS_TRIES:-8}" ]; then
+        say "does not stay up and is left stopped (code $code)"
+        exit 1
+    fi
+    [ "$tries" -gt 1 ] || say "ended with code $code and is started again"
+    [ "$(/bin/busybox stat -c %s "$log")" -lt 262144 ] || : >"$log"
+    /bin/busybox sleep "$wait"
+    [ "$wait" -ge 32 ] || wait=$((wait * 2))
+done

@@ -491,8 +491,7 @@ def _project(plan, c, rules, enable):
     if enable and plan["pool"]:
         first, last = map(ip.IPv4Address, plan["pool"].split(","))
         for value in c["pools"].values():
-            a, b = map(ip.IPv4Address, net.valid_range(value).split(","))
-            if a <= last and b >= first:
+            if any(a <= last and b >= first for a, b in net.pool_ranges(value)):
                 raise ValueError("Quick Set DHCP pool overlaps an existing pool")
         lan = ip.IPv4Interface(plan["address"]).network
         if any(lan.overlaps(ip.IPv4Network(network)) for network in c["networks"]):
@@ -825,6 +824,8 @@ def _bridge(plan, create):
     dev = plan["bridge"]
     if create:
         net.create_link({"name": dev, "kind": "bridge", "disabled": False, "quick-owner": plan["token"]})
+        from openros_switching import start
+        start(dev)
     else:
         _can_delete(plan)
         net.command("ip", "link", "del", "dev", dev, "type", "bridge")

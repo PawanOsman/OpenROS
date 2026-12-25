@@ -23,25 +23,30 @@ import time
 
 import openros_network as net
 import openros_storage as storage
+import openros_vrrp as vrrp
 
 VRRP = "interface/vrrp"
 PROXY = "routing/igmp-proxy"
 PORT = PROXY + "/interface"
 MFC = PROXY + "/mfc"
+ALL = "all"  # every downstream that has no row of its own
 HOST = "interface/bridge/host"
 MDB = "interface/bridge/mdb"
 EDIT = "add set remove enable disable"
 SCHEMAS = {
-    VRRP: (EDIT, "*name *interface *address #vrid #priority interval #version ?preemption-mode ?disabled comment !vlan-id !running !state"),
+    VRRP: (EDIT, "*name *interface address #vrid #priority interval #version ?preemption-mode authentication password v3-protocol "
+           "?v3-checksum-as-v2 group-authority ~on-master ~on-backup ~on-fail arp arp-timeout remote-address "
+           "#connection-tracking-port connection-tracking-mode ?disabled comment !vlan-id !running !state !mac-address"),
     PROXY: ("set", "?enabled ?quick-leave !running !status"),
     PORT: (EDIT, "*interface ?upstream #threshold alternative-subnets ?disabled comment !source-ip-address !running !rx-bytes !rx-packets !tx-bytes !tx-packets"),
     MFC: ("", "!group !source !upstream-interface !active-downstream-interfaces !bytes !packets !wrong-packets"),
-    HOST: ("add remove", "*mac-address *bridge *interface #vid comment !state !flags !managed !active"),
-    MDB: ("add remove", "*bridge *interface *group #vid comment !state !managed !active"),
+    HOST: (EDIT, "*mac-address *bridge *interface #vid ?disabled comment !state !flags !managed !active"),
+    MDB: (EDIT, "*bridge *interface *group #vid ?disabled comment !state !managed !active"),
 }
 SINGLE = {PROXY}
+SECRET_FIELDS = {VRRP: ("password",)}
 HINTS = {
-    VRRP: "One IPv4 virtual address per instance. Choose an existing, numbered Ethernet, bridge or VLAN interface. Starts disabled. Permit VRRP protocol 112 between peers.",
+    VRRP: "Add the virtual addresses to the new interface with /ip address or /ipv6 address. address= puts one IPv4 address on the interface below instead. Starts disabled. Permit VRRP protocol 112 between peers.",
     PROXY: "Enable after configuring one IPv4 upstream and at least one downstream. Quick leave assumes only one receiver per group downstream.",
     PORT: "Threshold is a minimum TTL. Alternative source networks are comma-separated IPv4 prefixes on the upstream only.",
     MFC: "Live IPv4 multicast forwarding cache from the Linux kernel.",
@@ -53,7 +58,7 @@ RUN = Path("/run/openros-redundancy")
 SYS = Path("/sys/class/net")
 PROGRAM = {VRRP: "keepalived", PROXY: "igmpproxy"}
 DEFAULTS = {
-    VRRP: {"vrid": 1, "priority": 100, "version": 3, "interval": "1s", "preemption-mode": True, "disabled": True},
+    VRRP: {"vrid": 1, "priority": 100, "version": 3, "interval": "1s", "preemption-mode": True, "disabled": True, **vrrp.LATER},
     PROXY: {"enabled": False, "quick-leave": False},
     PORT: {"upstream": False, "threshold": 1, "alternative-subnets": "", "disabled": False},
     HOST: {"vid": 0}, MDB: {"vid": 0},
@@ -112,7 +117,7 @@ def _prefixes(value):
 
 
 def _normalize(path, values):
-    fields = {k.lstrip("*#?") for k in SCHEMAS[path][1].split() if not k.startswith("!")}
+    fields = {k.lstrip("*#?~") for k in SCHEMAS[path][1].split() if not k.startswith("!")}
     if values.keys() - fields:
         raise ValueError("Unknown or read-only attribute")
     clean = {}
@@ -120,7 +125,7 @@ def _normalize(path, values):
         if key in ("interface", "bridge", "name"):
             value = _label(value)
         elif key == "address":
-            value = _address(value)
+            value = _address(value) if value else ""
         elif key == "alternative-subnets":
             value = _prefixes(value)
         elif key == "group":
@@ -137,11 +142,8 @@ def _normalize(path, values):
                     or int(value[:2], 16) & 1 or value == "00:00:00:00:00:00"):
                 raise ValueError("Expected a unicast MAC address")
             value = value.lower()
-        elif key == "interval":
-            match = re.fullmatch(r"([0-9]{1,3})s?", str(value))
-            if not match or not 1 <= int(match[1]) <= 255:
-                raise ValueError("Expected an interval in whole seconds")
-            value = str(int(match[1])) + "s"
+        elif key == "interval" or path == VRRP and key in vrrp.LATER and key != "v3-checksum-as-v2":
+            value = vrrp.clean(key, value)
         elif key in ("version", "vrid", "priority", "threshold", "vid"):
             bounds = {"version": (2, 3), "vrid": (1, 255), "priority": (1, 254),
                       "threshold": (1, 255), "vid": (0, 4094)}
@@ -183,7 +185,7 @@ def validate_settings(data):
         for row in rows:
             if (not isinstance(row, dict) or not isinstance(row.get(".id"), str)
                     or not re.fullmatch(r"\*[0-9A-F]{8}", row[".id"]) or row[".id"] in ids
-                    or not (required | DEFAULTS[path].keys()) <= row.keys()):
+                    or not (required | DEFAULTS[path].keys() - (vrrp.LATER.keys() if path == VRRP else set())) <= row.keys()):
                 raise ValueError("Invalid or incomplete redundancy record")
             ids.add(row[".id"])
             values = {k: v for k, v in row.items() if k != ".id"}
@@ -192,22 +194,27 @@ def validate_settings(data):
                 raise ValueError("Noncanonical redundancy record")
             key = _key(path, row)
             if key in keys:
-                raise ValueError("Duplicate interface, router ID or forwarding entry")
+                raise ValueError("already have such interface" if path == PORT else
+                                 "Duplicate interface, router ID or forwarding entry")
             keys.add(key)
             if path == VRRP:
-                if row["name"] in names or row["address"] in addresses:
+                row = {**vrrp.LATER, **row}
+                if row["name"] in names or row["address"] and row["address"] in addresses:
                     raise ValueError("VRRP names and virtual addresses must be unique")
                 names.add(row["name"])
                 addresses.add(row["address"])
-                if row["version"] == 3 and int(row["interval"][:-1]) > 40:
-                    raise ValueError("VRRP v3 interval must be at most 40 seconds")
+                vrrp.check(row)
+            if path == PORT and row["interface"] == ALL and row["upstream"]:
+                raise ValueError("Select one interface as the upstream")
             if path == PORT and row["alternative-subnets"] and not row["upstream"]:
                 raise ValueError("Only the upstream can have alternative source networks")
             if path in (HOST, MDB) and row["interface"] == row["bridge"]:
                 raise ValueError("Specify a bridge member port")
     active = [r for r in tables[PORT] if not r["disabled"]]
     upstream = sum(r["upstream"] for r in active)
-    if upstream > 1 or (tables[PROXY][0]["enabled"] and (not upstream or len(active) < 2)):
+    if upstream > 1:
+        raise ValueError("only one upstream interface allowed")
+    if (tables[PROXY][0]["enabled"] and (not upstream or len(active) < 2)):
         raise ValueError("IGMP proxy needs exactly one active upstream and at least one downstream")
 
 
@@ -218,6 +225,7 @@ def _load():
         return {"schema": 1, "tables": tables}
     data = json.loads(storage._read(STATE))
     validate_settings(data)
+    vrrp.upgraded(data["tables"], VRRP)
     return data
 
 
@@ -276,14 +284,23 @@ def _json(*args):
 
 def _learned(path):
     if path == HOST:
-        for item in _json("bridge", "-j", "fdb", "show"):
+        found = _json("bridge", "-j", "fdb", "show")
+        # A VXLAN interface has a table of its own that tells behind which router an address is.
+        far = {(item.get("ifname"), item.get("mac")): item["dst"] for item in found if item.get("dst")}
+        untagged = {(item["ifname"], vlan["vlan"]) for item in _json("bridge", "-j", "vlan", "show")
+                    for vlan in item.get("vlans", []) if "PVID" in vlan.get("flags", [])} if far else set()
+        for item in found:
             dev = item.get("ifname") or item.get("dev")
             bridge, mac = item.get("master"), item.get("mac")
             if not dev or not mac or not bridge or item.get("dst"):
                 continue
-            yield {"interface": dev, "bridge": bridge, "mac-address": mac.lower(),
-                   "vid": int(item.get("vlan") or 0), "flags": item.get("flags", []),
+            vid = int(item.get("vlan") or 0)
+            row = {"interface": dev, "bridge": bridge, "mac-address": mac.lower(), "vid": vid, "flags": item.get("flags", []),
                    "state": item.get("state", "dynamic")}
+            if (dev, mac) in far and row["state"] != "permanent" and (
+                    (dev, vid) in untagged if _text(SYS / bridge / "bridge/vlan_filtering") == "1" else not vid):
+                row["remote-ip"] = far[dev, mac]
+            yield row
         return
     data = _json("bridge", "-j", "mdb", "show")
     for block in ([data] if isinstance(data, dict) else data):
@@ -303,9 +320,21 @@ def _matches(path, saved, item):
             and item["state"] == ("static" if path == HOST else "permanent"))
 
 
+def _used(path, item):
+    """Whether the bridge looks at such an entry: one with a VLAN ID needs VLAN filtering, a multicast group snooping."""
+    bridge = SYS / item["bridge"] / "bridge"
+    filtering = _text(bridge / "vlan_filtering") == "1"
+    if path == HOST:
+        return filtering or not item["vid"]
+    return _text(bridge / "multicast_snooping") == "1" and filtering == bool(item["vid"])
+
+
 def _bridge_rows(path, tables):
-    live = list(_learned(path))
-    wanted = {_key(path, entry): entry for entry in tables[path]}
+    saved = [_key(path, entry) for entry in tables[path]]
+    live = [item for item in _learned(path) if _key(path, item) in saved or _used(path, item)]
+    # Entries of earlier versions do not say that they are on.
+    saved = [{"disabled": False, **entry} for entry in tables[path]]
+    wanted = {_key(path, entry): entry for entry in saved if not entry["disabled"]}
     rows = []
     for item in live:
         key = _key(path, item)
@@ -316,7 +345,8 @@ def _bridge_rows(path, tables):
         else:
             rows.append({".id": _live_id((path, key, item["interface"])), **item,
                          "active": True, "managed": False})
-    return rows + [dict(row, state="absent", managed=True, active=False) for row in wanted.values()]
+    return rows + [dict(row, state="absent", managed=True, active=False)
+                   for row in saved if row["disabled"] or _key(path, row) in wanted]
 
 
 def _bridge_command(path, entry, adding):
@@ -358,6 +388,27 @@ def _bridge_change(path, entry, adding, *, replay=False):
             raise ValueError("The selected port is not a member of that VLAN")
     _bridge_command(path, entry, adding)
     return True
+
+
+def _bridge_apply(path, before, after):
+    """Put after in the place of before in the kernel. Either may be absent or off. Return what undoes it."""
+    plain = [{k: v for k, v in row.items() if k != "comment"} if row and not row.get("disabled") else None for row in (before, after)]
+    if plain[0] == plain[1]:
+        return lambda: None
+    steps = []
+
+    def restore():
+        for entry, added in reversed(steps):
+            _bridge_command(path, entry, not added)
+
+    try:
+        for entry, adding in ((plain[0], False), (plain[1], True)):
+            if entry and _bridge_change(path, entry, adding):
+                steps.append((entry, adding))
+    except Exception:
+        restore()
+        raise
+    return restore
 
 
 def _vifs():
@@ -407,15 +458,22 @@ def _eligible(dev, links, addresses):
             raise ValueError("Use a managed VLAN with the configured parent and VLAN ID")
 
 
-def _vrrp_config(rows, previous):
+def _vrrp_config(rows, previous, kept=False):
+    """kept: the routers with address= were checked when they were set, and are only written again."""
     links, addresses = _interfaces()
     old = {(r["interface"], r["address"]) for r in previous if not r["disabled"]}
     virtual = {v["address"] for v in rows} | {addr for _, addr in old}
     local = [(dev, addr) for dev, values in addresses.items() for addr in values]
-    managed = {str(ip.IPv4Interface(cidr).ip) for _, cidr in net.load()["addresses"] if ":" not in cidr}
-    lines = []
+    config = net.load() if _pending is None else _pending
+    managed = {str(ip.IPv4Interface(cidr).ip) for _, cidr in config["addresses"] if ":" not in cidr}
+    lines = vrrp.instances(rows, links, config)
     for row in rows:
+        if vrrp.own(row):
+            continue
         dev, vip = row["interface"], ip.IPv4Address(row["address"])
+        if kept:
+            lines += vrrp.instance(row, [f"{vip}/32 dev {dev}"]) if dev in links else []
+            continue
         _eligible(dev, links, addresses)
         if (str(vip) in managed or any(a.ip == vip and (d != dev or (d, str(vip)) not in old
                                                       or a.network.prefixlen != 32) for d, a in local)):
@@ -423,22 +481,36 @@ def _vrrp_config(rows, previous):
         if not any(str(a.ip) not in virtual and vip in a.network and a.network.prefixlen < 31
                    and vip not in (a.network.network_address, a.network.broadcast_address) for a in addresses[dev]):
             raise ValueError(f"The virtual address must be a distinct host on an IPv4 subnet of {dev}")
-        lines.extend((f"vrrp_instance OR_{row['.id'][1:]} {{", "    state BACKUP", f"    interface {dev}",
-                      f"    virtual_router_id {row['vrid']}", f"    priority {row['priority']}",
-                      f"    version {row['version']}", f"    advert_int {row['interval'][:-1]}"))
-        if not row["preemption-mode"]:
-            lines.append("    nopreempt")
-        lines.extend(("    virtual_ipaddress {", f"        {vip}/32 dev {dev}", "    }", "}", ""))
+        lines += vrrp.instance(row, [f"{vip}/32 dev {dev}"])
     return "\n".join(lines).encode()
 
 
+def _each(rows, links, addresses):
+    """The rows with one for each interface that a row for all of them stands for."""
+    named = {row["interface"] for row in rows}
+    for row in rows:
+        if row["interface"] != ALL:
+            yield row
+            continue
+        for dev in sorted(set(links) - named - {"lo"}):
+            with suppress(ValueError):
+                _eligible(dev, links, addresses)
+                yield {**row, "interface": dev}
+
+
 def _igmp_config(settings, rows):
+    """None as long as the proxy has no way up or none down. An interface that cannot take part yet is left out."""
     links, addresses = _interfaces()
     lines = ["quickleave"] if settings["quick-leave"] else []
-    configured = set()
-    for row in rows:
+    configured, ready = set(), []
+    for row in _each(rows, links, addresses):
+        with suppress(ValueError):
+            _eligible(row["interface"], links, addresses)
+            ready.append(row)
+    if {row["upstream"] for row in ready} != {True, False}:
+        return None
+    for row in ready:
         dev = row["interface"]
-        _eligible(dev, links, addresses)
         configured.add(dev)
         role = "upstream" if row["upstream"] else "downstream"
         lines.append(f"phyint {dev} {role} ratelimit 0 threshold {row['threshold']}")
@@ -520,6 +592,20 @@ def _stop(service):
         os.close(fd)
 
 
+def _reload(service, content):
+    """Give a running keepalived other settings. The virtual routers that stay the same keep their state."""
+    fd = _owner(service)
+    if fd is None:
+        raise ValueError(f"{PROGRAM[service]} is not running")
+    try:
+        storage._write(_conf_file(service), content)
+        signal.pidfd_send_signal(fd, signal.SIGHUP)
+        if select.select([fd], [], [], .3)[0]:
+            raise ValueError(f"{PROGRAM[service]} ended with the new settings")
+    finally:
+        os.close(fd)
+
+
 def _prepare(service, content):
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ValueError("Safe process control is unavailable")
@@ -531,7 +617,7 @@ def _prepare(service, content):
         candidate = RUN / "candidate.conf"
         storage._write(candidate, content)
         try:
-            result = subprocess.run([binary, "-t", "-P", "-f", candidate], timeout=5,
+            result = subprocess.run([binary, "-t", "-P", "-f", candidate], timeout=20,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL)
             if result.returncode:
@@ -569,7 +655,8 @@ def _start(service, content):
             raise ValueError("Managed service exited early")
         target = {line.split()[1] for line in content.decode().splitlines()
                   if line.startswith("phyint ") and not line.endswith(" disabled")}
-        deadline = time.monotonic() + 4
+        # A router that starts with everything set up has a lot to do.
+        deadline = time.monotonic() + 20
         while proc.poll() is None and time.monotonic() < deadline:
             if service == VRRP:
                 child = _text(child_pid)
@@ -597,12 +684,14 @@ def _start(service, content):
         raise
 
 
-def _configure(service, tables, old):
+def _configure(service, tables, old, kept=False):
     previous = [r for r in old[VRRP] if not r["disabled"]]
     running = _running(service)
     if service == VRRP:
         rows = [r for r in tables[VRRP] if not r["disabled"]]
-        content = _vrrp_config(rows, previous if running else []) if rows else None
+        content = _vrrp_config(rows, previous if running else [], kept) if rows else None
+        # Nothing runs while every virtual router waits for an address or its interface.
+        content = content or None
     else:
         settings = tables[PROXY][0]
         if settings["enabled"]:
@@ -617,16 +706,21 @@ def _configure(service, tables, old):
         _prepare(service, content)
 
     def restore():
+        if service == VRRP and prior is not None and _running(service):
+            return _reload(service, prior)
         _stop(service)
         if prior is not None:
             _start(service, prior)
         else:
             _conf_file(service).unlink(missing_ok=True)
 
-    if running:
+    again = service == VRRP and running and content is not None
+    if running and not again:
         _stop(service)
     try:
-        if content is not None:
+        if again:
+            _reload(service, content)
+        elif content is not None:
             _start(service, content)
         else:
             _conf_file(service).unlink(missing_ok=True)
@@ -654,17 +748,37 @@ def read(path):
     links, addresses = _interfaces()
     ports = {r["interface"]: r for _, r in _vifs()} if path == PORT and running else {}
     result = []
+    config, found = (net.load(), vrrp.present()) if path == VRRP else (None, None)
     for row in tables[path]:
         dev = row["interface"]
         local = [str(addr.ip) for addr in addresses.get(dev, [])]
         if path == PORT:
-            result.append({**row, **ports.get(dev, {}), "source-ip-address": local[0] if local else "",
+            waiting = ""
+            if not row["disabled"] and dev not in ports:
+                try:
+                    if dev != ALL:
+                        _eligible(dev, links, addresses)
+                    if not ports:
+                        waiting = "the proxy needs one interface with upstream=yes and another one without it"
+                except ValueError as error:
+                    waiting = str(error)
+            if dev == ALL:
+                named = {item["interface"] for item in tables[path]}
+                others = [] if row["disabled"] else [name for name in ports if name not in named]
+                result.append({**row, "running": bool(others), "waiting": waiting})
+                result += [{**row, **ports[name], ".id": _live_id((path, name)), "comment": "", "dynamic": True, "running": True,
+                            "source-ip-address": str(next((addr.ip for addr in addresses.get(name, [])), ""))} for name in others]
+                continue
+            result.append({**row, **ports.get(dev, {}), "source-ip-address": local[0] if local else "", "waiting": waiting,
                            "running": bool(dev in ports and not row["disabled"])})
             continue
         info = links.get(dev, {}).get("linkinfo", {})
         vid = info.get("info_data", {}).get("id", "") if info.get("info_kind") == "vlan" else ""
         active = running and not row["disabled"]
-        if row["disabled"]:
+        if vrrp.own(row):
+            status = vrrp.state(row, tables[path], running, links, config, found)
+            active = status in ("address-active", "waiting")
+        elif row["disabled"]:
             status = "disabled"
         elif not active or dev not in links:
             status = "unavailable"
@@ -674,7 +788,8 @@ def read(path):
             # A missing address on a live link could mean BACKUP, INIT or
             # FAULT. Do not claim an election result from link status alone.
             status = "address-active" if row["address"] in local else "waiting"
-        result.append({**row, "vlan-id": vid, "running": active, "state": status})
+        result.append({**{key: value for key, value in row.items() if key != "password"}, "vlan-id": vid, "running": active, "state": status,
+                       "mac-address": vrrp.mac(row)})
     return result
 
 
@@ -686,13 +801,11 @@ def change(path, verb, attrs):
         data = deepcopy(old)
         row = _edit(data["tables"], path, verb, attrs)
         validate_settings(data)
+        if path == VRRP:
+            _named(old["tables"][path], data["tables"][path], verb, row)
         if path in (HOST, MDB):
-            adding = verb == "add"
-            applied = _bridge_change(path, row, adding)
-
-            def restore():
-                if applied:
-                    _bridge_command(path, row, not adding)
+            restore = _bridge_apply(path, next((r for r in old["tables"][path] if r[".id"] == row[".id"]), None),
+                                    None if verb == "remove" else row)
         else:
             restore = _configure(VRRP if path == VRRP else PROXY, data["tables"], old["tables"])
         try:
@@ -700,7 +813,82 @@ def change(path, verb, attrs):
         except OSError:
             restore()
             raise
+        if path == VRRP:
+            _settled(data["tables"][path])
+            if verb == "remove":
+                _orphaned(row)
         return {".id": row[".id"], "removed": True} if verb == "remove" else row
+
+
+def _named(before, after, verb, row):
+    """Whether the name of a virtual router is free, and the leader of its group there."""
+    was = next((entry for entry in before if entry[".id"] == row[".id"]), None)
+    if verb not in ("add", "set"):
+        return
+    if vrrp.own(row) and (not was or not vrrp.own(was) or was["name"] != row["name"]):
+        if (SYS / row["name"]).exists() or row["name"] in net.load()["links"]:
+            raise ValueError(f"already have interface with name {row['name']}")
+        net.unlisted(row["name"])
+    leader = row["group-authority"]
+    if (leader not in ("", "self") and (not was or was["group-authority"] != leader)
+            and not any(vrrp.own(entry) and entry["name"] == leader for entry in after)):
+        raise ValueError("group-authority names no VRRP interface")
+
+
+def _settled(rows):
+    with suppress(OSError, ValueError, subprocess.SubprocessError):
+        vrrp.finish(rows, _interfaces()[0], net.load() if _pending is None else _pending)
+
+
+def _orphaned(row):
+    """The addresses of an interface go with it."""
+    config = net.load()
+    left = [pair for pair in config["addresses"] if pair[0] != row["name"]]
+    if vrrp.own(row) and left != config["addresses"]:
+        config["addresses"] = left
+        net.atomic(net.STATE, json.dumps(config, indent=2) + "\n")
+
+
+# The settings of the network while a command of theirs that has the lock is not finished.
+_pending = None
+
+
+def readdress(config):
+    """The addresses of a VRRP interface changed. The caller has the lock and saves config afterwards."""
+    global _pending
+    tables, _pending = _load()["tables"], config
+    try:
+        _configure(VRRP, tables, tables, kept=True)
+        _settled(tables[VRRP])
+    finally:
+        _pending = None
+
+
+def _reached(rows):
+    """Linux drops the routes through a virtual router when another router takes its addresses. They come back with them."""
+    config = net.load()
+    routers = [row for row in rows if vrrp.own(row) and not row["disabled"]]
+    names = {row["name"] for row in routers}
+    places = [entry.network for row in routers for part in vrrp.addresses(row, config) for entry in part]
+    net.settle_routes(config, [route for route in config["routes"] if route.get("interface") in names or route.get("gateway") and any(
+        ip.ip_address(route["gateway"]) in place for place in places)])
+
+
+def follow(undone=False):
+    """Take interfaces that came or went into the proxy and into the virtual routers.
+
+    undone: Safe Mode put back an older configuration, so also the last virtual router may have gone."""
+    if not STATE.exists() and not undone:
+        return
+    with _locked():
+        tables = _load()["tables"]
+        if undone or any(vrrp.own(row) and not row["disabled"] for row in tables[VRRP]):
+            _configure(VRRP, tables, tables, kept=True)
+            _settled(tables[VRRP])
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                _reached(tables[VRRP])
+        if tables[PROXY][0]["enabled"]:
+            _configure(PROXY, tables, tables)
 
 
 def boot():
@@ -712,6 +900,8 @@ def boot():
         failed = set()
         for path in (HOST, MDB):
             for row in tables[path]:
+                if row.get("disabled"):
+                    continue
                 try:
                     _bridge_change(path, row, True, replay=True)
                 except (OSError, ValueError, subprocess.SubprocessError):
@@ -721,6 +911,7 @@ def boot():
                 _configure(service, tables, tables)
             except (OSError, ValueError, subprocess.SubprocessError):
                 failed.add(service)
+        _settled(tables[VRRP])
         if failed:
             raise ValueError("Could not restore " + ", ".join(sorted(failed)))
 

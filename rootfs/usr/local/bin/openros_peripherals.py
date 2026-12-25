@@ -28,16 +28,19 @@ import time
 import openros_extras as local
 import openros_packages as packages
 import openros_provider as provider
+import openros_system_watchdog as watchdog
 from openros_dhcp import elapsed, interval
 from openros_network import atomic, number
 
 GPS, UPS, USB = "system/gps", "system/ups", "system/ups/usb-port"
 RUN = Path("/run/openros-peripherals")
 GPSD = "/usr/sbin/gpsd"
+PLUGGED = "system/resource/hardware/usb-settings"
+HUBS = Path("/sys/bus/usb/devices")
 TTY = Path("/sys/class/tty")
 SERIAL = re.compile(r"tty(?:ACM|USB)[0-9]{1,4}")
 OWNER, SAMPLE = RUN / "gpsd.owner", RUN / "monitors.json"
-SINGLE = {GPS}
+SINGLE = {GPS, PLUGGED, watchdog.WATCHDOG}
 SCHEMAS = {
     GPS: ("set", "?enabled port #channel channel-port coordinate-format ?show-coordinates !status !running !mode !satellites "
           "!channel-ports !effective-port !satellites-used !latitude !longitude !altitude !speed !course "
@@ -49,6 +52,8 @@ SCHEMAS = {
           "!ouput-voltage !replace-battery !smart-boost !smart-trim !overload !low-battery "
           "!alarm-active !speaker-status !last-beep !on-battery-for !device-beeper !device-alarm !vendor-id !product-id"),
     USB: ("", "!name !vendor-id !product-id !manufacturer !model !serial-number !monitor-ports !monitors !status"),
+    watchdog.WATCHDOG: watchdog.SCHEMA,
+    PLUGGED: ("set", "?authorization"),
 }
 HINTS = {
     GPS: "Choose a USB serial receiver such as ttyACM0 or ttyUSB0. The managed gpsd runs locally "
@@ -62,10 +67,15 @@ HINTS = {
          "Delayed uses the offline threshold. None leaves warnings active. Beep requests one short local tone.",
     USB: "USB HID power devices identified by the Linux HID report descriptor. Monitoring requires "
          "a kernel power supply or a local NUT driver.",
+    watchdog.WATCHDOG: watchdog.HINT,
+    PLUGGED: "With authorization, a USB device that is plugged in later does nothing until /system resource hardware "
+             "authorize names it.",
 }
 DEFAULTS = {
-    GPS: {"enabled": False, "port": "", "coordinate-format": "dd", "show-coordinates": False},
+    GPS: {"enabled": False, "port": "", "coordinate-format": "ddmm", "show-coordinates": False},
     UPS: {"disabled": True, "off-line-time": "5m", "min-run-time": "2m"},
+    watchdog.WATCHDOG: watchdog.DEFAULTS,
+    PLUGGED: {"authorization": False},
 }
 
 
@@ -74,6 +84,7 @@ def _seconds(value):
 
 
 def _validate(tables):
+    watchdog.check(tables[watchdog.WATCHDOG][0])
     receiver = tables[GPS][0]
     if (receiver["enabled"] or receiver["port"]) and not SERIAL.fullmatch(receiver["port"]):
         raise ValueError("Select a USB serial receiver such as ttyACM0")
@@ -101,7 +112,16 @@ def _validate(tables):
             raise ValueError("Set an offline delay before selecting a delayed alarm")
 
 
-DB = provider.Database("peripherals", SCHEMAS, DEFAULTS, SINGLE, _validate)
+class Database(provider.Database):
+    def validate_settings(self, data):
+        # Settings that were saved before the watchdog and the USB devices had any lack their tables.
+        if isinstance(data, dict) and isinstance(data.get("tables"), dict) and {GPS, UPS} <= data["tables"].keys():
+            data["tables"].setdefault(watchdog.WATCHDOG, [{".id": "*1", **watchdog.DEFAULTS, "watchdog-timer": False}])
+            data["tables"].setdefault(PLUGGED, [{".id": "*1", **DEFAULTS[PLUGGED]}])
+        super().validate_settings(data)
+
+
+DB = Database("peripherals", SCHEMAS, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
 
@@ -550,6 +570,10 @@ def read(path):
             return [_gps(DB.load()[GPS][0])]
     if path == USB:
         return _usb()
+    if path == PLUGGED:
+        return DB.read(path)
+    if path == watchdog.WATCHDOG:
+        return [watchdog.shown(row) for row in DB.read(path)]
     if path != UPS:
         raise ValueError("Unknown peripheral menu")
     sources, previous = _sources(), _snapshot(SAMPLE)
@@ -570,8 +594,17 @@ def read(path):
     return rows
 
 
+def _authorize(wanted):
+    """Whether the hubs keep a new device out until somebody lets it in."""
+    for hub in HUBS.glob("usb*/authorized_default"):
+        hub.write_text("0" if wanted else "1")
+
+
 def _apply(tables, previous):
     RUN.mkdir(mode=0o700, exist_ok=True)
+    if tables[PLUGGED] != previous[PLUGGED]:
+        _authorize(tables[PLUGGED][0]["authorization"])
+    watchdog.prepare(tables[watchdog.WATCHDOG][0], previous[watchdog.WATCHDOG][0])
     if any(not r["disabled"] for r in tables[UPS]):
         provider.worker(__file__, "peripherals")
     before, after = previous[GPS][0], tables[GPS][0]
@@ -629,15 +662,22 @@ def change(path, verb, attrs):
                 row["channel-port"] = _selected_port(row)
             except (OSError, RuntimeError):
                 raise ValueError("Selected USB GPS receiver is unavailable") from None
-    return DB.change(path, verb, attrs, apply=_apply, linked=select_channel)
+    result = DB.change(path, verb, attrs, apply=_apply, linked=select_channel)
+    if path == watchdog.WATCHDOG and watchdog.active(result):
+        provider.worker(watchdog.__file__, "watchdog")
+    return result
 
 
 def boot():
-    if not DB.path.is_file():
-        return
     with provider.locked("peripherals"):
         tables = DB.load()
+        if watchdog.active(tables[watchdog.WATCHDOG][0]):
+            provider.worker(watchdog.__file__, "watchdog")
+        if not DB.path.is_file():
+            return
         RUN.mkdir(mode=0o700, exist_ok=True)
+        if tables[PLUGGED][0]["authorization"]:
+            _authorize(True)
         if any(not r["disabled"] for r in tables[UPS]):
             provider.worker(__file__, "peripherals")
         if tables[GPS][0]["enabled"] and packages.enabled("gps") and not _owner():

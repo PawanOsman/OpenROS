@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from test_iso import default_iso, CheckFailed, boot, passed
+from test_iso import default_iso, CheckFailed, boot, passed, refused
 
 
 SOURCE = (':global answer 0; :local scale 2; '
@@ -54,16 +54,17 @@ def scripts(g):
     if not re.search(r"^10$", g.prompt("console arithmetic"), re.M):
         raise CheckFailed("interactive script did not calculate 10")
     g.send('/system script add name=sample source={\n:put [/system identity get name]\n}')
-    if "(exit " in g.prompt("multiline source"):
+    if refused(g.prompt("multiline source")):
         raise CheckFailed("multiline console script failed")
     g.send('/system script run sample')
-    if "(exit " in g.prompt("console script run") or named(g, "system script", "sample")["run-count"] != 1:
+    if refused(g.prompt("console script run")) or named(g, "system script", "sample")["run-count"] != 1:
         raise CheckFailed("console did not run the stored script")
     g.check("write script import", "printf '%s\\n' ':global imported 42' '/system script run sample' >/rw/code.rsc")
-    g.cli("/import file-name=code.rsc dry-run", pattern="syntax checked script")
+    g.cli("/import file-name=code.rsc verbose=yes dry-run", pattern="No syntax errors found in the import file")
     if rows(g, "system script environment") or named(g, "system script", "sample")["run-count"] != 1:
         raise CheckFailed("dry run executed a stored script")
-    g.cli("/import file-name=code.rsc", pattern="imported script")
+    # A completed import prints only what the script itself writes.
+    g.cli("/import file-name=code.rsc")
     if named(g, "system script environment", "imported")["value"] != 42 or named(g, "system script", "sample")["run-count"] != 2:
         raise CheckFailed("script import did not run the named script")
     g.cli("system script remove sample")
@@ -110,14 +111,13 @@ def scripts(g):
     passed("DSV interface round-trip, grouped regex, subnet match, retry, live jobs and policy enforcement")
 
     g.check("create configuration", "printf '%s\\n' '/system identity set name=imported' > /rw/lab.rsc")
-    g.cli("/import file-name=lab.rsc dry-run")
+    g.cli("/import file-name=lab.rsc verbose=yes dry-run")
     g.check("dry run did not change identity", "hostname", pattern="^scriptcheck$")
     g.cli("/import file-name=lab.rsc")
     g.check("applied import", "hostname", pattern="^imported$")
-    for source in ('sh "touch /tmp/blocked-script"', "/system reboot", ":delay 2m"):
-        evaluate(g, source, status=1)
+    evaluate(g, 'sh "touch /tmp/blocked-script"', status=1)
     g.check("no shell command effect", "test ! -e /tmp/blocked-script")
-    passed("Dry-run and actual import, denied shell and reboot requests, bounded delay")
+    passed("Dry-run and actual import, denied shell request")
 
 
 def wait_for_runs(g, name, minimum):

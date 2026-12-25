@@ -7,19 +7,32 @@ kernel); anything starting with '!' or 'sh ' runs a shell command.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import termios
+import threading
 import unicodedata
 from pathlib import Path
 sys.path.insert(0, "/usr/local/bin")
 from openros_accounts import authenticate, configured
 from openros_storage import status
+import openros_lineedit
+import openros_note
+import openros_rights as rights
 import openros_safemode as safe
+import openros_spawn
+import openros_system_accounts as accounts
+import openros_system_consoles as consoles
+import openros_tasks
+from openros_dialogue import TYPED, take_over
+from openros_lineedit import Idle, unfinished
 
-OPENROS = "/usr/local/bin/openros"
 VERSION_FILE = Path("/etc/openros/version")
 
 BANNER = r"""
@@ -34,7 +47,7 @@ BANNER = r"""
 HELP = """RouterOS-style console (OpenROS):
   password                    set administrator password
   system storage              check persistence and pending restores
-  safe-mode take|status|commit|rollback  protect network and identity edits
+  safe-mode take|status|release|unroll  protect network and identity edits
   system backup save|verify|load name=<name> [password=<passphrase>]
   export file=<name> | import file-name=<name> [dry-run]
   :put [/system identity get name]
@@ -55,7 +68,12 @@ HELP = """RouterOS-style console (OpenROS):
     certificate print | add name=<n> common-name=<cn> | snmp | storage | container | iot | gps | ups | dude | openflow | tr069-client
   Examples of key=value arguments
     /ip firewall filter add chain=input action=accept protocol=tcp dst-port=22
-    /ip firewall nat add chain=srcnat out-interface=eth0 action=masquerade
+    /ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade
+  Keys: Tab completes a name, F1 lists what fits with a word on each, Up and Down recall lines,
+    Ctrl-R or F3 looks for a line that was typed, F7 completes names while they are typed,
+    Ctrl-C drops the line, Ctrl-X or F4 takes and releases Safe Mode, Ctrl-D on an empty line leaves.
+    Names may be cut short where one name fits: /ip po pr is /ip pool print.
+    /ip pool edit <item> comment opens a value in the editor: Ctrl-O keeps it, Ctrl-C leaves it.
   Append --json on supported menus for machine-readable output.
   Raw shell:  sh <command>       or   !<command>
   quit / exit                leave the console
@@ -90,15 +108,57 @@ def terminal_rows(line, width):
     return rows
 
 
-def run_cli(argv: list[str]) -> int:
+def engine_line(line: str) -> bool:
+    """True when the line names a menu of the command engine, which reads RouterOS syntax itself."""
     try:
-        if ("print" in argv and not {"--json", "--as-value", "as-value"}.intersection(argv)
+        from openros_engine import routes
+        return routes(line)
+    except Exception:
+        return False
+
+
+def language_line(line: str) -> bool:
+    """True when the line is a command of the script language, which needs no colon in front of it."""
+    word = line.lstrip("/ ").split(" ", 1)[0]
+    if word in ("export", "import", "quit") or word == "password" and "=" not in line:
+        return False
+    try:
+        from openros_script_parse import ROOT
+        return word in ROOT
+    except Exception:
+        return False
+
+
+def said(line: str) -> list[str]:
+    """The words of a line of the engine with its menu and command names written out."""
+    try:
+        from openros_engine import written
+        return written(line.split())
+    except Exception:
+        return line.split()
+
+
+def run_cli(argv: list[str], source: str | None = None, words: list[str] | None = None) -> int:
+    """Run the openros CLI. source is a console line for the interpreter, words what the line says."""
+    words = argv if words is None else words
+    env, count = safe.environment(), 0
+    if source is not None:
+        env[TYPED] = "1"
+    try:
+        # The engine fits its listings to this. A serial line may have no size.
+        if width := os.get_terminal_size(1).columns:
+            env["OPENROS_COLUMNS"] = str(width)
+    except OSError:
+        pass
+    try:
+        if ("print" in words and not {"--json", "--as-value", "as-value", "without-paging",
+                                      "count-only"}.intersection(words)
                 and sys.stdin.isatty() and sys.stdout.isatty()):
             from openros_presentation import page_size
             count = page_size()
-            if count:
-                with subprocess.Popen([OPENROS] + argv, env=safe.environment(), stdout=subprocess.PIPE,
-                                      text=True, errors="replace") as child:
+        with openros_spawn.popen(argv, env, source, read=bool(count)) as child:
+            try:
+                if count:
                     show, pause = True, True
                     used = 0
                     for line in print_lines(child.stdout):
@@ -111,8 +171,12 @@ def run_cli(argv: list[str]) -> int:
                         height = terminal_rows(line,width)
                         if pause and used and used+height>count:
                             try:
-                                answer = input("-- more -- [Enter / a for all / q to stop] ").lower()
-                            except (EOFError, KeyboardInterrupt):
+                                answer = openros_lineedit.answer("-- more -- [Enter / a for all / q to stop] ").lower()
+                            except Idle:
+                                # The next prompt ends the session, once the command is done.
+                                openros_lineedit.leave()
+                                answer = "q"
+                            except EOFError:
                                 answer = "q"
                             if answer == "q":
                                 show = False
@@ -122,134 +186,292 @@ def run_cli(argv: list[str]) -> int:
                             count = page_size() or count
                         used += height
                         print(line, end="")
-                    return child.wait()
-        cp = subprocess.run([OPENROS] + argv, env=safe.environment())
-        return cp.returncode
+                return child.wait()
+            except KeyboardInterrupt:
+                finish(child)
+                if not count:
+                    return 0
+    except KeyboardInterrupt:
+        pass
     except FileNotFoundError:
         print("openros CLI not found", file=sys.stderr)
         return 127
+    except OSError as exc:
+        print(f"failure: {exc}", file=sys.stderr)
+        return 1
+    print("interrupted")
+    return 0
 
 
-def continuation(line):
-    depth, quoted, escaped = 0, False, False
-    for ch in line:
-        if escaped:
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == '"':
-            quoted = not quoted
-        elif not quoted:
-            depth += int(ch in "([{") - int(ch in ")]}")
-    return depth > 0 or escaped
+def finish(child):
+    """Ctrl-C is for the command, which has it as well and ends by itself. It may sum up or put something back first."""
+    while True:
+        try:
+            if child.stdout:
+                child.stdout.read()
+            child.wait()
+            return
+        except KeyboardInterrupt:
+            continue
 
 
 def main() -> int:
+    place = sys.argv[1] if len(sys.argv) == 2 and sys.argv[1].startswith("/dev/") else ""
+    if place:
+        # init names the terminal. It can be switched off in the settings.
+        consoles.prepare(place)
+        with contextlib.suppress(OSError):
+            # Without a controlling terminal Ctrl-C would reach no command.
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     version = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "unknown"
     print(BANNER.format(version=version))
     print("Persistent storage on " + status()["device"] if status()["persistent"]
           else "Live mode. Changes will be lost at reboot. Attach an OPENROS-DATA disk to persist.")
     if Path("/run/openros-replay-errors").exists():
         print("Network replay failed, forwarding is off. See /run/openros-replay-errors.")
-    authenticate()
+    # The Telnet service starts a console for an account that has signed in there.
+    guest = accounts.acting() != accounts.ADMIN
+    if not guest:
+        authenticate()
+    openros_spawn.start(console=True)
+    if not place:
+        # Somebody has just opened this one. The consoles of the router itself wait for a key.
+        openros_spawn.warm()
+    if place:
+        consoles.entered(place)
+    if "SSH_CONNECTION" not in os.environ and not guest:
+        # A session over SSH or Telnet is on the list of active users already.
+        accounts.enter("console", accounts.ADMIN, "")
     print("  OpenROS console - type 'help' for commands, 'quit' to exit.\n")
+    note = openros_note.greeting()
+    if note:
+        print(note + "\n")
     token = safe.new_owner()
     with safe.session(token):
         try:
             return interactive(token)
         finally:
+            try:
+                from openros_engine import forget
+                forget(token)
+                openros_tasks.left()
+            except Exception:
+                pass
             if safe.status(token)["owned"]:
                 safe.disconnect(token)
 
 
+def words(question):
+    """What openros_inspect.told() says, from the process that runs the commands."""
+    with openros_spawn.popen(["console-words"], dict(os.environ), question, read=True) as child:
+        return child.stdout.read()
+
+
+def remember(history, line):
+    """Keep a line for the Up key. Lines that repeat are kept once."""
+    if " ".join(said(line)).replace("/", " ").split() == ["console", "clear-history"]:
+        history.clear()
+    if history[-1:] != [line]:
+        history.append(line)
+
+
+def edit_line(line: str) -> bool:
+    """True when the line is the edit command of a menu of the command engine."""
+    if any(mark in line for mark in "[]{};$\n"):
+        return False
+    try:
+        from openros_engine import editing
+        # A line with a text that is still open is not finished, so it is no edit command yet.
+        words = shlex.split(line if line.startswith("/") else "/" + line)
+    except Exception:
+        return False
+    try:
+        return editing(words) is not None
+    except ValueError:
+        # The engine names what the command lacks when it runs. The interpreter says what else is wrong.
+        return "edit" in said(line)
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def undisturbed():
+    """Ctrl-C must not leave Safe Mode half taken or a rollback half done."""
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+# How long the account of the console allows that is a setting of the user. Safe Mode takes its changes back then.
+UNUSED = "\nNobody used this console for a while, so it was closed."
+
+
+def tasks_here():
+    """The number of tasks of this terminal for the prompt, after what they had to say."""
+    try:
+        for note in openros_tasks.notes():
+            print(note)
+        return openros_tasks.mark()
+    except (OSError, ValueError):
+        return ""
+
+
+def unset():
+    """Whether the administrator uses this console and has no password yet."""
+    return accounts.acting() == accounts.ADMIN and not configured()
+
+
+def lock():
+    """Nobody uses this console before the password is typed again. False when its line is gone, which ends it."""
+    if unset():
+        print("This router has no password yet")
+        return True
+    try:
+        openros_lineedit.cover("This terminal is locked.")
+        return True
+    except EOFError:
+        return False
+
+
 def interactive(token):
+    from openros_lineedit import Known, answer, coloured, plain, read
     history: list[str] = []
-    setup = not configured()
+    known = None if plain() else Known(words, coloured(), openros_spawn.warm)
+    setup = unset()
     while True:
         try:
             mode = safe.status(token)
             active = mode["owned"]
-            line = input(("<SAFE> " if active else "") + "openros> ").strip()
-        except (EOFError, KeyboardInterrupt):
+            line = read(("<SAFE> " if active else "") + f"openros{tasks_here()}> ", history, known).strip()
+        except KeyboardInterrupt:
+            # The line is dropped, as on the reference console.
+            continue
+        except Idle:
+            print(UNUSED)
+            return 0
+        except EOFError:
             print()
             return 0
-        if setup and configured():
-            # The other physical console may have completed first-time setup.
-            authenticate()
-            setup = False
-            continue
-        if not line:
-            continue
-        if line in ("quit", "/quit", "exit", "logout"):
-            if active:
-                safe.commit(token)
-            return 0
-        if line in ("\x18", "\x1bOS", "\x1b[14~"):
-            line = "safe-mode commit" if active else "safe-mode take"
-        if line.split()[0].lstrip("/") == "safe-mode":
-            try:
-                parts = line.split()
-                op = parts[1] if len(parts) == 2 else "status" if len(parts) == 1 else ""
-                actions = {"status": safe.status, "take": safe.begin, "commit": safe.commit,
-                           "rollback": safe.rollback}
-                if op not in actions:
-                    raise ValueError("expected safe-mode take, status, commit or rollback")
-                result = actions[op](token)
-                print("Safe Mode", "active in this console" if result["owned"] else
-                      "active in another session" if result["active"] else "off")
-            except (OSError, ValueError) as exc:
-                print("Safe Mode error:", exc)
-            continue
-        if line in ("help", "?"):
-            print(HELP)
-            continue
-        if line == "history":
-            for h in history[-20:]:
-                print(" ", h)
-            continue
-        if line.startswith("!"):
-            if safe.status(token)["active"]:
-                print("Finish Safe Mode before running a shell")
-                continue
-            os.system(line[1:])
-            setup = not configured()
-            continue
-        if (line.startswith((":", "{")) or ("[" in line or "={" in line or ";" in line)
-                and not line.startswith(("sh ", "bash ", "shell "))):
-            try:
-                while continuation(line) and len(line) <= 65536:
-                    line += "\n" + input("... ")
-            except (KeyboardInterrupt, EOFError):
-                print()
-                continue
-            if line.startswith("system ") or line.startswith("ip ") or line.startswith("interface "):
-                line = "/" + line
-            rc = subprocess.run([OPENROS, "script-eval", "--stdin"], input=line,
-                                text=True, env=safe.environment()).returncode
-            if rc:
-                print(f"(exit {rc})")
-            continue
-        if not any(s in line.lower() for s in ("password", "passphrase", "secret", "key=", "psk=", "user ", "token",
-                                              "source=", "on-event=", "script-eval")):
-            history.append(line)
         try:
-            argv = shlex.split(line)
-        except ValueError as exc:
-            print(f"parse error: {exc}")
-            continue
-        if not argv:
-            continue
-        if argv[0] in ("sh", "shell", "bash"):
-            if safe.status(token)["active"]:
-                print("Finish Safe Mode before running a shell")
+            if setup and configured():
+                # The other physical console may have completed first-time setup.
+                authenticate()
+                setup = False
                 continue
-            subprocess.run(argv[1:] or ["/bin/bash"])
-            setup = not configured()
-            continue
-        rc = run_cli(argv)
-        setup = not configured()
-        if rc != 0:
-            print(f"(exit {rc})")
+            if not line:
+                continue
+            # An account without every policy has the commands of the router only, each with the rights of its group.
+            bound = rights.limits() is not None
+            if line in ("quit", "/quit", "exit", "logout"):
+                if active:
+                    with undisturbed():
+                        safe.commit(token)
+                return 0
+            if line.strip(":/ ") == "lock":
+                if not lock():
+                    return 0
+                continue
+            if line in ("\x18", "\x1bOS", "\x1b[14~"):
+                line = "safe-mode commit" if active else "safe-mode take"
+            parts = line.lstrip("/").replace("/", " ").split()
+            # The console itself holds Safe Mode. What only reads it is a command like any other.
+            if parts[:1] == ["safe-mode"] and parts[1:2] not in (["print"], ["get"], ["export"]):
+                try:
+                    op = parts[1] if len(parts) == 2 else "status" if len(parts) == 1 else ""
+                    if op not in ("status", "take", "commit", "release", "rollback", "unroll", "toggle"):
+                        raise ValueError("expected safe-mode take, release, unroll, toggle or status")
+                    if op != "status" and not active:
+                        rights.check("safe-mode", "take")
+                    holder = safe.holder()
+                    if op in ("take", "toggle") and holder and not active:
+                        asking = take_over(holder, lambda otherwise: safe.begin(token, None, otherwise))
+                        said_so = input(next(asking).label + ": ")
+                        with undisturbed():
+                            print(asking.send(said_so))
+                        continue
+                    if op not in ("status", "take", "toggle") and not holder:
+                        raise ValueError("it is off")
+                    with undisturbed():
+                        if op != "status":
+                            {"take": safe.begin, "toggle": safe.commit if active else safe.begin, "commit": safe.commit,
+                             "release": safe.commit}.get(op, safe.rollback)(token, None if op in ("take", "toggle") else holder["id"])
+                        result = safe.status(token)
+                    print("Safe Mode", "active in this console" if result["owned"] else
+                          "active in another session" if result["active"] else "off")
+                except (OSError, ValueError) as exc:
+                    print("Safe Mode error:", exc)
+                continue
+            if line in ("help", "?"):
+                print(HELP)
+                continue
+            if line == "history":
+                for h in history[-20:]:
+                    print(" ", h)
+                continue
+            shell = line.startswith("!") or parts[:1] in (["sh"], ["bash"], ["shell"])
+            if shell and bound:
+                print(rights.REFUSED)
+                continue
+            if line.startswith("!"):
+                if safe.status(token)["active"]:
+                    print("Finish Safe Mode before running a shell")
+                    continue
+                os.system(line[1:])
+                setup = unset()
+                continue
+            if not shell and edit_line(line):
+                # The editor needs this terminal, so the command runs with it and not through the interpreter.
+                remember(history, line)
+                run_cli(["engine-edit", line if line.startswith("/") else "/" + line])
+                continue
+            engine = not shell and engine_line(line)
+            if (bound and parts != ["password"] or line.startswith((":", "{")) or engine or not shell and language_line(line) or ("[" in line or "={" in line or ";" in line) and not shell):
+                try:
+                    while (sign := unfinished(line)) and len(line) <= 65536:
+                        line += "\n" + answer(sign + "... ")
+                except Idle:
+                    raise
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    continue
+                if engine and not any(s in line.lower() for s in ("source=", "on-event=", "password", "passphrase", "secret", "key=", "psk=",
+                                                                  "token")):
+                    remember(history, line)
+                if known:
+                    known.ran(line)
+                # A listing of the engine is paged like any other listing, also when print is cut short.
+                run_cli(["script-eval", "--stdin"], line, said(line) if engine else [])
+                continue
+            if not any(s in line.lower() for s in ("password", "passphrase", "secret", "key=", "psk=", "user ", "token",
+                                                  "source=", "on-event=", "script-eval")):
+                remember(history, line)
+            try:
+                argv = shlex.split(line)
+            except ValueError as exc:
+                print(f"parse error: {exc}")
+                continue
+            if not argv:
+                continue
+            if argv[0] in ("sh", "shell", "bash"):
+                if safe.status(token)["active"]:
+                    print("Finish Safe Mode before running a shell")
+                    continue
+                subprocess.run(argv[1:] or ["/bin/bash"])
+                setup = unset()
+                continue
+            rc = run_cli(argv)
+            setup = unset()
+            # The names that nothing knows and the mistakes in a file have their own text.
+            if rc not in (0, 2) and argv[0].strip("/") != "import":
+                print(f"(exit {rc})")
+        except KeyboardInterrupt:
+            # Not while a command of the router ran, that one ends by itself. The line is dropped.
+            print()
+        except Idle:
+            print(UNUSED)
+            return 0
 
 
 if __name__ == "__main__":

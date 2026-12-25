@@ -11,14 +11,23 @@ import ssl
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from openros_management import (ApiError, READS, VERBS, add_listener_options, execute,
-                                listeners, menu, read_menu, scalar, verify_password)
+import openros_rights as rights
+import openros_safemode as safe
+import openros_sign_in as sign_in
+import openros_spawn
+import openros_system_accounts as accounts
+import openros_webfig as webfig
+from openros_admin import ACTOR
+from openros_management import (ApiError, NoSuch, READS, VERBS, add_listener_options, collected, execute, extra,
+                                listeners, menu, read_menu, root_command, scalar, settings)
 
-INDEX = Path("/www/index.html")
+PAGES = ("/", "/index.html", "/webfig", "/webfig/", "/graphs", "/graphs/")
 SLOTS = threading.BoundedSemaphore(16)
 
 
@@ -27,6 +36,14 @@ def read(path, default=""):
         return Path(path).read_text().strip()
     except OSError:
         return default
+
+
+def allowed(check, *what):
+    """Ask openros_rights before an answer that does not come from a menu."""
+    try:
+        check(*what)
+    except ValueError as exc:
+        raise ApiError(str(exc), 403) from None
 
 
 def features():
@@ -51,7 +68,7 @@ def dashboard():
 
 def monitor():
     """Cheap live counters. Poll without spawning the full device CLI."""
-    from openros_winbox_objects import cpu_percent
+    from openros_facts import cpu_percent
     memory = {line.split(":")[0]: int(line.split()[1]) * 1024
               for line in read("/proc/meminfo").splitlines()
               if line.startswith(("MemTotal:", "MemAvailable:"))}
@@ -104,10 +121,90 @@ def web_command(cmd, *, encrypted=False):
     return rows if result is None else result or {"ok": True}
 
 
+# These answer without a reason, as on the reference. What only OpenROS refuses says why.
+BARE = {401, 404}
+
+
+def rest_error(status, text):
+    """An error under /rest/ as the reference writes it."""
+    return {**({} if status in BARE else {"detail": text}), "error": status, "message": HTTPStatus(status).phrase}
+
+
+def named(target, encrypted):
+    """The ID of an item whose name ends a path, such as interface/ether1. None when the path is no such thing."""
+    import openros_engine
+    above, _, name = target.rpartition("/")
+    spec = openros_engine.menus().get(menu(above)) if above else None
+    if not spec or not spec.get("name") or name in spec["menus"] or name in spec["verbs"]:
+        return None
+    rows, _ = execute(above + "/print", {}, encrypted=encrypted, reference=True)
+    return next((row.get(".id") for row in rows if str(row.get(spec["name"])) == name), None)
+
+
+class RestSession:
+    """The Safe Mode of the REST clients of an account. Nobody can see one of them leave, so it stays on between their
+    requests, and takes its changes back when none of them asked for something in a while."""
+    IDLE, LOOK = 600, 5
+
+    def __init__(self):
+        self.token, self.seen, self.watched, self.lock = safe.new_owner(), 0.0, False, threading.Lock()
+
+    @contextmanager
+    def request(self):
+        self.seen = time.monotonic()
+        with safe.session(self.token):
+            yield
+            if safe.status(self.token)["owned"]:
+                with self.lock:
+                    if not self.watched:
+                        self.watched = True
+                        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while True:
+            time.sleep(self.LOOK)
+            try:
+                with self.lock:
+                    if not safe.status(self.token)["owned"]:
+                        self.watched = False
+                        return
+                if time.monotonic() - self.seen > self.IDLE:
+                    safe.disconnect(self.token)
+            except (ValueError, OSError):
+                # The recovery status keeps a rollback that failed.
+                continue
+
+
+REST, REST_LOCK = {}, threading.Lock()
+
+
+def rest_session():
+    with REST_LOCK:
+        return REST.setdefault(accounts.acting(), RestSession())
+
+
 def rest(method, path, params, body, *, encrypted=False):
     """Expose the same objects and validation as the sentence API."""
+    try:
+        with rest_session().request():
+            return _rest(method, path, params, body, encrypted)
+    except NoSuch as exc:
+        if method == "POST" and exc.word and exc.text == "no such command" and "/" in path[len("/rest/"):].strip("/"):
+            raise ApiError(exc.text) from None
+        raise
+    except ApiError as exc:
+        if str(exc).startswith("no such item"):
+            raise ApiError(str(exc), 404) from None
+        raise
+
+
+def _rest(method, path, params, body, encrypted):
     target = path[len("/rest/"):].strip("/")
     parts = target.split("/")
+    if method in ("GET", "PATCH", "DELETE") and not parts[-1].startswith("*"):
+        found = named(target, encrypted)
+        if found:
+            parts[-1] = found
     attrs = dict(body)
     filters = attrs.pop(".query", [])
     if not isinstance(filters, list) or not all(isinstance(q, str) for q in filters):
@@ -129,18 +226,24 @@ def rest(method, path, params, body, *, encrypted=False):
         else:
             queries.append(f"?{key}={val}")
     if method == "POST":
-        if parts[-1] not in VERBS or item:
-            raise ApiError("A POST requires an explicit command")
+        if item or parts[-1] not in VERBS and not extra(target) and not root_command(target):
+            raise NoSuch(target)
         command = target
     else:
         # GET always selects the print verb. URL segments never choose a write.
-        if method == "PUT" and item:
-            raise ApiError("Use PATCH to change an existing item")
-        if method == "DELETE" and not item:
-            raise ApiError("An object ID is required")
+        # An add names no item, and a change one, except that of a menu with one object.
+        single = settings(target)
+        if method != "GET" and (item or single or root_command(target) if method == "PUT" else not item and not (
+                single and method == "PATCH")):
+            raise ApiError("missing or invalid resource identifier")
         verb = {"GET": "print", "PUT": "add", "PATCH": "set", "DELETE": "remove"}[method]
         command = f"{target}/{verb}"
-    rows, changed = execute(command, attrs, queries, encrypted=encrypted)
+    rows, changed = execute(command, attrs, queries, encrypted=encrypted, reference=True)
+    if root_command(command):
+        rows, value = collected(rows)
+        return {"ret": value} if value is not None else changed or rows
+    if method == "POST" and isinstance(changed, dict) and "ret" not in changed:
+        return {"ret": changed[".id"]} if target.endswith("/add") and ".id" in changed else []
     if changed is not None:
         return changed if isinstance(changed, (dict, list)) else ({"ret": changed} if changed else {})
     out = [{k: scalar(v) for k, v in r.items()} for r in rows]
@@ -148,6 +251,9 @@ def rest(method, path, params, body, *, encrypted=False):
         if not out:
             raise ApiError("Item not found", 404)
         return out[0]
+    if method == "GET" and settings(target):
+        # A settings menu is one object, not a list of one.
+        return out[0] if out else {}
     return out
 
 
@@ -158,11 +264,25 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never record credentials, commands or query strings.
 
-    def send_body(self, status, data, mime="application/json", nonce=None):
+    def under_rest(self):
+        return unquote(urlsplit(self.path).path).startswith("/rest/")
+
+    def refuse(self, status, text):
+        self.send_json(rest_error(status, text) if self.under_rest() else {"error": text}, status)
+
+    def send_body(self, status, data, mime="application/json", nonce=None, *, cookie=None, compress=False):
+        packed = webfig.compressed(self.headers, data) if compress else None
         self.send_response(status)
-        if status == 401:
+        if status == 401 and self.path not in webfig.ENDPOINTS:
+            # The web client has its own sign-in form. A challenge would open the browser's dialog over it.
             self.send_header("WWW-Authenticate", 'Basic realm="OpenROS", charset="UTF-8"')
-        self.send_header("Content-Type", mime if mime in ("application/pkix-crl", "application/octet-stream") else mime + "; charset=utf-8")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        if packed is not None:
+            self.send_header("Content-Encoding", "gzip")
+            data = packed
+        plain = mime in ("application/pkix-crl", "application/octet-stream") or mime.startswith("application/x-")
+        self.send_header("Content-Type", mime if plain else mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -175,34 +295,61 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_json(self, data, status=200):
-        self.send_body(status, json.dumps(data).encode())
+    def send_json(self, data, status=200, **options):
+        self.send_body(status, json.dumps(data).encode(), **options)
 
     def authenticated(self, path, query):
+        """The seat of the account that signs in with this request, or None. False when the request has its answer."""
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
         if scheme.lower() != "basic" or len(token) > 1024:
-            return False
+            return None
         try:
             user, password = base64.b64decode(token, validate=True).decode().split(":", 1)
         except (ValueError, binascii.Error):
-            return False
-        if user == "root":
-            return verify_password(user, password)
+            return None
+        policy = "rest-api" if path.startswith("/rest/") else "web"
+        seat = sign_in.seat(user, password, self.client_address[0], policy)
+        if seat:
+            return seat
         if (self.command == "GET" and not query and isinstance(self.connection, ssl.SSLSocket)
                 and len(self.headers.get_all("Authorization", [])) == 1):
             from openros_management import account_revision
             from openros_aaa import monitor as radius_monitor
             revision = account_revision()
             if revision is None:
-                return False
+                return None
+            accounts.ACTING.set(accounts.MONITOR)
             result = radius_monitor(user, password, self.client_address[0], path,
                                     lambda target: rest("GET", target, [], {}, encrypted=True))
+            accounts.ACTING.set(None)
             if result is not None and revision == account_revision():
                 # Send only the whitelisted read and leave the route. External
                 # users never pass through the administrator request handler.
                 self.send_json(result)
-                return None
-        return False
+                return False
+        sign_in.refused(user, self.client_address[0], policy)
+        return None
+
+    def same_origin(self):
+        """Browsers must preflight this custom header across origins. Do not enable CORS. Also reject foreign
+        Origins even for simple requests."""
+        scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+        expected = scheme + "://" + self.headers.get("Host", "")
+        if (self.headers.get("X-OpenROS-Request") != "1"
+                or self.headers.get("Origin", expected) != expected
+                or self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none")):
+            raise ApiError("A same-origin request with X-OpenROS-Request: 1 is required", 403)
+
+    def from_program(self, path):
+        """Whether a request for /rest/ comes from a program and no web page. A browser sends one of these headers with
+        every request a page makes, and only our own page may add X-OpenROS-Request. A program that signs in with each
+        request needs none of that, as on the reference."""
+        return (path.startswith("/rest/") and "Authorization" in self.headers
+                and not any(name in self.headers for name in ("Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Cookie")))
+
+    def send_page(self, name):
+        nonce = secrets.token_hex(16)
+        self.send_body(200, webfig.page(name, nonce), "text/html", nonce, compress=True)
 
     def read_body(self):
         if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) > 1:
@@ -210,14 +357,35 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 <= length <= 131072:
             raise ApiError("Request too large", 413)
-        if not length and self.command == "DELETE":
+        rest_path = self.under_rest()
+        if not length and (self.command == "DELETE" or rest_path and "Content-Type" not in self.headers):
             return {}
+        # Without a header this says text/plain.
         if self.headers.get_content_type() != "application/json":
-            raise ApiError("Expected application/json", 415)
-        payload = json.loads(self.rfile.read(length))
+            raise ApiError("Send the body with the header Content-Type: application/json", 415)
+        if not length and rest_path:
+            return {}
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except ValueError:
+            if rest_path:
+                raise ApiError("Invalid JSON") from None
+            raise
         if not isinstance(payload, dict):
-            raise ApiError("Expected a JSON object")
+            raise ApiError("Invalid JSON" if rest_path else "Expected a JSON object")
         return payload
+
+    def enroll(self, path, query):
+        """A SCEP client. It proves itself inside of its message, and never gets further than this."""
+        import openros_scep_web as scep
+        lengths = self.headers.get_all("Content-Length", ["0"])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not lengths[0].isdecimal() or int(lengths[0]) > scep.LIMIT:
+            raise ApiError("Request too large", 413)
+        try:
+            status, mime, data = scep.answer(path, query, self.command, self.rfile.read(int(lengths[0])), self.client_address[0])
+        except scep.Unknown as exc:
+            raise ApiError(str(exc), 404) from None
+        self.send_body(status, data, mime)
 
     def route(self):
         url = urlsplit(self.path)
@@ -247,60 +415,72 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError):
                 raise ApiError("Unknown public file", 404) from None
             return self.send_body(200, data, mime)
-        local = self.authenticated(path, url.query)
-        if local is None:
+        if path.startswith("/scep/"):
+            return self.enroll(path, url.query)
+        # A header names its credentials for this one request. Without one, the web client's cookie counts.
+        token = None if "Authorization" in self.headers else webfig.token(self.headers)
+        session = webfig.SESSIONS.find(token, self.client_address[0])
+        seat = session.seat if session else self.authenticated(path, url.query)
+        if seat is False:
             return
-        if not local:
+        if not seat and self.command == "GET" and path in PAGES and "text/html" in self.headers.get("Accept", ""):
+            if not self.headers.get("Authorization"):
+                return self.send_page("login.html")
+        if not seat:
             if self.headers.get("Authorization"):
                 time.sleep(0.4)
-            raise ApiError("Sign in with the configured OpenROS root account", 401)
+            raise ApiError("Sign in with a user name and a password of this router", 401)
+        ACTOR.set(("rest" if session is None else "web", seat.name))  # Only for the history.
+        accounts.ACTING.set(seat.name)
+        if session is not None or path != "/webfig/session":
+            self.enlist(token, seat, session)
         body = {}
         if self.command != "GET":
-            # Browsers must preflight this custom header across origins. Do not
-            # enable CORS. Also reject foreign Origins even for simple requests.
-            scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
-            expected = scheme + "://" + self.headers.get("Host", "")
-            if (self.headers.get("X-OpenROS-Request") != "1"
-                    or self.headers.get("Origin", expected) != expected
-                    or self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none")):
-                raise ApiError("A same-origin request with X-OpenROS-Request: 1 is required", 403)
+            if session is not None or not self.from_program(path):
+                self.same_origin()
             body = self.read_body()
-        if path.startswith("/rest/"):
+        if path == "/webfig/session" and self.command in ("POST", "DELETE"):
+            if self.command == "DELETE":
+                if token:
+                    webfig.SESSIONS.close(token)
+                return self.send_json({}, cookie=webfig.grant(self.headers, "", secure))
+            if session is None:
+                return self.send_json({}, cookie=webfig.grant(self.headers, webfig.SESSIONS.open(seat), secure))
+            self.send_json({})
+        elif path.startswith("/webfig/") and path != "/webfig/":
+            if session is None:
+                raise ApiError("Open a session first", 401)
+            self.send_json(webfig.handle(session, self.command, path, body, secure), compress=path == "/webfig/menu")
+        elif path.startswith("/rest/"):
             params = parse_qsl(url.query, keep_blank_values=True, max_num_fields=64)
-            self.send_json(rest(self.command, path, params, body, encrypted=isinstance(self.connection, ssl.SSLSocket)),
-                           201 if self.command == "PUT" else 200)
+            answer = rest(self.command, path, params, body, encrypted=isinstance(self.connection, ssl.SSLSocket))
+            if self.command == "DELETE":
+                return self.send_body(204, b"")
+            self.send_json(answer, 201 if self.command == "PUT" else 200)
         elif path == "/api/exec" and self.command == "POST":
+            allowed(rights.everything)
             result = web_command(body.get("cmd"), encrypted=isinstance(self.connection, ssl.SSLSocket))
             out = result if isinstance(result, str) else json.dumps(result, indent=2)
             self.send_json({"rc": 0, "stdout": out + "\n", "stderr": ""})
         elif self.command != "GET" or path == "/api/exec":
             raise ApiError("Unsupported method", 405)
         elif path in ("/graphs", "/graphs/"):
-            nonce = secrets.token_hex(16)
-            page = (INDEX.with_name("graphs.html").read_text().replace("__NONCE__", nonce)
-                    .replace("__CSS__", INDEX.with_name("webfig.css").read_text())
-                    .replace("__GRAPHS__", INDEX.with_name("webfig-graphs.js").read_text()))
-            self.send_body(200, page.encode(), "text/html", nonce)
+            self.send_page("graphs.html")
         elif path in ("/", "/index.html") and not web_allowed("/webfig", secure):
             links = '<a href="/graphs/">Graphs</a>' if web_allowed("/graphs/", secure) else ""
             page = '<!doctype html><title>OpenROS</title><h1>OpenROS</h1><p>WebFig is disabled on this connection.</p>' + links
             self.send_body(200, page.encode(), "text/html")
-        elif path in ("/", "/index.html", "/webfig", "/webfig/"):
-            nonce = secrets.token_hex(16)
-            page = (INDEX.read_text().replace("__NONCE__", nonce)
-                    .replace("__CSS__", INDEX.with_name("webfig.css").read_text() + "\n" +
-                             INDEX.with_name("webfig-dude.css").read_text())
-                    .replace("__MENU__", INDEX.with_name("webfig-menu.js").read_text())
-                    .replace("__JS__", INDEX.with_name("webfig.js").read_text().replace(
-                        "/* __GRAPH_VIEW__ */", INDEX.with_name("webfig-graphs.js").read_text()).replace(
-                        "/* __DUDE_VIEW__ */", INDEX.with_name("webfig-dude.js").read_text())))
-            self.send_body(200, page.encode(), "text/html", nonce)
+        elif path in PAGES:
+            self.send_page("index.html")
         elif path == "/api/monitor":
+            allowed(rights.check, "system/resource", "print")
             self.send_json(monitor())
         elif path == "/api/dashboard":
+            allowed(rights.check, "system/resource", "print")
             self.send_json(dashboard())
         elif path == "/api/graphs":
             from openros_observer import dashboard as graph_dashboard
+            allowed(rights.check, "tool/graphing", "print")
             params = dict(parse_qsl(url.query, keep_blank_values=True, max_num_fields=4))
             self.send_json(graph_dashboard(self.client_address[0], params))
         elif path == "/api/sections":
@@ -311,6 +491,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/features":
             self.send_json(features())
         elif path.startswith("/api/"):
+            # These rows come as the menus keep them. The ones of /rest/ leave out what an account may not see.
+            allowed(rights.everything)
             name = menu(path[5:])
             if name.startswith(("system/figman/", "system/cmr-client", "file/cloud-backup", "ip/cloud")) and not isinstance(self.connection, ssl.SSLSocket):
                 raise ApiError("Use an encrypted management connection to access this menu", 403)
@@ -318,25 +500,44 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise ApiError("Unknown endpoint", 404)
 
+    def enlist(self, token, seat, session):
+        """Keep this client on the list of active users, where its session can also be ended."""
+        address = self.client_address[0]
+        if session is None:
+            # A REST client has no session of its own, so its requests count as one while they go on.
+            key = "rest", address, seat.name
+            entry = accounts.visit(key, "rest-api", seat.name, address, 600) or accounts.visit(
+                key, "rest-api", seat.name, address, 600)
+        else:
+            entry = accounts.visit(webfig.SESSIONS.digest(token), "web", seat.name, address, webfig.SESSIONS.IDLE)
+            if entry is False:
+                webfig.SESSIONS.close(token)
+                raise ApiError("This session was ended", 401)
+        accounts.SESSION.set(entry or None)
+
     def handle_api(self):
         try:
             from openros_observer import web_client
             with web_client(self.client_address[0]):
                 self.route()
         except ApiError as exc:
-            self.send_json({"error": str(exc)}, exc.status)
+            self.refuse(exc.status, str(exc))
         except (ValueError, RecursionError) as exc:
-            self.send_json({"error": str(exc)[:240] if type(exc) is ValueError else "Invalid request"}, 400)
+            self.refuse(400, str(exc)[:240] if type(exc) is ValueError else "Invalid request")
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
-            self.send_json({"error": "Management operation failed"}, 500)
+            self.refuse(500, "Management operation failed")
+        finally:
+            ACTOR.set(None)  # The user belongs to this request, and the connection may go on.
+            accounts.SESSION.set(None)
+            accounts.ACTING.set(None)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_api
 
 
 class Server(ThreadingHTTPServer):
-    context = None
+    context, done = None, SLOTS.release
 
     def process_request(self, request, address):
         request.settimeout(15)
@@ -346,6 +547,7 @@ class Server(ThreadingHTTPServer):
         super().process_request(request, address)
 
     def process_request_thread(self, request, address):
+        openros_spawn.warm()
         try:
             if self.context:
                 request = self.context.wrap_socket(request, server_side=True)
@@ -353,15 +555,31 @@ class Server(ThreadingHTTPServer):
         except OSError:
             request.close()
         finally:
-            SLOTS.release()
+            self.done()
+
+
+def begin(connection, address, context, done):
+    """Serve a connection that openros_listeners accepted. The server object has no listener of its own."""
+    server = Server(address, Handler, bind_and_activate=False)
+    server.socket.close()
+    server.context, server.done = context, done
+    connection.settimeout(15)
+    threading.Thread(target=server.process_request_thread, args=(connection, address), daemon=True).start()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--http-port", type=int, default=int(os.environ.get("OPENROS_WEB_PORT", "80")))
     parser.add_argument("--tls-port", type=int, default=int(os.environ.get("OPENROS_WEB_TLS_PORT", "443")))
+    parser.add_argument("--managed", action="store_true", help="Listen as /ip service says and follow its changes")
     add_listener_options(parser)
     args = parser.parse_args()
+    accounts.serving()
+    openros_spawn.start()
+    if args.managed:
+        import openros_listeners
+        openros_listeners.serve("openros-api", begin)
+        return
     jobs = []
     for port, context in listeners(args, args.http_port):
         server = Server((str(args.listen), port), Handler)

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# OpenVPN connects to a server only when it knows its certificate or who signed it. This is for a client that
+# has neither and shall not check its server: ask the server for its certificate, then connect to that one.
+# openros_ovpn.py starts the client again when the server shows another certificate.
+none=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
+while :; do
+    shown=$(openvpn --config "$1" --suppress-timestamps --verb 1 --tls-exit --connect-retry-max 1 --connect-timeout 10 --hand-window 10 \
+                --peer-fingerprint "$none" 2>/dev/null |
+            sed -n 's/.*(got certificate fingerprint: \([0-9A-Fa-f:]\{95\}\)).*/\1/p' | head -n 1)
+    [ -n "$shown" ] && exec openvpn --config "$1" --tls-exit --peer-fingerprint "$shown"
+    sleep 5
+done

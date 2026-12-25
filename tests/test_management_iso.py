@@ -29,9 +29,12 @@ import secrets
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
-from wb_client2 import Client, T_DWORD, T_DWORD_ARRAY, T_MESSAGE, m2_parse
+from wb_client2 import Client, T_DWORD, T_DWORD_ARRAY, m2_serialize
+sys.path.insert(0, "/usr/local/bin")
+from openros_winbox_codec import M2
 
 LOCAL = "127.0.0.1"
 
@@ -52,7 +55,7 @@ def http(method, path, status, body=None, auth=None, csrf=True):
             assert b"__NONCE__" not in data and b"OpenROS" in data
             assert "nonce-" in res.getheader("Content-Security-Policy")
             return
-        return json.loads(data)
+        return json.loads(data) if data else None
     finally:
         c.close()
 
@@ -100,21 +103,22 @@ def wire(password, auth):
         sentence(sock, "/login", "=name=root", "=password=" + password, ".tag=login")
         assert reply(data) == ["!done", ".tag=login"]
         sentence(sock, "/interface/print", "?name=lo", "=.proplist=name", ".tag=only")
-        assert reply(data) == ["!re", "=name=lo", ".tag=only"]
+        assert reply(data) == ["!re", ".tag=only", "=name=lo"]
         assert reply(data) == ["!done", ".tag=only"]
         sentence(sock, "/ip/firewall/nat/add", "=chain=srcnat", "=action=masquerade",
-                 "=out-interface=eth0", ".tag=add")
+                 "=out-interface=ether1", ".tag=add")
         result = reply(data)
-        assert result[0] == "!done" and result[-1] == ".tag=add"
+        assert result[:2] == ["!done", ".tag=add"]
         ident = next(w[5:] for w in result if w.startswith("=ret=*"))
         row = http("GET", "/rest/ip/firewall/nat/" + ident, 200, auth=auth)
-        assert row["action"] == "masquerade" and row["out-interface"] == "eth0"
+        assert row["action"] == "masquerade" and row["out-interface"] == "ether1"
         sentence(sock, "/ip/firewall/nat/remove", "=.id=" + ident)
         assert reply(data)[0] == "!done"
         assert not http("GET", "/rest/ip/firewall/nat", 200, auth=auth)
         sentence(sock, "/system/unsupported/print", ".tag=unsupported")
-        trap = reply(data)
-        assert trap[0] == "!trap" and trap[-1] == ".tag=unsupported"
+        # The reference answers a menu that is not there with two of them.
+        for _ in range(2):
+            assert reply(data)[:2] == ["!trap", ".tag=unsupported"]
         assert reply(data) == ["!done", ".tag=unsupported"]
 
 
@@ -124,15 +128,14 @@ def winbox(password):
         client.s.settimeout(60)
         assert client.handshake()
         def request(path, command):
-            return client.request([(T_DWORD_ARRAY, 0xff0001, path),
-                                   (T_DWORD_ARRAY, 0xff0002, [0, 1]),
-                                   (T_DWORD, 0xff0006, 1), (T_DWORD, 0xff0007, command)])
-        info = request([13, 4], 7)
-        assert (T_DWORD, 0xff0006, 1) in info
-        interfaces = request([24, 33], 0xfe0003)
-        names = [value for typ, key, obj in interfaces if key == 0xfe0002 and typ == T_MESSAGE
-                 for _, field, value in m2_parse(obj) if field == 0xfe0010]
-        assert b"lo" in names and b"eth0" in names
+            client.s.sendall(client.encrypt(m2_serialize([
+                (T_DWORD_ARRAY, 0xff0001, path), (T_DWORD_ARRAY, 0xff0002, [0, 1]),
+                (T_DWORD, 0xff0006, 1), (T_DWORD, 0xff0007, command)])))
+            return M2.parse(client.decrypt(client.read_frame()))
+        assert request([13, 4], 7).get(0xff0006) == 1
+        # Interfaces, whose name has the same field on RouterOS.
+        names = [row.get(0x10006) for row in request([20, 0], 0xfe0004).get(0xfe0002)]
+        assert b"lo" in names and b"ether1" in names
     finally:
         client.s.close()
 
@@ -197,7 +200,7 @@ def rotate(password, auth):
             sentence(sock, "/interface/print")
             assert reply(data)[0] == "!fatal"
             try:
-                client.request([(T_DWORD_ARRAY, 0xff0001, [24, 33]), (T_DWORD, 0xff0007, 0xfe0003)])
+                client.request([(T_DWORD_ARRAY, 0xff0001, [20, 0]), (T_DWORD, 0xff0007, 0xfe0004)])
             except (EOFError, ConnectionResetError, BrokenPipeError):
                 pass
             else:
@@ -244,7 +247,7 @@ def main():
         path = "/rest/ip/address?address=192.0.2.1%2F32"
         items = http("GET", path, 200, auth=auth)
         assert len(items) == 1 and items[0]["interface"] == "lo"
-        http("DELETE", "/rest/ip/address/" + items[0][".id"], 200, auth=auth)
+        http("DELETE", "/rest/ip/address/" + items[0][".id"], 204, auth=auth)
         assert http("GET", path, 200, auth=auth) == []
         entries = "/rest/ip/firewall/address-list"
         rules = "/rest/ip/firewall/filter"
@@ -252,8 +255,8 @@ def main():
         rule = http("PUT", rules, 201, {"chain": "forward", "action": "accept",
                                         "src-address-list": "testers"}, auth)
         assert http("GET", rules + "?src-address-list=testers", 200, auth=auth)[0][".id"] == rule[".id"]
-        http("DELETE", rules + "/" + rule[".id"], 200, auth=auth)
-        http("DELETE", entries + "/" + entry[".id"], 200, auth=auth)
+        http("DELETE", rules + "/" + rule[".id"], 204, auth=auth)
+        http("DELETE", entries + "/" + entry[".id"], 204, auth=auth)
         print("PASS dashboard-rest")
         stage = "wire"
         wire(password, auth)
@@ -270,7 +273,9 @@ def main():
     except Exception as exc:
         # Report the failing stage and line only. Keep passwords and data local.
         import traceback
-        print("FAIL", stage, type(exc).__name__, traceback.extract_tb(exc.__traceback__)[-1].lineno)
+        # Our own checks of a request carry its method, path and status, and nothing else.
+        about = exc.args if isinstance(exc, AssertionError) and isinstance(exc.args[0] if exc.args else None, tuple) else ""
+        print("FAIL", stage, type(exc).__name__, [entry.lineno for entry in traceback.extract_tb(exc.__traceback__)], about)
 
 
 main()

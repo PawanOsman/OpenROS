@@ -10,7 +10,10 @@ chains retain the original renderer to keep saved configurations readable.
 from collections import defaultdict
 from hashlib import sha256
 import ipaddress as ip
+import json
 import re
+
+import openros_routing_language as language
 
 SELECT = "routing/filter/select-rule"
 NUM = "routing/filter/num-set"
@@ -32,6 +35,9 @@ SPECS = {
 }
 SCHEMAS = {SESSION: ("", "!group !vrf !address !port !preference !state !mode !?selected !source-address "
                       "!refresh-interval !retry-interval !expire-interval !vrf-ipv4-prefixes !vrf-ipv6-prefixes")}
+# What a peer may send, by the name of a list of communities.
+TESTS = {f"input-{verb}-{kind}": path for verb in ("filter", "accept") for kind, path in (
+    ("communities", COMM), ("ext-communities", EXT), ("large-communities", LARGE))}
 HINTS = {
     SELECT: "Assign one do-where filter chain to each selection chain. Bind output-selection-policy and optionally output-filter to a BGP connection or template. Both must permit the FRR export candidate.",
     NUM: "Unsigned 32-bit numbers or inclusive ranges separated by commas. Match dst-len in NAME or bgp-as-path ^[[:NAME:]]$ in a filter rule.",
@@ -88,14 +94,24 @@ def _pattern(path, value):
     matched = value[1:-1].replace(".*", "[0-9]+")
     if path == EXT:
         matched = matched.replace("rt:", "RT:").replace("soo:", "SoO:")
-    return "(^| )" + matched + "($| )"
+    # "_" is an end or a separator to FRR. vtysh would take "| " for a pipe and leave the whole list out.
+    return "_" + matched + "_"
+
+
+def older_patterns(text):
+    """Rendered configuration as earlier releases saved it, with community patterns that vtysh did not take."""
+    return re.sub(r"(?m)^(bgp [a-z-]+-list expanded \S+ permit )_(.*)_$", r"\1(^| )\2($| )", text)
+
+
+class Inconsistent(ValueError):
+    """Two values that are right by themselves do not go together. A row can wait until one of them changes."""
 
 
 def canonical(path, row, target):
     if path == SELECT and row["type"] != "do-where":
         raise ValueError("Use type=do-where with a named filter chain")
     if path == RPKI and row["expire-interval"] <= max(row["refresh-interval"], row["retry-interval"]):
-        raise ValueError("Cache expiry must exceed both refresh and retry intervals")
+        raise Inconsistent("Cache expiry must exceed both refresh and retry intervals")
     if path == RPKI:
         if ":" in row["address"] and ip.ip_address(row["address"]).is_link_local:
             raise ValueError("Use a non-link-local RTR address")
@@ -108,11 +124,17 @@ def canonical(path, row, target):
     if path == NUM:
         row["range"] = ",".join(f"{lo}-{hi}" if pair else str(lo) for lo, hi, pair in _ranges(row["range"]))
     if path in COMMUNITIES:
-        if row["type"] == "regexp" and "communities" not in row:
-            _pattern(path, row.get("regexp"))
-            return
-        if row["type"] != "communities" or "communities" not in row or "regexp" in row:
+        text = row.get("regexp")
+        if text is not None and (not isinstance(text, str) or not text or len(text) > 96 or not text.isascii() or not text.isprintable()):
+            raise ValueError("Invalid community pattern")
+        if row["type"] not in ("communities", "regexp") or (row["type"] == "regexp") != ("regexp" in row):
             raise ValueError("Use communities with literal values or regexp with a constrained numeric pattern")
+        if row["type"] == "regexp" and "communities" not in row:
+            try:
+                _pattern(path, text)
+            except ValueError as error:
+                raise Inconsistent(str(error)) from None
+            return
         values = []
         for token in str(row["communities"]).split(","):
             token = token.strip()
@@ -134,6 +156,8 @@ def canonical(path, row, target):
         if not 1 <= len(values) <= 32 or len(set(values)) != len(values):
             raise ValueError("Specify 1 to 32 distinct communities")
         row["communities"] = ",".join(values)
+        if "regexp" in row:
+            raise Inconsistent("Choose communities or a pattern")
 
 
 def advanced(text, target):
@@ -232,6 +256,143 @@ def actions(text, target):
         raise ValueError("Separate input and output BGP attribute changes")
     predicate = "if (" + conditional[1] + ") { accept }" if conditional else "accept"
     return predicate, tuple(commands.values()), next(iter(directions), None), not terminal
+
+
+def plain(rule, prefix_rule, target):
+    """Whether a rule has one of the simple forms, which keep the rendering they always had."""
+    try:
+        predicate = actions(rule, target)[0]
+        if not advanced(predicate, target):
+            prefix_rule(predicate)
+    except ValueError:
+        return False
+    return True
+
+
+class Every:
+    """The chains that a single rule can name while it is checked."""
+    __contains__ = staticmethod(lambda name: True)
+    __getitem__ = staticmethod(lambda name: ())
+
+
+class Names:
+    """What the rules of a filter refer to. Without an owner everything is there, for the check of a single rule."""
+    def __init__(self, target, owner=None):
+        self.target, self.owner, self.made = target, owner, set()
+        self.chains = owner.texts if owner else Every()
+
+    def make(self, lead, parts, *lines):
+        """A list with a name that follows from its content."""
+        name = language.named(lead, *parts)
+        if self.owner and name not in self.made:
+            self.made.add(name)
+            for line in lines:
+                self.owner.plan.add("bgpd", (), line.replace("NAME", name, 1))
+        return name
+
+    def prefixes(self, version, lines):
+        word = "ip" if version == 4 else "ipv6"
+        return self.make("ORP", (version, *lines), *(f"{word} prefix-list NAME seq {place} permit {line}" for place, line in enumerate(lines, 1)))
+
+    def path(self, regex):
+        return self.make("ORA", (regex,), "bgp as-path access-list NAME permit " + regex)
+
+    def path_regex(self, pattern):
+        return language.path_regex(pattern, self.intervals, _as_tokens)
+
+    def networks(self, name):
+        if not language.NAME.fullmatch(name):
+            raise ValueError("dst is compared with a network or the name of an address list")
+        return self.owner.listed_networks.get(name, []) if self.owner else [ip.ip_network("0.0.0.0/0"), ip.ip_network("::/0")]
+
+    def carried(self, source, version):
+        """The networks of the routes from the kernel that BGP takes over from a source."""
+        rows = [row for path in ("routing/bgp/connection", "routing/bgp/vpn") for row in self.owner.plan.rows.get(path, ())] if self.owner else []
+        found = {net for row in rows for net in json.loads(row.get("carried", "{}")).get(source, ()) if (":" in net) == (version == 6)}
+        return sorted(found, key=lambda net: (ip.ip_network(net), net))
+
+    def there(self, path, name, what):
+        if self.owner and False not in self.owner.sets.get((path, name), ()):
+            raise ValueError(f"there is no active {what} {name}")
+
+    def intervals(self, name):
+        self.there(NUM, name, "number list")
+        return self.owner.intervals[name] if self.owner else [(1, 1)]
+
+    def validated(self):
+        if self.owner and not self.owner.rpki:
+            raise ValueError("Enable an RPKI cache before matching validation state")
+
+    def own_as(self):
+        if not self.owner:
+            return 1
+        found = {row["as"] for path in ("instance", "connection", "template") for row in self.owner.plan.rows.get("routing/bgp/" + path, [])
+                 if row.get("as") and not row["disabled"]}
+        if len(found) != 1:
+            raise ValueError("bgp-path-prepend needs one AS number for all BGP connections")
+        return found.pop()
+
+    def tokens(self, path, value):
+        record = {"type": "communities", "communities": value}
+        canonical(path, record, self.target)
+        return record["communities"].split(",")
+
+    def community(self, name, how, value):
+        path = next(path for path, (key, _, _) in COMMUNITIES.items() if key == name)
+        _, command, _ = COMMUNITIES[path]
+        compare, _, source = how.partition("-")
+        if compare not in ("any", "equal", "includes", "subset") or source not in ("", "list", "regexp") or not value:
+            raise ValueError(f"{name} is compared by any, equal, includes or subset")
+        if source == "regexp":
+            if compare not in ("any", "subset"):
+                raise ValueError(f"FRR has a pattern of {name} for any and for subset only")
+            regex = language.member_regex(value, path == EXT, compare == "subset")
+            return f"match {command} " + self.make("ORX", (path, regex), f"bgp {command}-list expanded NAME permit {regex}")
+        if source:
+            if not language.NAME.fullmatch(value):
+                raise ValueError("Expected the name of a community list")
+            self.there(path, value, "community list")
+        else:
+            value = ",".join(self.tokens(path, value))
+        ident = language.named("", path, how, value)[1:]
+        if not self.owner or (path, ident) in self.made:
+            return f"match {command} ORX_{ident}" + {"equal": " exact-match", "any": " any"}.get(compare, "")
+        self.made.add((path, ident))
+        return self.owner._community_match(path, value, how, ident)
+
+    def change(self, name, verb, value="", pattern=""):
+        """The commands that change the communities of a route. Each needs an entry of its own."""
+        path = next(path for path, (key, _, _) in COMMUNITIES.items() if key == name)
+        command = COMMUNITIES[path][1]
+        if verb == "filter":
+            raise ValueError(f"FRR cannot keep a part of {name}")
+        if verb == "unset" or (verb, value) == ("delete", "all"):
+            return [f"set {command} none"]
+        if verb == "delete":
+            word = {COMM: "comm-list", EXT: "extended-comm-list", LARGE: "large-comm-list"}[path]
+            if value == "regexp" or path == EXT and value in ("rt", "soo"):
+                regex = language.member_regex(pattern if value == "regexp" else value + ":.*", path == EXT)
+                made = self.make("ORX", (path, regex), f"bgp {command}-list expanded NAME permit {regex}")
+            elif value == "other":
+                raise ValueError(f"FRR cannot delete the other values of {name}")
+            else:
+                tokens = [*WELL_KNOWN] if path == COMM and value == "wk" else self.tokens(path, value)
+                made = self.make("ORX", (path, "delete", *tokens),
+                                 *(f"bgp {command}-list standard NAME permit {_community_text(path, token)}" for token in tokens))
+            return [f"set {word} {made} delete"]
+        if path != EXT and ":" not in value and language.NAME.fullmatch(value) and value.lower() not in ALIASES:
+            self.there(path, value, "community list")
+            tokens = self.owner.values[path, value] if self.owner else ["1:1"]
+            if not tokens:
+                raise ValueError("a list of patterns cannot be added to a route")
+        else:
+            tokens = self.tokens(path, value)
+        if path != EXT:
+            return [f"set {command} " + " ".join(tokens) + (" additive" if verb == "append" else "")]
+        # FRR adds to the extended communities a route has.
+        kinds = {kind: [token.split(":", 1)[1] for token in tokens if token.startswith(kind + ":")] for kind in ("rt", "soo")}
+        return (["set extcommunity none"] if verb == "set" else []) + [
+            f"set extcommunity {kind} " + " ".join(found) for kind, found in kinds.items() if found]
 
 
 def _rpki(plan):
@@ -373,6 +534,7 @@ class Chains:
         self.regex_count = 0
         self.combined = {}
         self.maps = set()
+        self.unmet = set()  # chains that a row names and that have no rule
         self.family = {}
         self.prefixes = defaultdict(list)
         self.rip_lists = set()
@@ -380,10 +542,19 @@ class Chains:
         self.changes = set()
         self.direction = {}
         rows = plan.rows
+        self.texts = defaultdict(list)
+        self.listed_networks = {}
+        for row in sorted(rows[key], key=lambda row: row["sequence"]):
+            if not row["disabled"]:
+                self.texts[row["chain"]].append(row["rule"])
+                for name, nets in json.loads(row.get("listed", "{}")).items():
+                    self.listed_networks[name] = [ip.ip_network(net) for net in nets]
+        self.general = {row["chain"] for row in rows[key] if not row["disabled"] and not plain(row["rule"], prefix_rule, target)}
+        self.names, self.compiled = Names(target, self), {}
         for path in SPECS:
             for row in rows.get(path, []):
                 plan.daemon[path, row[".id"]] = "bgpd"
-        rpki = _rpki(plan)
+        self.rpki = rpki = _rpki(plan)
         for path, (_, command, lead) in COMMUNITIES.items():
             for row in rows.get(path, []):
                 name = row["name"]
@@ -429,6 +600,13 @@ class Chains:
             name = row["chain"]
             plan.unique(key, "chain sequence", (name, row["sequence"]))
             self.filters[name].add(row["disabled"])
+            if name in self.general:
+                self.maps.add(name)
+                if not row["disabled"] and re.search(r"(?:^|[;{}]\s*)(?:set|append|delete|unset)\s", row["rule"].strip()):
+                    self.changes.add(name)
+                continue
+            if row["disabled"] and not plain(row["rule"], prefix_rule, target):
+                continue
             predicate, writes, direction, follow = actions(row["rule"], target)
             mutations[row[".id"]] = (predicate, writes, follow)
             if writes and not row["disabled"]:
@@ -465,8 +643,6 @@ class Chains:
                     self.maps.add(name)
         for row in rows.get(SELECT, []):
             self.require(row["do-where"], row["disabled"])
-            if self.family.get(row["do-where"]) == 6:
-                raise ValueError("Output selection requires IPv4 rules")
             if row["do-where"] in self.changes:
                 raise ValueError("Keep attribute changes in the output filter, outside the selection chain")
             plan.unique(SELECT, "selection chain", row["chain"])
@@ -475,9 +651,9 @@ class Chains:
             if row["disabled"]:
                 continue
             name, seq = row["chain"], row["sequence"]
-            if self.family.get(name) == 6:
-                if name in self.maps:
-                    raise ValueError("RIPng uses prefix-only chains")
+            if name in self.general:
+                continue
+            if self.family.get(name) == 6 and name not in self.maps:
                 plan.daemon[key, row[".id"]] = "ripngd"
                 continue
             if name not in self.maps:
@@ -494,6 +670,8 @@ class Chains:
                 elif path == NUM and operation.startswith("as"):
                     match = self._as_match(value, operation)
                 elif path == NUM:
+                    if self.family.get(name) == 6:
+                        raise ValueError("Match dst-len with a number set in IPv4 chains only")
                     match = "match ip address prefix-list ORN_" + value
                 elif path == RPKI:
                     match = "match rpki " + ("notfound" if value == "unknown" else value)
@@ -503,9 +681,9 @@ class Chains:
                 decision, body = prefix_rule(predicate).split(" ", 1)
                 match = ""
                 if body != "any":
-                    prefix = "ORP_" + row[".id"][1:]
-                    plan.add("bgpd", (), f"ip prefix-list {prefix} seq 1 permit {body}")
-                    match = "match ip address prefix-list " + prefix
+                    prefix, word = "ORP_" + row[".id"][1:], "ipv6" if ":" in body else "ip"
+                    plan.add("bgpd", (), f"{word} prefix-list {prefix} seq 1 permit {body}")
+                    match = f"match {word} address prefix-list " + prefix
             ctx = (f"route-map ORM_{name} {decision} {seq}",)
             plan.add("bgpd", ctx, match)
             for command in writes:
@@ -514,6 +692,21 @@ class Chains:
                 plan.add("bgpd", ctx, "on-match next")
         for name in sorted(continuing):
             plan.add("bgpd", (f"route-map ORM_{name} deny 65535",), "")
+
+    def map(self, chain, daemon="bgpd", version=None, source=None):
+        """The route map of a chain for one daemon, which is written when it is first asked for."""
+        name = "ORM_" + chain
+        if daemon != "bgpd" and not self.plan.legacy_external:
+            name = "ORS_" + "_".join(filter(None, (f"{daemon}{version}", source, chain)))
+        elif chain not in self.general:
+            return name
+        if name not in self.compiled:
+            program = language.Program(self.names, daemon, version, source)
+            for entry, lines in [*program.lines(chain)]:
+                for line in lines or [""]:
+                    self.plan.add("bgpd", (f"route-map {name} {entry}",), line)
+            self.compiled[name] = program.directions
+        return name
 
     def _as_match(self, name, operation):
         key = name, operation
@@ -566,7 +759,7 @@ class Chains:
             for index, chain in enumerate(pair):
                 ctx = (f"route-map {name} permit {10 + index * 20}",)
                 if chain in self.maps:
-                    self.plan.add("bgpd", ctx, "call ORM_" + chain)
+                    self.plan.add("bgpd", ctx, "call " + self.map(chain))
                 else:
                     self.plan.add("bgpd", ctx, "match ip address prefix-list OR_" + chain)
                 if index == 0:
@@ -575,56 +768,231 @@ class Chains:
         return self.combined[pair]
 
     def require(self, name, disabled):
+        """A chain without a rule that is on lets no route pass, as on the original. Its user runs all the same."""
         if not self.filters[name] or not disabled and False not in self.filters[name]:
-            raise ValueError("A referenced BGP filter chain is missing or empty")
+            self.unmet.add(name)
+            if not disabled:
+                self.general.add(name)
+                self.maps.add(name)
 
-    def resolve(self, row):
+    def resolve(self, row, families=("ip",)):
         result = dict(row)
         for direction in ("input-filter", "output-filter"):
             if direction in result:
                 self.require(result[direction], row["disabled"])
-                if self.family.get(result[direction]) == 6:
+                if self.family.get(result[direction]) == 6 and "ipv6" not in families:
                     raise ValueError("Use IPv4 filter chains on this BGP address family")
-                if self.direction.get(result[direction], direction) != direction:
+                wrong = self.direction.get(result[direction], direction) != direction
+                if result[direction] in self.general and not row["disabled"]:
+                    wrong = self.compiled[self.map(result[direction])].keys() - {direction}
+                if wrong:
                     raise ValueError("The filter changes attributes in the wrong direction")
                 if result[direction] in self.active:
                     raise ValueError("The active predicate is limited to output selection chains")
         if "output-selection-policy" in row:
-            selector = self.selectors.get(row["output-selection-policy"])
-            if not selector or selector["disabled"] and not row["disabled"]:
-                raise ValueError("Output selection policy is missing or disabled")
+            selector = self.selected(row["output-selection-policy"], row["disabled"])
+            if "ipv6" in families:
+                raise ValueError("Output selection applies to IPv4 sessions only")
+            if self.family.get(selector) == 6:
+                raise ValueError("Output selection requires IPv4 rules")
             if "output-filter" in row and not row["disabled"]:
-                result["output-filter"] = (self._intersection(selector["do-where"], row["output-filter"]),)
+                result["output-filter"] = (self._intersection(selector, row["output-filter"]),)
             else:
-                result["output-filter"] = selector["do-where"]
+                result["output-filter"] = selector
         return result
 
-    def attachment(self, name):
+    def selected(self, name, disabled):
+        """The chain that a selection rule picks routes with."""
+        selector = self.selectors.get(name)
+        if not selector or selector["disabled"] and not disabled:
+            raise ValueError("Output selection policy is missing or disabled")
+        return selector["do-where"]
+
+    def numbers(self, name):
+        """The ranges in a list of numbers."""
+        if False not in self.sets.get((NUM, name), ()):
+            raise ValueError("There is no active list of numbers " + name)
+        return self.intervals[name]
+
+    def outgoing(self, ident, selection, chain, version, daemon, source, tag=None):
+        """What a protocol announces of the routes of one source, or of its default route when there is none: those that
+        the selection picks and the chain accepts, with the tag. Nothing when all go out as they are."""
+        chains = [self.selected(selection, False)] if selection else []
+        maps = [self.route_map(name, False, version, daemon, source) for name in [*chains, chain] if name] if source else []
+        if not tag and len(maps) < 2:
+            return maps[0] if maps else ""
+        name = "_".join(filter(None, ("ORT", ident, source or "default")))
+        if len(maps) == 2:
+            first = (f"route-map {name} permit 10",)
+            self.plan.add("bgpd", first, "call " + maps[0])
+            self.plan.add("bgpd", first, "on-match goto 30")
+            self.plan.add("bgpd", (f"route-map {name} deny 20",), "")
+        for text in filter(None, ("call " + maps[-1] if maps else "", f"set tag {tag}" if tag else "")):
+            self.plan.add("bgpd", (f"route-map {name} permit 30",), text)
+        return name
+
+    def carried(self, found, version, through=lambda source: ""):
+        """A route map for the routes of the kernel. It lets the networks of each source pass, by the map through() names.
+
+        Its name tells what is in it. So a daemon gets another command, and looks at all routes again, when that changes."""
+        clauses = []
+        for source, nets in sorted(found.items()):
+            fit = [net for net in nets if (":" in net) == (version == 6)]
+            if fit:
+                clauses.append((self.kernel_list(fit, version), through(source)))
+        if not clauses:
+            return ""
+        name = f"ORK{version}_" + sha256(repr(clauses).encode()).hexdigest()[:12]
+        if name not in self.vpn_lists:
+            self.vpn_lists.add(name)
+            for place, (listed, called) in enumerate(clauses, 1):
+                ctx = (f"route-map {name} permit {place * 10}",)
+                self.plan.add("bgpd", ctx, f"match {'ipv6' if version == 6 else 'ip'} address prefix-list {listed}")
+                if called:
+                    self.plan.add("bgpd", ctx, "call " + called)
+        return name
+
+    def kernel_list(self, nets, version):
+        listed = "ORK_" + sha256(",".join(nets).encode()).hexdigest()[:12]
+        if (listed, version) not in self.vpn_lists:
+            self.vpn_lists.add((listed, version))
+            for seq, net in enumerate(nets, 1):
+                self.plan.add("bgpd", (), f"{'ipv6' if version == 6 else 'ip'} prefix-list {listed} seq {seq} permit {net}")
+        return listed
+
+    def incoming(self, ident, chain, version, protocol, tag):
+        """What goes from a protocol into the routing table: nothing that carries the tag, and the rest through the chain."""
+        found = self.route_map(chain, False, version, "zebra", protocol) if chain else ""
+        if not tag:
+            return found
+        name = "ORU_" + ident
+        self.plan.add("bgpd", (f"route-map {name} deny 10",), f"match tag {tag}")
+        self.plan.add("bgpd", (f"route-map {name} permit 20",), "call " + found if found else "")
+        return name
+
+    def attachment(self, name, family="ip"):
         if isinstance(name, tuple):
             return "route-map " + name[0]
-        return "route-map ORM_" + name if name in self.maps else "prefix-list OR_" + name
+        return "route-map " + self.map(name) if name in self.maps else "prefix-list " + self.listed(name, 6 if family == "ipv6" else 4)
+
+    def listed(self, name, version):
+        """The prefix list of a chain for one address family. A rule for the other family matches nothing in it."""
+        full = "OR_" + name
+        if (version == 6 or self.family.get(name) == 6) and (full, version) not in self.vpn_lists:
+            self.vpn_lists.add((full, version))
+            fit = [(sequence, text) for sequence, text in self.prefixes[name]
+                   if text.endswith(" any") or (":" in text) == (version == 6)]
+            for sequence, text in fit or [(1, "deny any")]:
+                self.plan.add("bgpd", (), f"{'ipv6' if version == 6 else 'ip'} prefix-list {full} seq {sequence} {text}")
+        return full
+
+    def outbound(self, ident, chain, asn, count, hidden, withheld, family, carried=()):
+        """The output policy of one peer: its filter, prepending, and what only other peers asked for held back."""
+        if not count and not hidden and not withheld:
+            return chain
+        version = 6 if family == "ipv6" else 4
+        name = f"ORB_{ident}" + ("_6" if version == 6 else "")
+        for place, source in enumerate(sorted(hidden), 1):
+            words = {"rip": "ripng", "ospf": "ospf6"}.get(source, source) if version == 6 else source
+            if source not in ("dhcp", "vpn"):
+                self.plan.add("bgpd", (f"route-map {name} deny {place}",), "match source-protocol " + words)
+            nets = [net for net in dict(carried).get(source, ()) if (":" in net) == (version == 6)]
+            if nets:
+                ctx = (f"route-map {name} deny {place + 20}",)
+                self.plan.add("bgpd", ctx, "match source-protocol kernel")
+                self.plan.add("bgpd", ctx, f"match {'ipv6' if version == 6 else 'ip'} address prefix-list {self.kernel_list(nets, version)}")
+        if withheld:
+            word = "ipv6" if version == 6 else "ip"
+            for place, net in enumerate(withheld, 1):
+                self.plan.add("bgpd", (), f"{word} prefix-list ORG_{ident} seq {place} permit {net}")
+            self.plan.add("bgpd", (f"route-map {name} deny 50",), f"match {word} address prefix-list ORG_{ident}")
+        ctx = (f"route-map {name} permit 100",)
+        if isinstance(chain, tuple):
+            self.plan.add("bgpd", ctx, "call " + chain[0])
+        elif chain in self.maps:
+            self.plan.add("bgpd", ctx, "call " + self.map(chain))
+        elif chain:
+            self.plan.add("bgpd", ctx, f"match {'ipv6' if version == 6 else 'ip'} address prefix-list " + self.listed(chain, version))
+        else:
+            self.plan.add("bgpd", ctx, "")
+        if count:
+            self.plan.add("bgpd", ctx, "set as-path prepend " + " ".join([str(asn)] * count))
+        return (name,)
+
+    def inbound(self, peer, chain, row, family):
+        """The input policy of one peer: what a list of communities or networks keeps out or lets in, and then its
+        filter. row: the settings of the peer with those of its templates."""
+        tests = [(key, path, row[key]) for key, path in TESTS.items() if key in row]
+        nets = [(key, peer.get(key.removeprefix("input-"), "")) for key in ("input-filter-nlri", "input-accept-nlri") if key in row]
+        if not tests and not nets:
+            return chain
+        version, ident = 6 if family == "ipv6" else 4, peer[".id"][1:]
+        name, place = f"ORD_{ident}" + ("_6" if version == 6 else ""), 10
+        word = "ipv6" if version == 6 else "ip"
+        for key, found in nets:
+            listed, kept = f"{'ORNF' if 'filter' in key else 'ORNA'}_{ident}", key.endswith("accept-nlri")
+            fit = [net for net in found.split(",") if net and (":" in net) == (version == 6)]
+            for seq, net in enumerate(fit, 1):
+                reach = "" if net.endswith("/128" if version == 6 else "/32") else " le " + ("128" if version == 6 else "32")
+                self.plan.add("bgpd", (), f"{word} prefix-list {listed} seq {seq} permit {net}{reach}")
+            if not fit:
+                self.plan.add("bgpd", (), f"{word} prefix-list {listed} seq 1 deny any")
+            ctx = (f"route-map {name} {'permit' if kept else 'deny'} {place}",)
+            self.plan.add("bgpd", ctx, f"match {word} address prefix-list {listed}")
+            if kept:
+                self.plan.add("bgpd", ctx, f"on-match goto {place + 10}")
+                self.plan.add("bgpd", (f"route-map {name} deny {place + 5}",), "")
+            place += 10
+        for key, path, value in tests:
+            statuses = self.sets.get((path, value))
+            if not statuses or False not in statuses:
+                raise ValueError("There is no active community list " + value)
+            _, command, lead = COMMUNITIES[path]
+            match = f"match {command} {lead}{value}"
+            if key.startswith("input-filter"):
+                self.plan.add("bgpd", (f"route-map {name} deny {place}",), match)
+            else:
+                ctx = (f"route-map {name} permit {place}",)
+                self.plan.add("bgpd", ctx, match)
+                self.plan.add("bgpd", ctx, f"on-match goto {place + 10}")
+                self.plan.add("bgpd", (f"route-map {name} deny {place + 5}",), "")
+            place += 10
+        ctx = (f"route-map {name} permit {place}",)
+        if chain in self.maps:
+            self.plan.add("bgpd", ctx, "call " + self.map(chain))
+        elif chain:
+            self.plan.add("bgpd", ctx, f"match {'ipv6' if version == 6 else 'ip'} address prefix-list " + self.listed(chain, version))
+        else:
+            self.plan.add("bgpd", ctx, "")
+        return (name,)
+
+    def route_map(self, chain, disabled, version, daemon="bgpd", source=None):
+        """A chain as a route map, whichever form its rules have. source: the protocol whose routes it gets."""
+        self.require(chain, disabled)
+        if self.family.get(chain, version) != version:
+            raise ValueError("Use a filter chain with prefixes of the same address family")
+        if chain in self.maps or chain in self.unmet:
+            return "" if disabled else self.map(chain, daemon, version, source)
+        name = ("ORV_" if version == 4 else "ORV6_") + chain
+        if name not in self.vpn_lists and not disabled:
+            self.vpn_lists.add(name)
+            self.plan.add("bgpd", (f"route-map {name} permit 10",),
+                          f"match {'ipv6' if version == 6 else 'ip'} address prefix-list " + self.listed(chain, version))
+        return name
 
     def vpn_map(self, chain):
         """VPN import and export accept a route-map even for prefix-only filters."""
-        if isinstance(chain, tuple):
-            return chain[0]
-        if chain in self.maps:
-            return "ORM_" + chain
-        name = "ORV_" + chain
-        if name not in self.vpn_lists:
-            self.plan.add("bgpd", (f"route-map {name} permit 10",), "match ip address prefix-list OR_" + chain)
-            self.vpn_lists.add(name)
-        return name
+        return chain[0] if isinstance(chain, tuple) else self.route_map(chain, False, 4)
 
     def rip_filter(self, chain, proto, disabled):
         family = 6 if proto == "ripng" else 4
         self.require(chain, disabled)
-        if chain in self.maps or self.family.get(chain, family) != family:
+        if chain in self.maps and chain not in self.unmet or self.family.get(chain, family) != family:
             raise ValueError("RIP requires a prefix-only filter matching the instance address family")
         name = f"ORR{family}_{chain}"
         if not disabled and name not in self.rip_lists:
             keyword = "ipv6" if family == 6 else "ip"
-            for sequence, text in self.prefixes[chain]:
+            for sequence, text in self.prefixes[chain] or [(1, "deny any")]:
                 self.plan.add(proto + "d", (), f"{keyword} prefix-list {name} seq {sequence} {text}")
             self.rip_lists.add(name)
         return name

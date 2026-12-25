@@ -12,6 +12,7 @@ import openros_network as net
 import openros_provider as provider
 import openros_qos as qos
 import openros_redundancy as bridge
+import openros_storage as storage
 import openros_switching as switching
 import openros_switch_asic as asic
 
@@ -29,15 +30,16 @@ SCHEMAS = {
     PORT: ("set reset", "!name !switch !switch-id !port-id !default-vlan-id ?learning ?flood ?multicast-flood ?hairpin ?isolated !state !configured"),
     ISOLATION: ("set reset", "!name !switch ?forwarding-override forward-to !configured"),
     PORT_ISO: ("set reset", "!name !switch ?forwarding-override forward-to !configured"),
-    ACL: (provider.EDIT, "*switch src-ports dst-ports src-mac-address dst-mac-address mac-protocol #lookup-vid "
+    ACL: (provider.EDIT+" move", "*switch src-ports dst-ports src-mac-address dst-mac-address mac-protocol #lookup-vid "
           "ip-src ip-dst ip6-src ip6-dst ip-protocol #src-port #dst-port *action ?disabled comment !bytes !packets " + asic.EXTRA),
-    RULE: (provider.EDIT, "*switch *ports src-mac-address dst-mac-address mac-protocol *action ?disabled comment !bytes !packets"),
+    RULE: (provider.EDIT+" move", "*switch *ports src-mac-address dst-mac-address mac-protocol #vlan-id #vlan-priority src-address dst-address "
+           "src-address6 dst-address6 protocol src-port dst-port #dscp *action ?disabled comment !bytes !packets"),
     HOST: ("add remove", "*switch *ports *mac-address #vlan-id comment !state !managed !active"),
     FDB: ("add remove", "*switch *port *mac-address #vlan-id comment !state !managed !active"),
     MDB: ("add remove", "*switch *port *address #vlan-id comment !state !managed !active"),
     VLAN: (provider.EDIT, "*+switch *+#vlan-id tagged untagged ?disabled comment !ports !dynamic !current-tagged !current-untagged"),
     POLICE: (provider.EDIT, "*port *#rate #burst !meter-unit ?disabled comment !packets !bytes"),
-    SHAPE: ("add set remove enable disable", "*+port *rate ?disabled !name !state !packets !bytes !dropped"),
+    SHAPE: ("add set remove enable disable", "*+port *rate ?disabled comment !name !state !packets !bytes !dropped"),
     STATS: ("", "!port !switch !rx-bytes !tx-bytes !rx-packets !tx-packets !rx-dropped !tx-dropped"),
 }
 HINTS = {
@@ -50,7 +52,8 @@ HINTS = {
         "(hw-rate in kbit/s and hw-burst in KiB). On supported devices use MAC masks, port ranges, "
         "ICMP type/code and goto with hw-goto pointing to a higher hw-chain. Install the target first. "
         "Hardware ACLs cover local traffic too. No software fallback.",
-    RULE:"Use drop or accept for comma-separated source ports on one managed bridge. Rules run after ACLs.",
+    RULE:"Use drop or accept for comma-separated source ports on one managed bridge. Rules run after ACLs. "
+         "A MAC address can have a mask, such as 02:00:00:00:00:00/FF:00:00:00:00:00, and a port can be a range.",
     POLICE:"Ingress rate and burst in KiB per second and KiB. Counters measure excess frames discarded by the bridge prerouting chain.",
     SHAPE:"Port egress rates use a shared queue tree root, for example 10M. This tab manages only switch shapers. Use the queue tree for child classes.",
     VLAN:"Shares the bridge VLAN database. Supply tagged and untagged port lists. Ingress PVID remains unchanged.",
@@ -60,6 +63,10 @@ DEFAULTS = {ACL:{"disabled":True}, RULE:{"disabled":True}, POLICE:{"disabled":Tr
 FLAGS = {"learning":"learning","flood":"flood","multicast-flood":"mcast_flood","hairpin":"hairpin","isolated":"isolated"}
 LINUX_DEFAULT = {"learning":True,"flood":True,"multicast-flood":True,"hairpin":False,"isolated":False}
 PORTS = (PORT,ISOLATION)
+CLEARS = {ACL,RULE}
+# RouterOS names the same matches differently in its two rule menus.
+MATCHES = {"src-address":"ip-src","dst-address":"ip-dst","src-address6":"ip6-src","dst-address6":"ip6-dst",
+           "protocol":"ip-protocol","vlan-id":"lookup-vid"}
 ALIASES = {HOST:bridge.HOST, FDB:bridge.HOST, MDB:bridge.MDB, VLAN:switching.VLANS, SWSET:switching.SETTINGS}
 MAP = {"switch":"bridge","vlan-id":"vid","port":"interface","address":"group"}
 
@@ -83,20 +90,37 @@ def _mac(value):
     return value
 
 
+def _mac_match(token, value):
+    address, _, mask = value.partition("/")
+    return f"{token} & {_mac(mask)} == {_mac(address)}" if mask else f"{token} {_mac(address)}"
+
+
+def _port_match(value):
+    first, _, last = str(value).partition("-")
+    low, high = net.number(first,1,65535), net.number(last or first,1,65535)
+    if low > high:
+        raise ValueError("A port range needs increasing endpoints")
+    return str(low) if low == high else f"{low}-{high}"
+
+
 def _expr(row):
+    row = {MATCHES.get(key,key):value for key,value in row.items()}
     result = ['meta ibrname "'+net.name(row["switch"])+'"']
     for field,token in (("ports","iifname"),("src-ports","iifname"),("dst-ports","oifname")):
         if row.get(field):
             result.append(token+" "+_names(row[field]))
     for key,token in (("src-mac-address","ether saddr"),("dst-mac-address","ether daddr")):
         if row.get(key):
-            result.append(token+" "+_mac(row[key]))
+            result.append(_mac_match(token,row[key]))
     family = row.get("mac-protocol","")
     if family not in ("","ip","ipv6","arp"):
         raise ValueError("Supported MAC protocols are ip, ipv6 and arp")
-    if "lookup-vid" in row:
-        result.append("vlan id "+str(net.number(row["lookup-vid"],1,4094)))
-        if family or any(row.get(k) for k in ("ip-src","ip-dst","ip6-src","ip6-dst","ip-protocol")):
+    if "lookup-vid" in row or "vlan-priority" in row:
+        if "lookup-vid" in row:
+            result.append("vlan id "+str(net.number(row["lookup-vid"],1,4094)))
+        if "vlan-priority" in row:
+            result.append("vlan pcp "+str(net.number(row["vlan-priority"],0,7)))
+        if family or "dscp" in row or any(row.get(k) for k in ("ip-src","ip-dst","ip6-src","ip6-dst","ip-protocol")):
             raise ValueError("Specify a separate untagged rule for network-layer matches")
     if family:
         result.append("ether type "+family)
@@ -111,14 +135,18 @@ def _expr(row):
         result.append(token+" "+str(prefix))
     proto = row.get("ip-protocol","")
     if proto:
-        if proto not in ("tcp","udp","icmp","ipv6-icmp") or family=="arp":
+        if not re.fullmatch("tcp|udp|icmp|ipv6-icmp|[0-9]{1,3}",proto) or proto.isdecimal() and int(proto) > 255 or family=="arp":
             raise ValueError("Unsupported IP protocol")
         result.append("meta l4proto "+proto)
     for k,match in (("src-port","sport"),("dst-port","dport")):
         if k in row:
             if proto not in ("tcp","udp"):
                 raise ValueError("Select TCP or UDP for a port match")
-            result.append(f"{proto} {match} {net.number(row[k],1,65535)}")
+            result.append(f"{proto} {match} {_port_match(row[k])}")
+    if "dscp" in row:
+        if family not in ("ip","ipv6"):
+            raise ValueError("Choose ip or ipv6 as the MAC protocol to match a DSCP value")
+        result.append(f"{'ip6' if family=='ipv6' else 'ip'} dscp {net.number(row['dscp'],0,63)}")
     if row["action"] not in ("accept","drop"):
         raise ValueError("Use accept or drop")
     return " ".join(result)
@@ -172,6 +200,19 @@ def check_detach(devices):
     mirror.check_detach(devices)
     if DB.path.exists() and any(_references(r) & set(devices) for group in DB.load().values() for r in group):
         raise ValueError("Remove dependent switch settings or rules before detaching ports")
+
+
+def unset(tables, previous, row):
+    """Forget what a change left empty. A number has no other way to say that it is not used."""
+    for key in [key for key, value in row.items() if value == ""]:
+        del row[key]
+
+
+def flush():
+    """Forget every learned address on the managed bridges. Static entries stay."""
+    for name, item in net.load()["links"].items():
+        if item["kind"] == "bridge":
+            net.command("ip","link","set","dev",name,"type","bridge","fdb_flush")
 
 
 def _bindings(tables):
@@ -254,18 +295,23 @@ def _set_port(row):
         net.command("bridge","link","set","dev",row["name"],*values)
 
 
+def port_id(bridge, name):
+    return "*" + hashlib.sha256((bridge+"/"+name).encode()).hexdigest()[:8].upper()
+
+
 def _live_ports():
     ports = net.load()["ports"]
     live = json.loads(net.command("bridge","-j","-d","link","show") or "[]")
+    pvid = {entry["ifname"]:vlan["vlan"] for entry in json.loads(net.command("bridge","-j","vlan","show") or "[]")
+            for vlan in entry["vlans"] if "PVID" in vlan.get("flags",[])}
     for current in live:
         name = current["ifname"]
         if name not in ports or ports[name] != current.get("master"):
             continue
-        code = hashlib.sha256((ports[name]+"/"+name).encode()).hexdigest()[:8].upper()
         dev = SYS/name
-        row = {".id":"*"+code,"name":name,"switch":ports[name],"state":current.get("state",""),
+        row = {".id":port_id(ports[name],name),"name":name,"switch":ports[name],"state":current.get("state",""),
                "switch-id":switching._value(name,"phys_switch_id"), "port-id":switching._value(name,"phys_port_name"),
-               "default-vlan-id":switching._value(name,"brport/pvid")}
+               "default-vlan-id":pvid.get(name,0)}
         for key,flag in FLAGS.items():
             field = {"mcast_flood":"multicast_flood","hairpin":"hairpin_mode","flood":"unicast_flood"}.get(flag,flag)
             raw = switching._value(name,"brport/"+field)
@@ -331,7 +377,9 @@ def read(path):
         rows = [_convert(path,r,True) for r in get(ALIASES[path])]
         if path==VLAN:
             for row in rows:
-                row["ports"] = ",".join(filter(None,(row.get("tagged",""),row.get("untagged",""))))
+                kind = "current-" if row.get("dynamic") else ""
+                names = ",".join((row.get(kind+"tagged",""),row.get(kind+"untagged",""))).split(",")
+                row["ports"] = ",".join(n for n in names if n and n!=row["switch"])
         return rows
     if path==BASE:
         from openros_files import _id
@@ -344,7 +392,7 @@ def read(path):
             ids = {switching._value(k,"phys_switch_id") for k in ports} - {""}
             result.append({".id":_id("switch",name),"name":name,"type":"Linux bridge","ports":",".join(ports),
                            "switch-id":",".join(sorted(ids)),"running":(SYS/name/"bridge").exists(),
-                           **{k:switching._value(name,"bridge/"+f)=="1" for k,f in
+                           **{k:switching._value(name,"bridge/"+f) in ("1","2") for k,f in
                               (("stp","stp_state"),("igmp-snooping","multicast_snooping"),("vlan-filtering","vlan_filtering"))}})
         return result
     if path==SHAPE:
@@ -375,6 +423,27 @@ def read(path):
     return saved
 
 
+def _move(path,attrs,apply):
+    """Place one rule before another. The first rule that matches a frame decides."""
+    with provider.locked(DB.name):
+        previous = DB.load()
+        tables = {**previous,path:previous[path].copy()}
+        rows = {r[".id"]:r for r in tables[path]}
+        row, target = rows.get(attrs.get(".id")), attrs.get("destination","end")
+        if not row or target != "end" and target not in rows:
+            raise ValueError("Select a rule and a destination or end")
+        if target != row[".id"]:
+            tables[path].remove(row)
+            tables[path].insert(len(tables[path]) if target=="end" else tables[path].index(rows[target]),row)
+        apply(tables,previous)
+        try:
+            storage._write(DB.path,(json.dumps({"schema":1,"tables":tables},sort_keys=True)+"\n").encode())
+        except OSError:
+            apply(previous,tables)
+            raise
+        return {".id":row[".id"]}
+
+
 def change(path,verb,attrs):
     if path in ALIASES:
         from openros_sections import _change
@@ -399,7 +468,9 @@ def change(path,verb,attrs):
         def apply(tables,previous):
             _bindings(tables)
             asic.apply(previous[ACL],tables[ACL],lambda: _compile(tables))
-        return DB.change(path,verb,attrs,apply=apply)
+        if verb=="move":
+            return _move(path,attrs,apply)
+        return DB.change(path,verb,attrs,apply=apply,linked=unset)
 
 
 def protect():

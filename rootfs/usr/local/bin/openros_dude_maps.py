@@ -32,8 +32,8 @@ def validate(tables):
     profiles = {r["name"]:r for r in tables[d.mibs.PROFILES]}
     for row in tables[d.LINKS]:
         name = row.get("snmp-profile")
-        if (name or row.get("snmp-type") or row.get("snmp-speed") or row.get("require-up")) and (
-                not name or profiles.get(name, {}).get("interface") != row["interface"]):
+        if (name or row.get("require-up") or "interface" in row) and (name or row.get("snmp-type") or row.get("snmp-speed") or row.get("require-up")) and (
+                not name or profiles.get(name, {}).get("interface") != row.get("interface")):
             raise ValueError("Select a matching interface SNMP profile to use SNMP link criteria")
         for field, limit in (("snmp-type", 65535), ("snmp-speed", 10**16)):
             if row.get(field) and (not re.fullmatch("[1-9][0-9]{0,16}", row[field]) or int(row[field]) > limit):
@@ -56,8 +56,12 @@ def validate(tables):
             raise ValueError("Use a 10–400 percent image scale")
         _timer(row, "label-refresh-interval", "30s")
     for row in tables[d.PASSIVE]:
-        if row.get("mode") not in (None, "", "passive","leases","combined") or row.get("agent") not in (None, "", "local"):
-            raise ValueError("Use the local neighbor cache, active DHCP leases or both")
+        if row.get("mode") not in (None, "", "passive","leases","combined","fast") or row.get("agent") not in (None, "", "local"):
+            raise ValueError("Use the local neighbor cache, active DHCP leases, both, or fast to scan by ping")
+        if row.get("mode") == "fast":
+            prefix = ip.ip_network(row["network"])
+            if prefix.version != 4 or prefix.prefixlen < 22:
+                raise ValueError("Scan an IPv4 network of up to 1022 addresses by ping")
         if row.get("device-name-preference") and row["device-name-preference"] not in LABELS:
             raise ValueError("Choose inventory, identity, address or mac")
         _timer(row, "scan-interval", "30s")
@@ -98,7 +102,7 @@ def styles(tables):
         yield {**row, "matched": matched, "profile-status": profile.get("status", ""),**rates}
 
 
-def _watchers():
+def _watchers(tables):
     # Netwatch scheduling is independent. Reading its cache starts no checks.
     import openros_observer as observer
     result = defaultdict(dict)
@@ -109,7 +113,17 @@ def _watchers():
             host = row["dns-server"] if row["type"] == "dns" else row["host"]
             result[str(ip.ip_address(host))][row["name"]] = row
     except (OSError, ValueError, KeyError):
-        return {}
+        result.clear()
+    # Services of a device go by the name of their probe.
+    addresses = {row["name"]: row["addresses"] for row in tables[d.DEVICE]}
+    if any(row["device"] == "local" for row in tables[d.monitor.SERVICES]):
+        addresses["local"] = extras.read(d.DEVICE)[0]["addresses"]
+    for row in d.monitor.services(tables, True):
+        for item in d._list(addresses.get(row["device"])):
+            if row["status"] != "disabled":
+                result[str(ip.ip_interface(item).ip)][row["probe"]] = {
+                    "status": {"unstable": "up"}.get(row["status"], row["status"]),
+                    "last-check": max(row.get("time-last-up", ""), row.get("time-last-down", ""))}
     return result
 
 
@@ -171,7 +185,7 @@ def policies(tables, devices, neighbors, watchers):
             r[".id"]: r for address in sorted(addresses) for r in by_address.get(address, ())
         }.values())
         if key == "local":
-            dev["interfaces"] = ",".join(sorted(e.name for e in Path("/sys/class/net").glob("*") if e.name != "lo"))[:1024]
+            dev["interfaces"] = ",".join(sorted(e.name for e in Path("/sys/class/net").glob("*") if e.name != "lo" and e.is_dir()))[:1024]
         else:
             dev["observations"] = len(observations)
             dev["observation-sources"] = ",".join(sorted({r["discovered-by"] for r in observations}))
@@ -194,6 +208,11 @@ def _sources(rule,neighbors,tables):
     mode = rule.get("mode") or "passive"
     if mode!="leases":
         yield from neighbors
+    if mode=="fast":
+        known = {row["address"] for row in neighbors}
+        for address in d.monitor.saved().get("scans", {}).get(rule["network"], ()):
+            if address not in known:
+                yield {"address":address,"interface":"","identity":"","mac-address":""}
     if mode in ("leases","combined"):
         for lease in d._lease_rows(tables):
             addr = lease.get("active-address") or lease.get("address")
@@ -311,7 +330,7 @@ def sample(tables, ram, stamp, limit, local_alarm):
         return
     neighbors = list(d._neighbors())
     devices = d._devices(tables, neighbors, "alarm" if local_alarm else "sampling", int(local_alarm))
-    watchers = _watchers()
+    watchers = _watchers(tables)
     types = {r["name"]:r for r in tables[d.TYPES]}
     state = {"discovery": _cache(tables, neighbors, previous.get("discovery", {}), now, stamp)}
     if any(r.get("graph-links") and not r["disabled"] for r in tables[d.PASSIVE]):
@@ -325,6 +344,7 @@ def sample(tables, ram, stamp, limit, local_alarm):
     for rule, _, (key, dev, services, _) in _associations(tables, state, devices, watchers, neighbors):
         name = rule["network-map"]
         selected[name][key] = _signal(dev, services, types, enabled[name])
+    alerts = {row["name"]: row for row in tables[EVENTS]}
     for name, config in enabled.items():
         key = _identity(config)
         old = previous.get(key, {})
@@ -355,13 +375,16 @@ def sample(tables, ram, stamp, limit, local_alarm):
                                         status="alarm" if alarm else "recovered", value=count, unit="observations",
                                         threshold=down, condition="consecutive", **{"data-source": f"map/{name}/{device}"})
                     ram["events"] = (ram["events"]+[event])[-limit:]
+                    if label in alerts:
+                        text = f"{device} on the Dude map {name} is {'down' if alarm else 'up again'}"
+                        event["condition"] = d.monitor.send(alerts[label], text, text, alerts)
         state[key] = {"items": tracked, "time": stamp, "at": now}
     ram["maps"] = state
 
 
 def projection(path, tables, devices, neighbors, watchers, ram, polling):
     maps = {r["name"]:r for r in tables[d.MAPS]}
-    styles_by_device = {s["interface"]:s for s in styles(tables) if s["matched"]}
+    link_styles = list(styles(tables))
     state = ram.get("maps", {}) if polling else {}
     types = {r["name"]:r for r in tables[d.TYPES]}
     bitmap, limited, chosen = {}, set(), {}
@@ -442,7 +465,7 @@ def projection(path, tables, devices, neighbors, watchers, ram, polling):
                 parent = Path(os.readlink(sysfs / "master")).name
             except OSError:
                 pass
-        style = styles_by_device.get(port, {})
+        style = d.link_style(link_styles, port) or {}
         counters = state.get("counters", {}).get(port, {}) if rule.get("graph-links") else {}
         rates = {k:counters[k] for k in ("speed", "rx-rate", "tx-rate") if k in counters}
         edge = name, key, "link", port

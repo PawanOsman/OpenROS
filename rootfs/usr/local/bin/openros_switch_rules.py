@@ -25,6 +25,7 @@ EG_TAG, IN, OUT, PAIR, MAC, PROTO = (BASE + "vlan/" + p for p in
     ("eg-vlan-tag", "in-vlan-tran", "eg-vlan-tran", "1-1-vlan-switching", "mac-based-vlan", "protocol-based-vlan"))
 TC = (IN, OUT, PAIR, MAC, PROTO)
 SINGLE = set()
+CLEARS = {GROUP, DSCP, COLORS, FDB, POLICE, *TC}
 STATS = " !packets !bytes !counter-status"
 RULE = "*+ports #order ?disabled ?hw-offload comment" + STATS + " !drops !in-hardware"
 TRANSLATE = (RULE + " action protocol #customer-vid #service-vid #new-customer-vid #new-service-vid "
@@ -816,7 +817,7 @@ def change(path, verb, attrs):
             values["prio-pfc"] = ",".join("on" if n in classes else "off" for n in range(8))
         return dcb.change(dcb.BASE, verb, values)
     with provider.locked("network"):
-        return DB.change(path, verb, attrs, apply=_apply)
+        return DB.change(path, verb, attrs, apply=_apply, linked=chip.unset)
 
 
 def boot():

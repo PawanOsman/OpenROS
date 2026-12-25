@@ -4,8 +4,12 @@
 """PIM-SM startup compiler, explicit IGMP/MLD joins and live FRR views."""
 import ipaddress as ip
 import json
+from pathlib import Path
 import re
 
+from openros_routing_filters import Inconsistent
+
+LINKS = Path("/sys/class/net")
 BASE = "routing/pimsm"
 INSTANCE = BASE + "/instance"
 TEMPLATE = BASE + "/interface-template"
@@ -15,7 +19,7 @@ RP = BASE + "/rp-candidate"
 GMP = "routing/gmp"
 SPECS = {
     INSTANCE: "*name afi switch-to-spt ssm-range vrf",
-    TEMPLATE: "*instance *interfaces source-addresses hello-period #hello-holdtime #priority join-prune-period ?igmp ?mld",
+    TEMPLATE: "*instance interfaces source-addresses hello-period #hello-holdtime #priority join-prune-period ?igmp ?mld",
     STATIC: "*instance *group *address comment",
     BSR: "*instance *address #priority !active-address !active-priority !elected",
     RP: "*instance *group *address #priority #interval holdtime !active-address !active-priority !next-advertisement-ms",
@@ -45,7 +49,7 @@ VIEWS = {
 }
 SCHEMAS = {path: ("", "!instance !afi !vrf " + fields) for path, (_, fields) in VIEWS.items()}
 HINTS = {
-    INSTANCE: "One IPv4 and one IPv6 instance per managed Linux VRF. Omit vrf for main. Switch to SPT immediately or never. Optional comma-separated SSM prefixes. Stop FRR before changing PIM.",
+    INSTANCE: "One IPv4 and one IPv6 instance per managed Linux VRF. Omit vrf for main. Switch to SPT immediately or never. Optional comma-separated SSM prefixes. A change reaches the running daemons at once. PIM and the IGMP proxy exclude each other.",
     TEMPLATE: "Comma-separated interfaces. Optional source-addresses are paired in order. Use igmp=yes on IPv4 or mld=yes on IPv6 receiver-facing links. Different join/prune periods require 5..600 seconds.",
     STATIC: "One IPv4 or IPv6 multicast prefix per row. All routers in the domain must agree on the RP.",
     BSR: "One BSR candidate per instance. Use a local address. Election status comes from pimd or pim6d.",
@@ -62,14 +66,6 @@ def _list(value, normalize, limit=16):
     if not 1 <= len(values) <= limit or len(values) != len(set(values)):
         raise ValueError(f"Provide 1 to {limit} distinct multicast entries")
     return ",".join(values)
-
-
-def interfaces(value):
-    def device(name):
-        if name.lower() in ("all", "default", "any") or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}", name):
-            raise ValueError("Specify one or more named Linux interfaces")
-        return name
-    return _list(value, device)
 
 
 def _prefix(value):
@@ -127,25 +123,43 @@ def canonical(path, row, address):
         if "ssm-range" in row:
             row["ssm-range"] = _list(row["ssm-range"], _prefix)
             if any((":" in net) != (row["afi"] == "ipv6") for net in row["ssm-range"].split(",")):
-                raise ValueError("SSM ranges must match the PIM address family")
+                raise Inconsistent("SSM ranges must match the PIM address family")
     if path in (STATIC, RP):
         row["group"] = _prefix(row["group"])
     if path == TEMPLATE:
         if "source-addresses" in row:
             row["source-addresses"] = _list(row["source-addresses"], lambda v: address(v, True))
-            if row["source-addresses"].count(",") != row["interfaces"].count(","):
-                raise ValueError("Specify one PIM source address per interface, in the same order")
+            if "interfaces" not in row or row["source-addresses"].count(",") != row["interfaces"].count(","):
+                raise Inconsistent("Specify one PIM source address per interface, in the same order")
         if "hello-holdtime" in row and row["hello-holdtime"] < row["hello-period"]:
-            raise ValueError("PIM hello holdtime cannot be shorter than the hello period")
+            raise Inconsistent("PIM hello holdtime cannot be shorter than the hello period")
     if path == GMP:
         row["group"] = _list(row["group"], _group)
         if row["exclude"] == bool(row.get("sources")):
-            raise ValueError("Use any-source exclude=yes or include up to 16 specific sources with exclude=no")
+            raise Inconsistent("Use any-source exclude=yes or include up to 16 specific sources with exclude=no")
         if row.get("sources"):
             row["sources"] = _list(row["sources"], lambda v: address(v, True))
         addresses = row["group"].split(",") + (row["sources"].split(",") if row.get("sources") else [])
         if len({ip.ip_address(v).version for v in addresses}) != 1:
             raise ValueError("Multicast groups and sources must use the same address family")
+
+
+def devices(row):
+    """The Linux interfaces of a row. The matcher fills them in for a row that names an interface list."""
+    found = row["matched"] if "matched" in row else row.get("interfaces", "")
+    return found.split(",") if found else []
+
+
+def home(names):
+    """The VRF of the first interface that is there. FRR needs its name, and nobody has to give it for a join."""
+    for name in names.split(","):
+        port = LINKS / name
+        for link in (port, port / "master"):
+            if "/" not in name and name and (link / "uevent").exists() and "DEVTYPE=vrf" in (link / "uevent").read_text().split():
+                return link.resolve().name
+        if name and port.exists():
+            break
+    return ""
 
 
 def domains(data):
@@ -171,7 +185,7 @@ def check_bindings(data, changed=None):
             if vrf != "default":
                 selected.add(vrf)
             if path != INSTANCE:
-                for dev in row["interfaces"].split(","):
+                for dev in devices(row):
                     if bindings.setdefault(dev, vrf) != vrf:
                         raise ValueError("A device must use the same multicast VRF for both address families")
     if not selected and not bindings:
@@ -199,6 +213,7 @@ def compile_service(plan):
     joins = 0
     for path in SPECS:
         for row in plan.rows.get(path, []):
+            named = path in (BSR, RP) and row["address"][0].isalpha() and ":" not in row["address"]
             if path == INSTANCE:
                 afi = row["afi"]
                 vrf = row.get("vrf", "default")
@@ -212,21 +227,27 @@ def compile_service(plan):
             v6 = afi == "ipv6"
             plan.daemon[path, row[".id"]] = "pim6d" if v6 else "pimd"
             for field in ("address", "group", "source-addresses"):
-                if field in row and any((":" in v) != v6 for v in row[field].split(",")):
+                if field in row and not (named and field == "address") and any(
+                        (":" in v.partition("%")[0]) != v6 for v in row[field].split(",")):
                     raise ValueError("PIM addresses and groups must match the selected instance")
             if row.get("igmp" if v6 else "mld"):
                 raise ValueError("Use IGMP for IPv4 and MLD for IPv6")
             if not row["disabled"]:
-                for dev in row.get("interfaces", "").split(","):
-                    if dev and interface_vrfs.setdefault(dev, vrf) != vrf:
+                for dev in devices(row):
+                    if interface_vrfs.setdefault(dev, vrf) != vrf:
                         raise ValueError("An interface cannot be shared by multiple multicast VRFs")
                 if path == GMP:
-                    joins += (1 + row["interfaces"].count(",")) * (1 + row["group"].count(",")) * (1 + row.get("sources", "").count(","))
+                    joins += len(devices(row)) * (1 + row["group"].count(",")) * (1 + row.get("sources", "").count(","))
                     if joins > 1024:
                         raise ValueError("At most 1024 active multicast memberships")
                 families.setdefault((afi, vrf), {p: [] for p in SPECS})[path].append(row)
     for (afi, vrf), active in sorted(families.items()):
         _family(plan, active, afi == "ipv6", vrf)
+
+
+def _origin(row):
+    """The address of a candidate, or the interface that has it."""
+    return ("interface " if row["address"][0].isalpha() and ":" not in row["address"] else "address ") + row["address"].partition("%")[0]
 
 
 def _family(plan, active, v6, vrf):
@@ -258,7 +279,7 @@ def _family(plan, active, v6, vrf):
         plan.unique(STATIC, "group in VRF", (vrf, row["group"]))
         plan.add(daemon, ctx, f"{prefix}rp {row['address']} {row['group']}")
     for row in active[BSR]:
-        plan.add(daemon, router, f"bsr candidate-bsr priority {row['priority']} source address {row['address']}")
+        plan.add(daemon, router, f"bsr candidate-bsr priority {row['priority']} source {_origin(row)}")
     advertised = None
     for row in active[RP]:
         plan.unique(RP, "group in VRF", (vrf, row["group"]))
@@ -266,13 +287,13 @@ def _family(plan, active, v6, vrf):
         if not advertised:
             advertised = current
             plan.add(daemon, router, f"bsr candidate-rp priority {row['priority']} "
-                     f"interval {row['interval']} source address {row['address']}")
+                     f"interval {row['interval']} source {_origin(row)}")
         if advertised != current:
             raise ValueError("RP candidate address, interval and priority must agree")
         plan.add(daemon, router, "bsr candidate-rp group " + row["group"])
     receivers = set()
     for row in active[TEMPLATE]:
-        for index, dev in enumerate(row["interfaces"].split(",")):
+        for index, dev in enumerate(devices(row)):
             plan.unique(TEMPLATE, "active interface", (v6, dev))
             ctx = ("interface " + dev,)
             plan.add(daemon, ctx, proto)
@@ -287,7 +308,7 @@ def _family(plan, active, v6, vrf):
                 plan.add(daemon, ctx, group_cmd)
                 receivers.add(dev)
     for row in active[GMP]:
-        for dev in row["interfaces"].split(","):
+        for dev in devices(row):
             ctx = ("interface " + dev,)
             if dev not in receivers:
                 plan.add(daemon, ctx, group_cmd)
@@ -300,9 +321,9 @@ def _family(plan, active, v6, vrf):
 
 
 def _query(family, vrf, command):
-    # The FRR BSR subtree takes its VRF after the full subcommand.
+    # The FRR commands about the BSR take its VRF after the full subcommand.
     if vrf != "default":
-        command = f"{command} vrf {vrf}" if command.startswith("bsr") else f"vrf {vrf} {command}"
+        command = f"{command} vrf {vrf}" if command.startswith(("bsr", "bsm")) else f"vrf {vrf} {command}"
     return f"show {family} pim {command}"
 
 
@@ -343,6 +364,18 @@ def _fragment(bsr, cache):
             or bsr.get("fragmentTag") is None or bsr["fragmentTag"] != cache.get("Fragment Tag")):
         return {}
     return cache
+
+
+def _candidates(text):
+    """The seconds left for each group and RP that the elected BSR has heard of."""
+    left, found = None, {}
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == ">" and left:
+            found[words[1], left[0]] = left[1]
+        elif len(words) == 5:
+            left = (words[0], int(words[4])) if words[4].isdecimal() else None
+    return found
 
 
 def _remaining(bsr, cache, group, addr, info):
@@ -386,8 +419,8 @@ def read(path, show, item, instance, afi="ipv4", vty=None, vrf="default"):
         rows.append(item(ident, {"instance": instance, "afi": afi, "vrf": vrf, **values}))
 
     if command == "bsr":
-        if data.get("bsr"):
-            bsm = _fragment(data, extra("bsr rp-info") or extra("bsrp-info"))
+        if data.get("bsr") not in (None, "", "*", "0.0.0.0", "::"):
+            bsm = _fragment(data, extra("bsm-database"))
             scope = {"scope6": "ff00::/8"} if afi == "ipv6" else {"scope4": "224.0.0.0/4"}
             append("global", {"address": data["bsr"], "priority": data.get("priority"),
                               **scope, "hash-mask-length": bsm.get("Hashmask Length"),
@@ -395,9 +428,15 @@ def read(path, show, item, instance, afi="ipv4", vty=None, vrf="default"):
                               "state": data.get("state"), "uptime": data.get("upTime"),
                               "last-bsm": data.get("lastBsmSeen"), "fragment-tag": data.get("fragmentTag")})
     elif command == "rp-info":
-        discovered = extra("bsr groups")
+        discovered = extra("bsrp-info")
         bsr = extra("bsr") if discovered else {}
-        bsm = _fragment(bsr, extra("bsr rp-info") or extra("bsrp-info")) if bsr else {}
+        bsm = _fragment(bsr, extra("bsm-database")) if bsr else {}
+        ages = {}
+        if vty and bsr.get("state") == "BSR_ELECTED":
+            try:
+                ages = _candidates(vty(daemon, _query(family, vrf, "bsr candidate-rp-database")))
+            except ValueError:
+                pass
         seen = set()
 
         def properties(group, addr):
@@ -407,6 +446,8 @@ def read(path, show, item, instance, afi="ipv4", vty=None, vrf="default"):
             advertised = group_data[addr]
             pending = group_data.get("Pending RP count")
             timeout = {} if pending else _remaining(bsr, bsm, group, addr, advertised)
+            if (group, addr) in ages:
+                timeout = {"rp-timeout": f"{ages[group, addr]}s", "timeout-source": "candidate advertisement"}
             return {"rp-priority": advertised.get("Rp Priority"), "rp-holdtime": advertised.get("Rp HoldTime"),
                     "rp-hash": advertised.get("Hash Val"), "pending": pending, **timeout}
 
@@ -427,7 +468,7 @@ def read(path, show, item, instance, afi="ipv4", vty=None, vrf="default"):
     elif command == "interface":
         details = extra("interface detail") if data else {}
         for dev, row in data.items():
-            if isinstance(row, dict) and "address" in row:
+            if isinstance(row, dict) and "address" in row and not re.fullmatch(r"pim6?reg\d*", dev):
                 detail = details.get(dev, {})
                 append(dev, {"interface": dev, "address": row["address"], "dr-address": row.get("pimDesignatedRouter"),
                              "dr": row.get("pimDesignatedRouterLocal", False), "state": row.get("state"),

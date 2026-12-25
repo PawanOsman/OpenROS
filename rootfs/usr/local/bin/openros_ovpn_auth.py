@@ -43,9 +43,11 @@ def authenticate(args):
             return False
     user, password = _read(path, 512).splitlines()
     user = user.decode("ascii")
-    if user != os.environ.get("common_name") or not 12 <= len(password) <= 120:
+    accounts = json.loads(_read(folder / "users.json", 131072))
+    # A client certificate has to be the one of this user. A server that asks for none leaves the password alone to decide.
+    if accounts["certificates"] and user != os.environ.get("common_name") or not 12 <= len(password) <= 120:
         return False
-    expected = json.loads(_read(folder / "users.json", 65536))[user]
+    expected = accounts["users"][user]
     salt = bytes.fromhex(expected.split("$")[0])
     return hmac.compare_digest(expected, verifier(password, salt))
 

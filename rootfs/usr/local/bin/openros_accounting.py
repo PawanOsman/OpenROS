@@ -22,6 +22,7 @@ import openros_provider as provider
 import openros_storage as storage
 import openros_subscriber as subscriber
 import openros_subscriber_limits as limits
+import openros_userman_counts as asked
 
 ADV = "user-manager/advanced"
 SESSION = "user-manager/session"
@@ -39,16 +40,21 @@ SCHEMAS = {
                "!rejected !invalid !disconnect-ack !disconnect-nak !coa-ack !coa-nak !last-source !last-event !last-cause"),
 }
 HINTS = {
-    ADV: "Use one three-letter currency for profile prices. Request an accounting update from the NAS every 60–86400 seconds or set zero for the NAS default. Inactivity closes only the local accounting record after this many seconds.",
+    ADV: "Use one three-letter currency for profile prices. Request an accounting update from the NAS every 60–86400 seconds or set zero for the NAS default. Inactivity closes only the local accounting record after this many seconds. "
+         "A login always needs a Message-Authenticator. Require it here to demand one for accounting as well. Without that the Request Authenticator, which is made with the shared secret, proves who sent a report.",
     PAY: "Add confirms an offline payment. Supply a unique receipt reference and the agreed price and currency. Additional subscriptions wait in order behind the current profile until it expires.",
     SESSION: "Verified NAS reports only. Rates are bits per second over the last interval. Close Session is local unless the router explicitly enables close-on-nas. Remote closure requires an authenticated acknowledgement.",
     INCOMING: "Authenticated IPv4 or IPv6 Disconnect-Request for an exact managed IPv4 HotSpot session. Configure a dedicated radius service=incoming peer. Optional timeout CoA may only shorten access. Bind to main or one Linux VRF.",
 }
-ADV_DEFAULT = {"currency": "USD", "offline-billing": False, "require-message-authenticator": True,
+# A forged answer to a login is what a Message-Authenticator prevents. A report carries a digest of itself and the
+# secret (RFC 2866) that _verify checks each time, and hostapd and most switches send nothing more. So the setting
+# is about reports only, and is for those whose routers all sign them.
+ADV_DEFAULT = {"currency": "USD", "offline-billing": False, "require-message-authenticator": False,
                "inactivity-timeout": 0, "interim-update": 0}
 IN_DEFAULT = {"accept": False, "allow-timeout-coa": False, "src-address": "", "port": 3799, "vrf": "main"}
 MAX_ROWS = 512
 SKEW = 300
+IP_PKTINFO = 8
 HEART = Path("/run/openros-radacct.json")
 STATS = Path("/run/openros-disconnect.json")
 COUNTS = {"requests": 0, "acknowledged": 0, "rejected": 0, "invalid": 0, "disconnect-ack": 0,
@@ -68,7 +74,7 @@ def _utc(epoch):
 def _peers(data, path):
     field = "radius" if path == INCOMING else "user-manager/router"
     return {r["address"]: r for r in data["tables"][field]
-            if not r["disabled"] and (path != INCOMING or r["service"] == "incoming")}
+            if not r["disabled"] and r.get("secret") and (path != INCOMING or r["service"] == "incoming")}
 
 
 def _receipt(row):
@@ -118,17 +124,16 @@ def validate(data):
             or type(inc["accept"]) is not bool or type(inc["port"]) is not int or not 1024 <= inc["port"] <= 65535
             or not isinstance(inc["src-address"], str)):
         raise ValueError("Use main or a named VRF, a local IPv4 address and a nonprivileged UDP port")
-    if inc["accept"] or inc["src-address"]:
+    # Without an address the listener is there on every IPv4 address. Only configured servers with a secret get an answer.
+    if inc["src-address"]:
         inc["src-address"] = unicast(inc["src-address"])
     incoming = _peers(data, INCOMING)
-    if inc["accept"] and not any((":" in addr) == (":" in inc["src-address"]) for addr in incoming):
-        raise ValueError("Configure a radius peer in the same address family with service=incoming")
     shared = [r["secret"] for r in data["tables"]["user-manager/router"] + data["tables"]["radius"]
-              if r.get("service") != "incoming"]
+              if r.get("secret") and r.get("service") != "incoming"]
     keys = [r["secret"] for r in incoming.values()]
     if len(keys) != len(set(keys)) or set(keys).intersection(shared):
         raise ValueError("Each incoming disconnect peer requires a dedicated shared secret")
-    if inc["accept"] and cfg.get("enabled") and cfg["src-address"] == inc["src-address"] and (
+    if inc["accept"] and cfg.get("enabled") and (cfg["src-address"] == inc["src-address"] or "" in (cfg["src-address"], inc["src-address"])) and (
             cfg["authentication-port"] == inc["port"] or cfg["accounting-enabled"] and cfg["accounting-port"] == inc["port"]):
         raise ValueError("Assign distinct ports for RADIUS services")
     if "ledger-key" in data or cfg.get("accounting-enabled"):
@@ -321,9 +326,10 @@ def reset_router(data, peer):
         return
     rows = _rows(data)
     key = peer[".id"] + "/" + peer["name"]
-    if key in rows.totals:
-        for field in ("packets", *ROUTER_COUNTERS):
-            rows.totals[key][field] = 0
+    held = rows.totals.setdefault(key, {})
+    held.update(dict.fromkeys(("packets", *ROUTER_COUNTERS), 0))
+    # The server goes on counting, so what it has now is taken off.
+    held.update({field: -number for field, number in asked.live(peer.get("address", "")).items()})
     for row in rows:
         if row["_peer"] == peer[".id"] and row["router"] == peer["name"]:
             row["_packets"] = 0
@@ -402,7 +408,7 @@ def enrich(data, records, routers):
     rows = _rows(data)
     _expire(data, rows, int(time.time()))
     tables = data["tables"]
-    constraints = limits.Policies(tables)
+    constraints = limits.policies(data)
     profiles = {a["user"]: a["profile"] for a in tables[subscriber.ASSIGN]
                 if subscriber.public(a, tables)["state"] == "active"}
     sessions = {}
@@ -417,6 +423,9 @@ def enrich(data, records, routers):
             record.setdefault("coa-port", 3799)
             record.setdefault("close-on-nas", False)
             record.update({field: saved.get(field, 0) for field in ROUTER_COUNTERS})
+            record.update({field: saved.get(field, 0) + number for field, number in asked.live(record.get("address", "")).items()})
+            # The User Manager ends sessions and changes none of them.
+            record.update({"coa-ack": 0, "coa-nak": 0})
             record["accounting-requests"] = saved.get("packets", 0) + sum(r.get("_packets", 0) for r in matches)
             record["last-accounting-packet"] = _utc(max([saved.get("last", 0)] + [r["last-accounting-packet"] for r in matches]))
         else:
@@ -427,7 +436,7 @@ def enrich(data, records, routers):
             for field in ("uptime", "upload", "download"):
                 record["total-" + field] = saved.get(field, 0) + sum(r[field] for r in matches)
             record["actual-profile"] = profiles.get(record["name"], "")
-            record["attributes-details"] = ",".join(f"{k}={v}" for k, v in subscriber.effective_replies(record, tables).items())
+            record["attributes-details"] = ",".join(f"{k}:{v}" for k, v in subscriber.effective_replies(record, tables).items())
 
 
 def _read(data, path):
@@ -492,8 +501,8 @@ def _close_on_nas(data, rows, session):
     if not peer or not peer.get("close-on-nas"):
         return "local-admin"
     endpoint = _targets(data).get(SESSION)
-    if peer["disabled"] or not endpoint or not session.get("_signed") or status(data, SESSION) != "listening":
-        raise ValueError("Remote closure requires an enabled router, signed Start and active accounting")
+    if peer["disabled"] or not endpoint or status(data, SESSION) != "listening":
+        raise ValueError("Remote closure requires an enabled router and active accounting")
     # The target and all selectors come only from the configured NAS and
     # authenticated ledger. A management client supplies a local row ID.
     secret = peer["secret"].encode("ascii")
@@ -646,9 +655,8 @@ def _ip(attrs, kind):
     return str(ipaddress.IPv4Address(attrs.get(kind, b"")))
 
 
-def _octets(attrs, low, high, start):
-    lo = _number(attrs, low, 0 if start else None)
-    return lo + (_number(attrs, high, 0) << 32)
+def _octets(attrs, low, high, known):
+    return _number(attrs, low) + (_number(attrs, high, 0) << 32) if low in attrs else known
 
 
 def _new_id(rows):
@@ -659,9 +667,20 @@ def _new_id(rows):
             return ident
 
 
+def _bind_caller(data, record, caller):
+    """From its first session on the user signs in from this device only."""
+    import openros_access as access
+    import openros_radius as radius
+    previous = copy.deepcopy(data)
+    record["caller-id"] = caller
+    access.validate_settings(data)
+    radius.commit(data, previous, access._server_files(data["tables"]))
+
+
 def _account(data, peer, attrs, now):
     kind, event = _number(attrs, 40), _number(attrs, 55)
-    if kind not in (1, 2, 3, 7, 8) or _ip(attrs, 4) != peer["address"]:
+    # A client names itself by its address or by a name. Who it is was checked before, by its source and its secret.
+    if kind not in (1, 2, 3, 7, 8) or not {4, 32} & attrs.keys() or 4 in attrs and _ip(attrs, 4) != peer["address"]:
         raise ValueError("Unsupported accounting event or NAS mismatch")
     rows = _rows(data)
     _expire(data, rows, now)
@@ -672,11 +691,15 @@ def _account(data, peer, attrs, now):
     if kind in (7, 8):
         if event == stamp and kind == status:
             return
+        # A port or a network that starts names itself. The other sessions of that router go on.
+        part = _text(attrs, 30, True)
         for row in rows:
             if (row["_peer"] == peer[".id"] and row["nas-ip-address"] == peer["address"] and not row["ended"]
+                    and part in ("", row["called-station-id"])
                     and (row["_event"] < event or row["_event"] == event and kind == 8)):
                 _finish(row, event, "NAS restart" if kind == 7 else "NAS shutdown")
-        rows.epochs[key] = [event, kind]
+        if not part:
+            rows.epochs[key] = [event, kind]
         counters = rows.totals.setdefault(key, {})
         counters["packets"] = counters.get("packets", 0) + 1
         counters["last"] = max(counters.get("last", 0), now)
@@ -698,8 +721,8 @@ def _account(data, peer, attrs, now):
     binding = ""
     if data.get("server", {}).get("require-class"):
         classes = [v for v in attrs.get("_classes", [attrs.get(25, b"")]) if v.startswith(b"OR1-")]
-        if 80 not in attrs or len(classes) != 1:
-            raise ValueError("Expected one subscriber Class in signed accounting")
+        if len(classes) != 1:
+            raise ValueError("Expected one subscriber Class in accounting")
         # Store the digest only. A later plan update cannot prevent an
         # existing session from reporting its final authenticated counters.
         binding = hashlib.sha256(classes[0]).hexdigest()
@@ -708,8 +731,9 @@ def _account(data, peer, attrs, now):
         if not expected or not hmac.compare_digest(expected, binding):
             raise ValueError("Accounting Class does not match the subscriber or assignment")
         confirmed = True
-    uploaded = _octets(attrs, 42, 52, start)
-    downloaded = _octets(attrs, 43, 53, start)
+    # A switch that counts no bytes leaves them out. What it told before stays.
+    uploaded = _octets(attrs, 42, 52, row["upload"] if row and not start else 0)
+    downloaded = _octets(attrs, 43, 53, row["download"] if row and not start else 0)
     seconds = _number(attrs, 46, 0 if start else None)
     address = _ip(attrs, 8) if 8 in attrs else ""
     if address and record.get("address") and address != record["address"]:
@@ -731,8 +755,10 @@ def _account(data, peer, attrs, now):
             raise ValueError("Disabled subscriber")
         if data.get("server", {}).get("use-profiles") and not subscriber.selected(data["tables"], user):
             raise ValueError("A profile is required for a new subscriber session")
-        if record.get("caller-id") and record["caller-id"] != meta["calling-station-id"]:
+        if record.get("caller-id", "bind") != "bind" and record["caller-id"] != meta["calling-station-id"]:
             raise ValueError("Unexpected subscriber calling station")
+        if record.get("caller-id") == "bind" and meta["calling-station-id"]:
+            _bind_caller(data, record, meta["calling-station-id"])
         if len(rows) >= MAX_ROWS:
             expired = next((r for r in rows if r["ended"] and now - max(r["ended"], r["last-accounting-packet"]) > 2 * SKEW), None)
             if not expired:
@@ -741,7 +767,7 @@ def _account(data, peer, attrs, now):
         row = {".id": _new_id(rows), "_user": record[".id"], "_peer": peer[".id"], "user": user,
                "class-confirmed": confirmed, "_class": binding,
                "acct-session-id": sid, "nas-ip-address": peer["address"], "router": peer["name"],
-               "started": event, "ended": 0, "terminate-cause": "", "status": "active", "_signed": 80 in attrs, **meta}
+               "started": event, "ended": 0, "terminate-cause": "", "status": "active", **meta}
         rows.append(row)
     else:
         if not row or event < row["_event"] or seconds < row["uptime"] or event + SKEW < row["started"] + seconds:
@@ -756,7 +782,7 @@ def _account(data, peer, attrs, now):
         if (event, kind, uploaded, downloaded, seconds) == (
                 row["_event"], row["_kind"], row["upload"], row["download"], row["uptime"]):
             return
-        if row["ended"] and not (kind == 2 and 80 in attrs and row.get("_kind") != 2
+        if row["ended"] and not (kind == 2 and row.get("_kind") != 2
                                  and row["terminate-cause"] == "NAS disconnect acknowledged"
                                  and abs(event - row["ended"]) <= SKEW):
             raise ValueError("Closed accounting record")
@@ -772,6 +798,12 @@ def _account(data, peer, attrs, now):
     _save(data, rows)
 
 
+def _addresses():
+    from openros_network import command
+    return {socket.inet_aton(address["local"]) for link in json.loads(command("ip", "-j", "-4", "address", "show"))
+            for address in link.get("addr_info", ())}
+
+
 def _disconnect(attrs, target, coa=False):
     """Revoke or shorten exactly one local session while holding its policy lock."""
     import openros_hotspot as hotspot
@@ -780,12 +812,12 @@ def _disconnect(attrs, target, coa=False):
         return 401
     if not {1, nas, 8, 44} <= attrs.keys() or coa and 27 not in attrs:
         return 402
-    if attrs[nas] != ipaddress.ip_address(target).packed:
+    if target and attrs[nas] != ipaddress.ip_address(target).packed or not target and attrs[nas] not in _addresses():
         return 403
     key = (_text(attrs, 1), _ip(attrs, 8), _text(attrs, 44))
     with provider.locked("hotspot"):
         rows = hotspot._sessions()
-        matches = [r for r in rows if (r["user"], r["address"], r[".id"]) == key
+        matches = [r for r in rows if (r["user"], r["to"], r[".id"]) == key
                    and (31 not in attrs or _text(attrs, 31).lower() == r["mac-address"].lower())
                    and (32 not in attrs or _text(attrs, 32) == r["server"])]
         if len(matches) != 1:
@@ -810,6 +842,7 @@ def _process(path, endpoint, peer, raw, cache, accounting_cache):
     if not raw or raw[0] not in ((4,) if path == SESSION else (40, 43)):
         raise ValueError("Unsupported RADIUS code")
     secret = peer["secret"].encode("ascii")
+    # A report that lacks what the administrator demands is counted below, once it is known who sent it.
     attrs = _verify(raw, secret, path == INCOMING)
     now = int(time.time())
     event = _number(attrs, 55)
@@ -820,8 +853,6 @@ def _process(path, endpoint, peer, raw, cache, accounting_cache):
         if (_targets(data).get(path) != endpoint or _peers(data, path).get(peer["address"]) != peer):
             raise ValueError("Source or endpoint changed")
         if path == SESSION:
-            if data.get("advanced", ADV_DEFAULT)["require-message-authenticator"] and 80 not in attrs:
-                raise ValueError("Missing Message-Authenticator")
             key = (endpoint, peer[".id"], hashlib.sha256(raw).digest())
             if key in accounting_cache:
                 expiry, response = accounting_cache[key]
@@ -831,6 +862,8 @@ def _process(path, endpoint, peer, raw, cache, accounting_cache):
                     _save(data, rows)
                     return response
             try:
+                if data.get("advanced", ADV_DEFAULT)["require-message-authenticator"] and 80 not in attrs:
+                    raise ValueError("Missing Message-Authenticator")
                 _account(data, peer, attrs, now)
             except ValueError:
                 # Count only rejected events from a verified NAS. Never
@@ -840,7 +873,8 @@ def _process(path, endpoint, peer, raw, cache, accounting_cache):
                 _save(data, rows)
                 raise
             limits.publish(data, _rows(data))
-            response = _reply(raw, secret, 5, 80 in attrs)
+            # Clients do not agree on how to sign an answer to accounting. All of them check the authenticator.
+            response = _reply(raw, secret, 5, False)
             if len(accounting_cache) >= 256:
                 del accounting_cache[next(iter(accounting_cache))]
             accounting_cache[key] = (now + 20, response)
@@ -873,10 +907,12 @@ def _bind(sock, endpoint):
         if len(dev) != 1 or dev[0].get("linkinfo", {}).get("info_kind") != "vrf":
             raise ValueError("The incoming RADIUS device must be a VRF")
         links = json.loads(command("ip", "-j", "-6" if ":" in endpoint[0] else "-4", "address", "show"))
-        if not any(endpoint[0] == a["local"] for link in links if link.get("master") == vrf or link["ifname"] == vrf
-                   for a in link.get("addr_info", ())):
+        if endpoint[0] and not any(endpoint[0] == a["local"] for link in links if link.get("master") == vrf or link["ifname"] == vrf
+                                   for a in link.get("addr_info", ())):
             raise ValueError("The selected address does not belong to the incoming VRF")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, vrf.encode("ascii") + b"\0")
+    if not endpoint[0]:
+        sock.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
     sock.bind(endpoint[:2])
 
 
@@ -938,7 +974,7 @@ def serve():
                         HEART.touch(mode=0o600)
                     if SESSION in listeners and time.monotonic() >= publication:
                         data = access._load()
-                        constraints = limits.Policies(data["tables"])
+                        constraints = limits.policies(data)
                         if constraints.required(data["tables"]):
                             rows = _rows(data)
                             _expire(data, rows, int(time.time()))
@@ -957,7 +993,10 @@ def serve():
             ready, _, _ = select.select(list(sockets), [], [], max(0, refresh - time.monotonic()))
             for sock in ready:
                 path, endpoint = sockets[sock]
-                raw, source = sock.recvfrom(4097)
+                raw, notes, _, source = sock.recvmsg(4097, 256)
+                # An answer leaves from the address that was asked.
+                notes = [(level, kind, struct.pack("I4s4s", 0, value[4:8], bytes(4))) for level, kind, value in notes
+                         if (level, kind) == (socket.IPPROTO_IP, IP_PKTINFO)]
                 if path == INCOMING and endpoint[2] != "main" and (
                         sock.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b"\0") != endpoint[2].encode()):
                     raise ValueError("Incoming RADIUS binding changed")
@@ -972,7 +1011,7 @@ def serve():
                     if path == INCOMING:
                         _count("invalid")
                     continue
-                sock.sendto(response, source)
+                sock.sendmsg([response], notes, 0, source)
                 if path == INCOMING:
                     _count("acknowledged" if response[0] in (41, 44) else "rejected", response, peer)
         except (ValueError, KeyError, OSError):

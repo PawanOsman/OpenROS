@@ -27,20 +27,22 @@ RUN = Path("/run/openros-smb")
 OWNER = RUN / "owner"
 LAN = [ipaddress.IPv4Network(v) for v in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 SCHEMAS = {
-    SERVER: ("set", "?enable domain interfaces allowed-address comment !status !running !active-shares !active-users !listen-address"),
-    SHARE: (provider.EDIT, "*name *directory *valid-users invalid-users ?read-only ?disabled !require-encryption comment "
-                           "!effective-users !writable-users !status !old-directory !space-free"),
-    USER: (provider.EDIT, "*name *password ?read-only ?disabled !password-set comment !shares !writable-shares !status"),
+    SERVER: ("set", "?enable ?automatic domain interfaces allowed-address comment !status !running !active-shares !active-users !listen-address"),
+    SHARE: (provider.EDIT, "*name *directory valid-users invalid-users ?read-only ?disabled ?require-encryption comment "
+                           "!?default !effective-users !writable-users !status !old-directory !space-free"),
+    USER: (provider.EDIT, "*name password ?read-only ?disabled !password-set comment !?default !shares !writable-shares !status"),
 }
 SINGLE = {SERVER}
 SECRET_FIELDS = {USER: {"password"}}
 HINTS = {
-    SERVER: "SMB3 only. Enter up to eight LAN interfaces and matching private IPv4 prefixes in the same order, separated by commas. Changes restart the service and disconnect existing sessions.",
-    SHARE: "Single directory name under /rw/shares. Grant Unix access separately. Invalid users override valid users. "
-           "Write access requires both user and share permission. Encryption is mandatory.",
-    USER: "Use an existing non-administrator Unix login and a separate SMB password. Accounts start disabled and read only.",
+    SERVER: "SMB3 only. Enter up to eight LAN interfaces and matching private IPv4 prefixes in the same order, separated by commas, "
+            "or all. Automatic runs the service while an enabled share has an account that can use it. Changes restart the service "
+            "and disconnect existing sessions.",
+    SHARE: "Single directory name under /rw/shares. Grant Unix access separately. Without valid users every SMB account may use the "
+           "share. Invalid users override valid users. Write access requires both user and share permission.",
+    USER: "Use an existing non-administrator Unix login and a separate SMB password. An account without a password cannot sign in.",
 }
-DEFAULTS = {SERVER: {"enable": False, "domain": "WORKGROUP", "interfaces": "", "allowed-address": ""},
+DEFAULTS = {SERVER: {"enable": False, "domain": "MSHOME", "interfaces": "", "allowed-address": ""},
             SHARE: {"disabled": True, "read-only": True}, USER: {"disabled": True, "read-only": True}}
 
 
@@ -51,13 +53,29 @@ def _names(r, field="valid-users"):
     return names
 
 
-def _permitted(row):
+def _permitted(row, users):
     blocked = set(_names(row, "invalid-users"))
-    return [name for name in _names(row) if name not in blocked]
+    return [name for name in _names(row) or users if name not in blocked]
+
+
+def _able(name, users):
+    return not users[name]["disabled"] and bool(users[name].get("password"))
+
+
+def _published(tables):
+    """The enabled shares that at least one account can use."""
+    users = {row["name"]: row for row in tables[USER]}
+    return [row for row in tables[SHARE] if not row["disabled"] and any(_able(name, users) for name in _permitted(row, users))]
+
+
+def _ready(tables):
+    """Whether the server has to run. One that was asked for waits for its first share."""
+    config = tables[SERVER][0]
+    return bool((config["enable"] or config.get("automatic")) and config["interfaces"] and _published(tables))
 
 
 def _writers(row, users):
-    return [name for name in _permitted(row) if not row["read-only"] and not users[name]["read-only"]]
+    return [name for name in _permitted(row, users) if not row["read-only"] and not users[name]["read-only"]]
 
 
 def _description(value):
@@ -73,7 +91,9 @@ def _validate(tables):
     prefixes = config["allowed-address"].split(",") if config["allowed-address"] else []
     if len(set(nics))!=len(nics) or max(len(nics),len(prefixes))>8:
         raise ValueError("Choose up to eight distinct LAN interfaces")
-    if config["enable"] and (not nics or len(nics)!=len(prefixes)):
+    if nics == ["all"] and not prefixes:
+        nics = []
+    elif len(nics) != len(prefixes) and (config["enable"] or config.get("automatic")):
         raise ValueError("Specify one allowed prefix per interface")
     if any(net.name(dev) in ("lo","all","default") or ":" in dev for dev in nics):
         raise ValueError("Select LAN interfaces")
@@ -91,7 +111,8 @@ def _validate(tables):
     for name, r in users.items():
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", name) or name in ("root", "admin", "nobody"):
             raise ValueError("Select a non-administrator local login")
-        if not 12 <= len(r["password"].encode()) <= 128 or any(c in r["password"] for c in "\r\n\0"):
+        secret = r.get("password", "")
+        if secret and not 12 <= len(secret.encode()) <= 128 or any(c in secret for c in "\r\n\0"):
             raise ValueError("Use 12–128 bytes for the SMB password")
     unique, folders = set(), set()
     for r in tables[SHARE]:
@@ -106,35 +127,47 @@ def _validate(tables):
             raise ValueError("Select existing SMB users in both permission lists")
         if r.get("old-directory"):
             provider.label(r["old-directory"])
-        if not r["disabled"] and not _permitted(r):
-            raise ValueError("Enable all permitted SMB accounts before enabling their shares")
-    if config["enable"] and not any(not r["disabled"] for r in tables[SHARE]):
-        raise ValueError("Enable at least one share first")
 
 
 INTERNAL = {**SCHEMAS, SHARE: (provider.EDIT, SCHEMAS[SHARE][1].replace("!old-directory", "old-directory"))}
-DB = provider.Database("shares", INTERNAL, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS)
+# Without a comment Samba tells clients its own version.
+DB = provider.Database("shares", INTERNAL, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS,
+                       initial={SERVER: [{"comment": "OpenROS", "automatic": True}],
+                                # A folder nobody made and an account without a password: names to start from.
+                                SHARE: [{"name": "pub", "directory": "pub", "read-only": False}], USER: [{"name": "guest", "disabled": False}]})
+# The entries of a new router have the first number, any other one a random number of eight digits.
+FACTORY = "*1"
 validate_settings = DB.validate_settings
 
 
 def _folder(name):
     if not storage.status()["persistent"]:
         raise ValueError("SMB requires a persistent data disk")
+    target = ROOT / provider.label(name)
+    if not target.is_dir():
+        raise ValueError(f"There is no folder {target}. Create it on the data disk first")
     info = ROOT.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise ValueError("The shares parent must be a root-owned directory without group or public write access")
-    target = ROOT / provider.label(name)
     child = target.lstat()
     if not stat.S_ISDIR(child.st_mode) or child.st_dev != info.st_dev or child.st_mode & 0o002:
         raise ValueError("Choose a non-public directory on the trusted data disk")
     return target
 
 
+def _login(name):
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        return None
+
+
 def _config(tables, stage):
     options = tables[SERVER][0]
     ips = []
-    prefixes = options["allowed-address"].split(",")
-    for nic, text in zip(options["interfaces"].split(","),prefixes,strict=True):
+    everywhere = options["interfaces"] == "all"
+    prefixes = list(map(str, LAN)) if everywhere else options["allowed-address"].split(",")
+    for nic, text in () if everywhere else zip(options["interfaces"].split(","), prefixes, strict=True):
         prefix = ipaddress.IPv4Network(text)
         links = json.loads(net.command("ip", "-j", "-4", "address", "show", "dev", nic))
         candidates = [a["local"] for link in links for a in link.get("addr_info", []) if
@@ -145,14 +178,16 @@ def _config(tables, stage):
         ips.append(candidates[0])
     lines = ["[global]", "server role = standalone server", "security = user",
              "workgroup = " + options["domain"], "server min protocol = SMB3",
-             "server smb encrypt = required", "server signing = mandatory", "smb ports = 445",
-             "disable netbios = yes", "bind interfaces only = yes", "interfaces = " + " ".join(ips),
+             "server smb encrypt = " + ("required" if all(r.get("require-encryption", True) for r in _published(tables)) else "desired"),
+             "server signing = mandatory", "smb ports = 445", "disable netbios = yes",
+             *([] if everywhere else ["bind interfaces only = yes", "interfaces = " + " ".join(ips)]),
              "hosts allow = " + " ".join(prefixes), "hosts deny = ALL", "map to guest = Never",
              "guest ok = no", "usershare max shares = 0", "wide links = no", "follow symlinks = no",
              "load printers = no", "disable spoolss = yes", "printing = bsd", "printcap name = /dev/null",
              "dns proxy = no", "log level = 0", "log file = /dev/null", "max smbd processes = 32",
              f"private dir = {stage}", f"lock directory = {stage}", f"pid directory = {stage}",
-             f"state directory = {stage}", f"cache directory = {stage}", f"passdb backend = tdbsam:{stage}/accounts.tdb"]
+             f"state directory = {stage}", f"cache directory = {stage}", f"ncalrpc dir = {stage}/ncalrpc",
+             f"passdb backend = tdbsam:{stage}/accounts.tdb"]
     if _description(options.get("comment", "")):
         lines.append("server string = " + _description(options["comment"]))
     users = {r["name"]: r for r in tables[USER]}
@@ -160,13 +195,14 @@ def _config(tables, stage):
     for r in tables[SHARE]:
         if r["disabled"]:
             continue
-        permitted = [name for name in _permitted(r) if not users[name]["disabled"]]
+        permitted = [name for name in _permitted(r, users) if _able(name, users) and (_names(r) or _login(name))]
         if not permitted:
             continue
         members.update(permitted)
         lines += ["", "[" + r["name"] + "]", "path = " + str(_folder(r["directory"])),
                   "valid users = " + " ".join(permitted), "read only = yes", "create mask = 0600",
-                  "directory mask = 0700", "inherit permissions = no"]
+                  "directory mask = 0700", "inherit permissions = no",
+                  "server smb encrypt = " + ("required" if r.get("require-encryption", True) else "desired")]
         if r.get("invalid-users"):
             lines.append("invalid users = " + " ".join(_names(r, "invalid-users")))
         if _description(r.get("comment", "")):
@@ -175,10 +211,9 @@ def _config(tables, stage):
         if writers:
             lines.append("write list = " + " ".join(writers))
     for name in members:
-        try:
-            login = pwd.getpwnam(name)
-        except KeyError:
-            raise ValueError("A referenced local SMB user is missing") from None
+        login = _login(name)
+        if login is None:
+            raise ValueError(f"There is no local user {name}. Add one of this name first")
         if not 1000 <= login.pw_uid < 65534 or 0 in os.getgrouplist(name, login.pw_gid):
             raise ValueError("System accounts cannot be shared")
     return "\n".join(lines) + "\n", [users[k] for k in sorted(members)]
@@ -249,7 +284,7 @@ def _start(tables):
                                  cwd=stage, start_new_session=True, umask=0o077, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         birth = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        address = next(line[13:] for line in text.splitlines() if line.startswith("interfaces = "))
+        address = next((line[13:] for line in text.splitlines() if line.startswith("interfaces = ")), "0.0.0.0")
         storage._write(OWNER, json.dumps({"pid": child.pid, "birth": birth, "instance": stage.name, "address": address}).encode())
         try:
             child.wait(timeout=.7)
@@ -266,8 +301,7 @@ def _start(tables):
 
 
 def _apply(tables, previous):
-    old = previous[SERVER][0]["enable"]
-    new = tables[SERVER][0]["enable"]
+    old, new = _ready(previous), _ready(tables)
     if old and new:
         try:
             _start(tables)
@@ -284,7 +318,7 @@ def _apply(tables, previous):
 def boot():
     with provider.locked(DB.name):
         tables = DB.load()
-        if tables[SERVER][0]["enable"]:
+        if _ready(tables):
             _start(tables)
 
 
@@ -293,28 +327,34 @@ def read(path):
         tables = DB.load()
         rows = [DB.public(path, row) for row in tables[path]]
         users = {r["name"]:r for r in tables[USER]}
-        shares = [s for s in tables[SHARE] if not s["disabled"] and any(not users[u]["disabled"] for u in _permitted(s))]
+        shares = _published(tables)
         fd = _owner()
         running = fd is not None
         if running:
             os.close(fd)
         marker = json.loads(storage._read(OWNER, 1024)) if running else {}
     if path == SERVER:
-        rows[0].update({"running": running, "status": "running" if running else "stopped" if rows[0]["enable"] else "disabled",
+        wanted = rows[0]["enable"] or rows[0].get("automatic") and _ready(tables)
+        rows[0].update({"running": running, "automatic": rows[0].get("automatic", False),
+                        "status": "running" if running else "disabled" if not wanted else "stopped" if _ready(tables)
+                                  else "waits for an interface" if not rows[0]["interfaces"] else "waits for a share",
                         "active-shares": len(shares) if running else 0, "listen-address": marker.get("address", ""),
-                        "active-users": len({name for s in shares for name in _permitted(s) if not users[name]["disabled"]}) if running else 0})
+                        "active-users": len({name for s in shares for name in _permitted(s, users) if _able(name, users)}) if running else 0})
     if path == USER:
         for row in rows:
-            row["password-set"] = True
-            row["shares"] = ",".join(s["name"] for s in shares if row["name"] in _permitted(s))
+            row["password-set"] = bool(users[row["name"]].get("password"))
+            row["default"] = row[".id"] == FACTORY
+            row["shares"] = ",".join(s["name"] for s in shares if row["name"] in _permitted(s, users))
             row["writable-shares"] = ",".join(s["name"] for s in shares if row["name"] in _writers(s, users))
-            row["status"] = ("disabled" if row["disabled"] else "unassigned" if not row["shares"]
+            row["status"] = ("disabled" if row["disabled"] else "no password" if not row["password-set"]
+                             else "unassigned" if not row["shares"]
                              else "configured" if not running else "available")
     if path == SHARE:
         for row in rows:
-            row["require-encryption"] = True
-            row["effective-users"] = ",".join(u for u in _permitted(row) if not users[u]["disabled"]) if not row["disabled"] else ""
-            row["writable-users"] = ",".join(u for u in _writers(row, users) if not users[u]["disabled"]) if not row["disabled"] else ""
+            row["require-encryption"] = row.get("require-encryption", True)
+            row["default"] = row[".id"] == FACTORY
+            row["effective-users"] = ",".join(u for u in _permitted(row, users) if _able(u, users)) if not row["disabled"] else ""
+            row["writable-users"] = ",".join(u for u in _writers(row, users) if _able(u, users)) if not row["disabled"] else ""
             row["status"] = ("disabled" if row["disabled"] else "no enabled users" if not row["effective-users"]
                              else "published" if running else "configured")
             try:
@@ -350,5 +390,5 @@ def change(path, verb, attrs):
 def check_detach(devices):
     if DB.path.exists():
         row = DB.load()[SERVER][0]
-        if row["enable"] and set(row["interfaces"].split(",")) & set(devices):
+        if (row["enable"] or row.get("automatic")) and set(row["interfaces"].split(",")) & set(devices):
             raise ValueError("Disable SMB before detaching its management interface")

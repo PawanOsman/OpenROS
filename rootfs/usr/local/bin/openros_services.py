@@ -59,6 +59,7 @@ PROVIDERS = {
     "openros/home.json": ("openros_home", None),
     "openros/fans.json": ("openros_fans", None),
     "openros/webcache.json": ("openros_webcache", None),
+    "openros/webproxy.json": ("openros_webproxy", None),
     "openros/routing-switch.json": ("openros_routing_switch", None),
     "openros/routing-l2tp.json": ("openros_routing_l2tp", None),
     "openros/iot-lora.json": ("openros_iot_lora", "iot"),
@@ -98,7 +99,8 @@ def boot():
                       "openros_script_events", "openros_site", "openros_policy", "openros_routing_detect",
                       "openros_switch_rules", "openros_lte"):
             continue  # Early policy/network replay or supervised discovery launcher.
-        if not (Path("/etc") / name).is_file():
+        # The watchdog runs on a router that nobody has set up yet.
+        if module != "openros_peripherals" and not (Path("/etc") / name).is_file():
             continue
         try:
             if package is None or packages.enabled(package):

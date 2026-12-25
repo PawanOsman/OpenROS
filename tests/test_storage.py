@@ -4,6 +4,7 @@
 """Isolated Linux tests, with mounts simulated and no live device access."""
 import base64
 import io
+import ipaddress
 import json
 from pathlib import Path
 import shutil
@@ -27,6 +28,7 @@ class StorageTests(unittest.TestCase):
         self.factory_image()
         self.persistent = False
         for key, value in (("ETC", self.etc), ("RW", self.rw), ("IMAGE", self.image),
+                           ("DEFAULTS", root / "image-defaults"),
                            ("status", lambda: {"persistent": self.persistent})):
             mock = patch.object(storage, key, value)
             mock.start()
@@ -55,6 +57,7 @@ class StorageTests(unittest.TestCase):
         files = {
             "openros/network.json": json.dumps({"links": {"wg0": {"kind": "wireguard"}}}),
             "openros/config.json": '{"identity":"router"}',
+            "openros/ports.json": '{"ports": {}, "radios": "wifi", "style": "ether"}\n',
             "openros/firewall.json": '{"rules":[],"next_id":1}',
             "openros/certs/web.key": "private TLS data",
             "openros/authorized_keys": "ssh-ed25519 public-data",
@@ -84,6 +87,17 @@ class StorageTests(unittest.TestCase):
         for name, data in expected.items():
             self.assertEqual((self.etc / name).read_text(), data)
         self.assertEqual((self.etc / "wireguard/wg0.key").stat().st_mode & 0o777, 0o600)
+
+    def test_a_backup_from_before_ether1_follows_the_new_names(self):
+        self.config()
+        (self.etc / "openros/ports.json").unlink()
+        (self.etc / "openros/network.json").write_text(json.dumps({
+            "dhcp": {"eth0": True}, "links": {"wg0": {"kind": "wireguard"}}}))
+        storage.backup("save", "old", "long export password")
+        storage.backup("load", "old", "long export password")
+        self.assertEqual(json.loads((self.etc / "openros/network.json").read_text())["dhcp"], {"ether1": True})
+        self.assertEqual([p.name for p in (self.etc / "dnsmasq.d").iterdir()], ["dhcp-ether2.conf"])
+        self.assertTrue((self.etc / "openros/ports.json").exists())
 
     def test_wrong_password_or_tamper_leaves_configuration_intact(self):
         self.config()
@@ -165,6 +179,50 @@ class StorageTests(unittest.TestCase):
         storage.boot()
         self.assertFalse((self.rw / ".restore").exists())
         self.assertIn("router", (self.rw / ".state/openros/config.json").read_text())
+
+    def test_a_backup_opens_no_service_that_sends_passwords_in_clear_text(self):
+        import openros_listeners as listeners
+        path = self.etc / "openros/listeners.json"
+        text = json.dumps({"schema": 1, "ssh": {}, "services": {
+            "ftp": {"disabled": "false", "clear-text": "accepted"}, "telnet": {"disabled": "false", "clear-text": "accepted"},
+            "winbox": {"max-sessions": "5"}}}).encode()
+        storage._write(path, text)
+        storage._check_volume()
+        for persistent in (False, True):
+            self.persistent = persistent
+            storage.backup("save", "open", "long export password")
+            with patch.object(listeners.syslog, "syslog") as said:
+                storage.backup("load", "open", "long export password")
+            self.assertIn("ftp and telnet", said.call_args[0][1])
+            if persistent:
+                with patch.object(storage.subprocess, "run"):
+                    storage.boot()
+                path = self.rw / ".state/openros/listeners.json"
+            data = json.loads(path.read_bytes())
+            self.assertEqual(data["services"], {"ftp": {"disabled": "false"}, "telnet": {"disabled": "false"}, "winbox": {"max-sessions": "5"}})
+            with patch.object(listeners, "management", return_value=(ipaddress.ip_address("192.0.2.1"), False)):
+                rows = listeners.merged(data)
+                self.assertEqual((listeners.plan("openros-ftp", rows), listeners.plan("telnetd", rows)), ({}, {}))
+                self.assertIn("winbox", listeners.plan("openros-winbox", rows))
+            storage._write(self.etc / "openros/listeners.json", text)
+
+    def test_a_restore_that_cannot_be_opened_leaves_the_router_as_it_was(self):
+        self.persistent = True
+        self.config()
+        storage.boot()
+        kept = (self.rw / ".state/openros/config.json").read_text()
+        with patch.dict(storage.MANAGED, {"openros": storage.MANAGED["openros"] + r"|later\.json"}):
+            (self.etc / "openros/later.json").write_text("{}")
+            storage.backup("save", "newer")
+            storage.backup("load", "newer")
+        with self.assertRaisesRegex(ValueError, "newer OpenROS, openros/later.json"):
+            storage.backup("verify", "newer")
+        self.factory_image("2")
+        with patch.object(sys, "stderr") as told:
+            storage.boot()
+        self.assertIn("not restored", str(told.write.call_args_list))
+        self.assertFalse((self.rw / ".restore").exists())
+        self.assertEqual((self.rw / ".state/openros/config.json").read_text(), kept)
 
     def test_existing_unmarked_data_volume_is_not_repurposed(self):
         self.persistent = True

@@ -5,18 +5,18 @@
 import base64
 import re
 
-from openros_network import name, number as bounded, peer_spec, valid_range
+from openros_network import name, number as bounded, peer_spec, pool_text, valid_pool
 
 WIREGUARD = "interface/wireguard"
 PEERS = "interface/wireguard/peers"
 POOL = "ip/pool"
-PATHS = {(20, 210): WIREGUARD, (20, 211): PEERS, (84, 2): POOL}
+MENUS = WIREGUARD, PEERS, POOL
 
 
 def records(base):
     from openros_winbox_objects import M2, NAME, Record, S, STD_ID, U, UINTS, cli, ipv4, number
 
-    if base not in PATHS.values():
+    if base not in MENUS:
         raise ValueError("Unknown network table")
     result = []
     for row in cli(*base.split("/"), "print"):
@@ -37,7 +37,8 @@ def records(base):
             if base == WIREGUARD:
                 obj.add(S, 1, identity).add(U, 2, row["listen-port"]).add(S, 3, row["public-key"])
             else:
-                span = valid_range(row["ranges"])
+                # Each range is a pair of addresses, one pair after the other.
+                span = valid_pool(row["ranges"]).replace(";", ",")
                 obj.add(S, 0xA, identity).add(UINTS, 0xB, [ipv4(ip) for ip in span.split(",")])
         result.append(Record(obj.add(U, STD_ID, number(identity)), selector))
     return result
@@ -67,7 +68,7 @@ def mutate(base, cmd, req):
         UNSUPPORTED, cli, dotted, number, selected, text, validate_fields,
     )
 
-    if base not in PATHS.values() or cmd not in (ADD, REMOVE):
+    if base not in MENUS or cmd not in (ADD, REMOVE):
         raise ObjectError("Expected add or remove", UNSUPPORTED)
     ident = req.one(U, STD_ID)
     if cmd == REMOVE:
@@ -104,10 +105,10 @@ def mutate(base, cmd, req):
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", identity):
             raise ValueError("Invalid pool name")
         span = req.one(UINTS, 0xB, [])
-        if len(span) != 2:
-            raise ValueError("Expected one inclusive IPv4 range")
-        addresses = valid_range("-".join(dotted(value) for value in span))
-        args = ["ip", "pool", "add", "name=" + identity, "ranges=" + addresses.replace(",", "-")]
+        if not span or len(span) % 2:
+            raise ValueError("Expected inclusive IPv4 ranges")
+        pairs = [dotted(low) + "-" + dotted(high) for low, high in zip(span[::2], span[1::2])]
+        args = ["ip", "pool", "add", "name=" + identity, "ranges=" + pool_text(valid_pool(",".join(pairs)))]
 
     # The CLI permits replacing existing peers and pools. M2 ADD must refuse.
     ident = number(identity)

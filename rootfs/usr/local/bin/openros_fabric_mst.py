@@ -89,7 +89,8 @@ def set_port(port, identifier, state):
     link = LINK.pack(BRIDGE, 0, socket.if_nametoindex(port), 0, 0)
     data = _attr(IFLA_BRIDGE_MST_ENTRY_MSTI, struct.pack("=H", identifier))
     data += _attr(IFLA_BRIDGE_MST_ENTRY_STATE, bytes([STATES[state]]))
-    entry = _attr(IFLA_BRIDGE_MST_ENTRY, data)
+    # The kernel refuses this one without the mark of a nested attribute.
+    entry = _attr(0x8000 | IFLA_BRIDGE_MST_ENTRY, data)
     _request(RTM_SETLINK, link + _attr(IFLA_AF_SPEC, _attr(IFLA_BRIDGE_MST, entry)))
 
 

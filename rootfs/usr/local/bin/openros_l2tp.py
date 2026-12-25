@@ -8,8 +8,10 @@ import ipaddress as ip
 import json
 from pathlib import Path
 import re
+import secrets
 import subprocess
 
+import openros_names as names
 import openros_network as net
 import openros_provider as provider
 import openros_storage as storage
@@ -19,43 +21,51 @@ SCHEMAS = {
     MENU: (provider.EDIT,
            "*name *interface *local-address *connect-to *#local-tunnel-id *#remote-tunnel-id "
            "*#local-session-id *#remote-session-id encapsulation #local-port #remote-port #max-mtu "
-           "bridge ?disabled comment !running !status !actual-mtu !unmanaged-mode !l2tp-protocol-version "
+           "bridge mac-address ?use-l2-specific-sublayer cookie-length send-cookie peer-cookie ?disabled comment !running !status !actual-mtu !unmanaged-mode !l2tp-protocol-version "
            "!rx-packets !tx-packets !rx-bytes !tx-bytes !rx-errors !tx-errors"),
 }
 SINGLE = set()
 HINTS = {
     MENU: "Static L2TPv3 Ethernet. Select the IPv4 transport interface and reverse both ID pairs on the peer. "
-          "Encapsulation is udp or ip. Optional managed bridge. Starts disabled. No authentication or encryption. "
+          "Encapsulation is udp or ip. The two cookies of 4 or 8 bytes are hex digits, reversed on the peer. Optional managed bridge. Starts disabled. No authentication or encryption. "
           "Use a trusted or independently protected underlay. Running means installed locally, not peer reachability.",
 }
 DEFAULTS = {MENU: {"disabled": True, "encapsulation": "udp", "local-port": 17010, "remote-port": 17010,
                    "max-mtu": 1400, "bridge": ""}}
 SYS = Path("/sys/class/net")
+# The bytes of a cookie.
+COOKIES = {"0": 0, "4-bytes": 4, "8-bytes": 8}
 
 
 def _host(value):
     try:
         address = ip.IPv4Address(value)
     except ValueError:
-        raise ValueError("Use explicit IPv4 endpoint addresses") from None
+        raise ValueError(f"{value} is neither an IPv4 address nor a DNS name") from None
     if (address.is_multicast or address.is_reserved or address.is_loopback or address.is_link_local
             or int(address) < 1 << 24 or value != str(address)):
         raise ValueError("L2TPv3 requires unicast IPv4 endpoints")
     return str(address)
 
 
+def _mac(value):
+    if not re.fullmatch("(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", value) or int(value[:2], 16) & 1 or not int(value.replace(":", ""), 16):
+        raise ValueError("Expected a MAC address of one device, such as 02:00:00:00:00:01")
+    return value
+
+
 def _validate(tables):
     if len(tables[MENU]) > 64:
         raise ValueError("Use at most 64 static Ethernet sessions")
-    names = {r["name"] for r in tables[MENU]}
+    taken = {r["name"] for r in tables[MENU]}
     local_tunnels, local_sessions, remote, udp = set(), set(), set(), set()
     for row in tables[MENU]:
         name, dev = net.name(row["name"]), net.name(row["interface"])
         bridge = net.name(row["bridge"]) if row["bridge"] else ""
-        if (dev in names or bridge in names or dev == bridge or {name, dev, bridge} & {"lo", "all", "default"}
+        if (dev in taken or bridge in taken or dev == bridge or {name, dev, bridge} & {"lo", "all", "default"}
                 or ":" in name):
             raise ValueError("Choose separate tunnel, transport and bridge interfaces")
-        src, dst = _host(row["local-address"]), _host(row["connect-to"])
+        src, dst = _host(row["local-address"]), row["connect-to"].lower() if names.is_name(row["connect-to"]) else _host(row["connect-to"])
         if src == dst:
             raise ValueError("Choose distinct endpoints")
         for side in ("local", "remote"):
@@ -78,8 +88,28 @@ def _validate(tables):
             if bind in udp or row["local-port"] == 1701:
                 raise ValueError("Choose a distinct local UDP endpoint outside the PPP/L2TP service port")
             udp.add(bind)
+        if row.get("mac-address"):
+            _mac(row["mac-address"])
+        if row.get("cookie-length", "0") not in COOKIES:
+            raise ValueError("Choose a cookie length of 0, 4-bytes or 8-bytes")
+        for field in ("send-cookie", "peer-cookie"):
+            text = row.get(field, "")
+            if not re.fullmatch("(?:[0-9a-fA-F]{8}){0,2}", text):
+                raise ValueError(f"Expected 8 or 16 hexadecimal digits for {field}, or an empty string")
+            if _cookie(row) and len(text) != 2 * _cookie(row):
+                raise ValueError(f"cookie-length={row['cookie-length']} needs a {field} of {2 * _cookie(row)} hexadecimal digits")
         if len(row.get("comment", "")) > 255:
             raise ValueError("Comment too long")
+
+
+def _cookie(row):
+    """The size of the cookies in use."""
+    return COOKIES[row.get("cookie-length", "0")]
+
+
+def _sublayer(row):
+    """Every session had this header before there was a choice."""
+    return row.get("use-l2-specific-sublayer", True)
 
 
 DB = provider.Database("l2tp", SCHEMAS, DEFAULTS, SINGLE, _validate)
@@ -106,8 +136,11 @@ def _tunnel_args(r):
 
 
 def _session_args(r):
-    return ["tunnel_id", r["local-tunnel-id"], "session_id", r["local-session-id"],
-            "peer_session_id", r["remote-session-id"], "name", r["name"], "l2spec_type", "default"]
+    args = ["tunnel_id", r["local-tunnel-id"], "session_id", r["local-session-id"], "peer_session_id", r["remote-session-id"],
+            "name", r["name"], "l2spec_type", "default" if _sublayer(r) else "none"]
+    if _cookie(r):
+        args += ["cookie", r["send-cookie"].lower(), "peer_cookie", r["peer-cookie"].lower()]
+    return args
 
 
 def _sessions():
@@ -154,7 +187,7 @@ def _eligible(row):
             or routes[0].get("type", "unicast") != "unicast" or dev in network["ports"]):
         raise ValueError("The IPv4 peer route must use the selected independent transport")
     mtu = int(_value(dev, "mtu") or 0)
-    overhead = 54 if row["encapsulation"] == "udp" else 42
+    overhead = (50 if row["encapsulation"] == "udp" else 38) + 4 * _sublayer(row) + _cookie(row)
     if row["max-mtu"] + overhead > mtu:
         raise ValueError("Allow headroom for the inner Ethernet and L2TPv3 headers")
     if bridge:
@@ -184,14 +217,28 @@ def _attach(row):
     if _sessions().get((row["local-tunnel-id"], row["local-session-id"])) != (
             row["remote-tunnel-id"], row["remote-session-id"], dev):
         raise ValueError("Kernel did not create the expected Ethernet session")
-    net.command("ip", "link", "set", "dev", dev, "mtu", row["max-mtu"], "alias", alias)
+    net.command("ip", "link", "set", "dev", dev, "mtu", row["max-mtu"], "alias", alias,
+                *(["address", row["mac-address"]] if row.get("mac-address") else []))
     if row["bridge"]:
         net.command("ip", "link", "set", "dev", dev, "master", row["bridge"])
-    storage._write(_file(row), json.dumps({"index": _value(dev, "ifindex"), "alias": alias}).encode())
+    storage._write(_file(row), json.dumps({"index": _value(dev, "ifindex"), "alias": alias, "remote": row["connect-to"]}).encode())
     net.command("ip", "link", "set", "dev", dev, "up")
 
 
+def _placed(row):
+    """The session with the address that the name of its other end has now, or None."""
+    address = names.current(row["connect-to"])
+    if address is None:
+        return None
+    if _host(address) == row["local-address"]:
+        raise ValueError("Choose distinct endpoints")
+    return {**row, "connect-to": address}
+
+
 def _create(row):
+    row = _placed(row)
+    if row is None:
+        return
     _eligible(row)
     # Exclusive kernel creation prevents adoption of administrator-created
     # sessions, including PPP sessions. Never delete a device by link name.
@@ -219,14 +266,50 @@ def _destroy(row):
     master = SYS / row["name"] / "master"
     if (master.resolve().name if master.is_symlink() else "") != row["bridge"]:
         raise ValueError("Bridge attachment was modified outside the managed session")
+    before = _installed(row)
     _del_session(row)
     try:
         _del_tunnel(row)
     except Exception:
         net.command("ip", "l2tp", "add", "session", *_session_args(row))
-        _attach(row)
+        _attach({**row, "connect-to": before})
         raise
     _file(row).unlink(missing_ok=True)
+
+
+def _installed(row):
+    """The address of the other end that the kernel has. None without a session."""
+    if not _file(row).exists():
+        return None
+    # An earlier version wrote no address, and took no names.
+    return json.loads(storage._read(_file(row), 512)).get("remote", row["connect-to"])
+
+
+def called():
+    """The names of the sessions that are on, for openros_names."""
+    return [(row["connect-to"], 4) for row in DB.load()[MENU] if not row["disabled"] and names.is_name(row["connect-to"])]
+
+
+def follow():
+    """Take the sessions to the addresses that their names have now."""
+    with provider.locked("network"), provider.locked("l2tp"):
+        failed = None
+        for row in DB.load()[MENU]:
+            if row["disabled"] or not names.is_name(row["connect-to"]):
+                continue
+            address, now, item = names.current(row["connect-to"]), _installed(row), "l2tp-ether " + row["name"]
+            if address is None or address == now:
+                continue
+            try:
+                if now:
+                    _destroy(row)
+                _create(row)
+                names.tell(item)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                names.failed(item, exc, "the kernel refuses the session")
+                failed = exc
+        if failed:
+            raise failed
 
 
 def _apply(tables, before):
@@ -255,8 +338,11 @@ def read(path):
             dev = row["name"]
             owned = not row["disabled"] and _owned(row, sessions)
             running = owned and bool(int(_value(dev, "flags") or "0", 0) & 1)
-            status = "disabled" if row["disabled"] else "installed" if running else "down" if owned else "absent"
+            status = "disabled" if row["disabled"] else "installed" if running else "down" if owned else (
+                names.why(row["connect-to"], 4, "l2tp-ether " + row["name"]) or "absent")
             item = {**row, "running": running, "status": status,
+                    "mac-address": row.get("mac-address") or (_value(dev, "address").upper() if owned else ""),
+                    "use-l2-specific-sublayer": _sublayer(row), "cookie-length": row.get("cookie-length", "0"),
                     "unmanaged-mode": True, "l2tp-protocol-version": "l2tpv3"}
             if owned:
                 item["actual-mtu"] = int(_value(dev, "mtu") or 0)
@@ -267,6 +353,11 @@ def read(path):
 
 
 def change(path, verb, attrs):
+    attrs = {key: value.upper() if key == "mac-address" else value for key, value in attrs.items()}
+    if verb == "add":
+        # The kernel would give the device another address at every start.
+        attrs = {"use-l2-specific-sublayer": "false", **attrs,
+                 "mac-address": attrs.get("mac-address") or "FE:" + secrets.token_bytes(5).hex(":").upper()}
     with provider.locked("network"):
         return DB.change(path, verb, attrs, apply=_apply)
 

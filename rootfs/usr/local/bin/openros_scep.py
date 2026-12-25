@@ -1,7 +1,8 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Restricted HTTPS SCEP enrollment, dedicated local CA or pinned upstream."""
+"""Restricted HTTPS SCEP enrollment, dedicated local CA or pinned upstream. The servers at a path of the web service are in
+openros_scep_web."""
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -23,6 +24,7 @@ from cryptography.hazmat.primitives import serialization as ser
 
 import openros_provider as provider
 import openros_reverse as tls
+import openros_scep_web as web
 import openros_storage as storage
 from openros_x509 import valid_at
 
@@ -30,18 +32,19 @@ SERVER, RA, REQUEST, OTP = ("certificate/" + name for name in ("scep-server", "s
 SCHEMAS = {
     RA: (provider.EDIT, "*name *server #port *path upstream-ca *ca-fingerprint fingerprint-algorithm "
          "ca-identity #ra-transaction-lifetime ?disabled !req-fingerprint"),
-    SERVER: (provider.EDIT, "*name authority ca-certificate next-ca-certificate #days-valid *certificate *sni "
-             "*listen-address #port *path #request-lifetime ?disabled !status !ca-fingerprint"),
+    SERVER: (provider.EDIT, "*name authority ca-certificate next-ca-certificate #days-valid certificate sni "
+             "listen-address #port *path #request-lifetime ?disabled !status !ca-fingerprint"),
     REQUEST: ("grant remove", "!authority !created !req-fingerprint !public-key-sha256 !client-address !status !expires "
               "!transaction-id !message-type !country !state !locality !origanization !organization !unit "
-              "!common-name !serial-number !email !identity-source !csr-sha256 !issued-serial !issued-sha256 !issued-at"),
-    OTP: ("add generate remove", "*authority *client-address common-name public-key-sha256 #lifetime !expires !used !status"),
+              "!common-name !serial-number !email !subject-alt-name !identity-source !csr-sha256 !issued-serial !issued-sha256 !issued-at"),
+    OTP: ("add generate remove", "authority client-address common-name public-key-sha256 #lifetime #minutes-valid "
+          "!password !expires !used !status"),
 }
 HINTS = {
     RA: "HTTPS SCEP backend. Enter a DNS name, enrollment path and lowercase SHA-256, SHA-384 or SHA-512 digest of its single DER CA certificate. Optional CA identity selects an issuer. The lifetime in seconds caps each link.",
-    SERVER: "Choose either an upstream authority or a local scep-ca certificate. Use a separate matching HTTPS certificate. Local client certificates last 1–365 days. Changes invalidate links.",
+    SERVER: "With a CA certificate and a path that starts with /scep/, the server answers on the web service, and a client brings a one-time password or waits for Grant. With a listen address, a name and an HTTPS certificate it has a listener of its own, for clients that are known beforehand, and signs with a scep-ca certificate or asks an upstream authority. Changes invalidate its links.",
     REQUEST: "Check identity source, transaction and key before Grant. Local requests require a matching verified CSR. Upstream identities are signer claims. Remove withdraws a link. Revoke an issued client by serial in CRL.",
-    OTP: "Enter the listening server and client address. Local enrollment also requires the exact Common Name and SHA256 digest of DER SubjectPublicKeyInfo obtained independently. The secret URL is returned once.",
+    OTP: "Generate a password with minutes-valid for the servers on the web service. For a server with a listener of its own, enter that server and the client address. Local enrollment there also requires the exact Common Name and SHA256 digest of DER SubjectPublicKeyInfo obtained independently. The secret URL is returned once.",
 }
 DEFAULTS = {RA: {"disabled": True, "port": 443, "upstream-ca": "system"},
             SERVER: {"disabled": True, "port": 8445, "request-lifetime": 300}}
@@ -67,8 +70,8 @@ def _validate(t):
         algorithm = ra.get("fingerprint-algorithm", "sha256")
         if algorithm not in ("sha256", "sha384", "sha512"):
             raise ValueError("Select SHA-256, SHA-384 or SHA-512")
-        if not 60 <= ra.get("ra-transaction-lifetime", 900) <= 900:
-            raise ValueError("RA transaction lifetime is 60–900 seconds")
+        if not 60 <= ra.get("ra-transaction-lifetime", 900) <= 86400:
+            raise ValueError("RA transaction lifetime is 60 seconds to one day")
         if ra.get("ca-identity"):
             provider.label(ra["ca-identity"])
         if (not 1 <= ra["port"] <= 65535 or not re.fullmatch(r"[a-f0-9]+", ra["ca-fingerprint"])
@@ -78,14 +81,21 @@ def _validate(t):
                        for part in ra["path"][1:].removesuffix("/").split("/"))):
             raise ValueError("Use an absolute SCEP path, valid port and a matching lowercase CA fingerprint")
     authorities = {r["name"]: r for r in t[RA]}
-    active = 0
+    active, paths = 0, [server["path"] for server in t[SERVER] if web.on_web(server)]
+    if len(paths) != len(set(paths)):
+        raise ValueError("Path must be unique")
     for server in t[SERVER]:
+        if web.on_web(server):
+            web.check(server)
+            continue
+        if not all(server.get(key) for key in ("certificate", "sni", "listen-address")):
+            raise ValueError("A listener of its own needs an address, a name and an HTTPS certificate")
         _private(server["listen-address"])
         tls._dns(server["sni"])
         provider.label(server["certificate"])
         provider.label(server["path"])
-        if not 1024 <= server["port"] <= 65535 or not 60 <= server["request-lifetime"] <= 900:
-            raise ValueError("Set port 1024–65535 and lifetime 60–900 seconds")
+        if not 1024 <= server["port"] <= 65535 or not 60 <= server["request-lifetime"] <= 86400:
+            raise ValueError("Set port 1024–65535 and a lifetime of 60 seconds to one day")
         if server.get("ca-certificate"):
             if (server.get("authority") or server["certificate"] == provider.label(server["ca-certificate"])
                     or not 1 <= server.get("days-valid", 30) <= 365):
@@ -107,8 +117,13 @@ DB = provider.Database("scep", SCHEMAS, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
 
+def on_web_rows():
+    """The servers at a path of the web service, also the disabled ones."""
+    return [row for row in DB.load()[SERVER] if web.on_web(row)]
+
+
 def _configured(t):
-    s = next((r for r in t[SERVER] if not r["disabled"]), None)
+    s = next((r for r in t[SERVER] if not r["disabled"] and not web.on_web(r)), None)
     if s:
         if s.get("ca-certificate"):
             return s, {}
@@ -122,6 +137,8 @@ def _active(t):
 
 
 def check_certificate(name):
+    if any(name in (row["ca-certificate"], row.get("next-ca-certificate")) for row in on_web_rows()):
+        raise ValueError("A SCEP server uses this CA")
     current = _configured(DB.load())
     if current and name in (current[0]["certificate"], current[1].get("upstream-ca"),
                             current[0].get("ca-certificate"), current[0].get("next-ca-certificate")):
@@ -176,16 +193,29 @@ def _status(config):
     return "waiting for listener"
 
 
+def _reach():
+    """Whether clients can come to the servers on the web service."""
+    from openros_site import web_allowed
+    if not web_allowed("/scep", True):
+        return "web service disabled"
+    import openros_listeners as listeners
+    return "listening" if listeners.plan("openros-api") else "The services www and www-ssl are off"
+
+
 def read(path):
     with provider.locked(DB.name):
         t = DB.load()
         config = _active(t)
         if path == SERVER:
-            rows = []
+            rows, reached = [], _reach() if any(web.on_web(row) for row in t[path]) else ""
             for item in t[path]:
-                row = {**item, "status": "disabled" if item["disabled"] else _status(config) if config else "web service disabled"}
+                own = web.on_web(item)
+                row = {**item, "status": "disabled" if item["disabled"] else reached if own else
+                       _status(config) if config else "web service disabled"}
+                if own:
+                    del row["port"]
                 if item.get("ca-certificate"):
-                    row.setdefault("days-valid", 30)
+                    row.setdefault("days-valid", 1 if own else 30)
                     try:
                         data = storage._read(tls.CERTS / (item["ca-certificate"] + ".crt"), 131072)
                         row["ca-fingerprint"] = _hash(x509.load_pem_x509_certificate(data).public_bytes(ser.Encoding.DER))
@@ -203,15 +233,20 @@ def read(path):
             "req-fingerprint", "created", "public-key-sha256", "transaction-id", "message-type",
             "country", "state", "locality", "origanization", "organization", "unit", "common-name",
             "serial-number", "email", "identity-source", "csr-sha256", "issued-serial", "issued-sha256", "issued-at"}
+        servers = [row for row in t[SERVER] if web.on_web(row)]
         return [{k: v for k, v in row.items() if k in fields} for row in _tickets()
-                if row["revision"] == _revision(config) and (path == OTP or "req-fingerprint" in row)]
+                if row["revision"] == _revision(config) and (path == OTP or "req-fingerprint" in row)] + (
+                    web.passwords(servers) if path == OTP else web.requests(servers))
 
 
 def _start(t, previous=None):
     config = _active(t)
     if config:
         _context(config)
-    if any(not r["disabled"] for r in t[SERVER]):
+    for row in t[SERVER] if previous is not None else ():
+        for name in (row["ca-certificate"], row.get("next-ca-certificate")) if web.on_web(row) and not row["disabled"] else ():
+            name and web.authority(name)
+    if _configured(t):
         provider.worker(__file__, DB.name)
     if previous is not None and _configured(t) != _configured(previous):
         _save([])
@@ -225,9 +260,20 @@ def boot():
 
 def change(path, verb, attrs):
     if path in (SERVER, RA):
+        if path == SERVER and verb == "add" and any(row["path"] == attrs.get("path") for row in on_web_rows()):
+            raise ValueError("Path must be unique")
         return DB.change(path, verb, attrs, apply=_start)
     with provider.locked(DB.name):
-        config = _active(DB.load())
+        t = DB.load()
+        config, servers = _active(t), [row for row in t[SERVER] if web.on_web(row)]
+        if path == OTP and verb in ("add", "generate") and not attrs.get("authority"):
+            if attrs.keys() - {"minutes-valid"}:
+                raise ValueError("Name the server that the client may use")
+            if not any(not row["disabled"] for row in servers):
+                raise ValueError("Enable an enrollment server first")
+            return web.generate(servers, attrs.get("minutes-valid", 5))
+        if verb in ("remove", "grant") and set(attrs) == {".id"} and (done := web.change(servers, path, verb, attrs[".id"])):
+            return done
         if not config:
             raise ValueError("Enable an enrollment server")
         s, _ = config

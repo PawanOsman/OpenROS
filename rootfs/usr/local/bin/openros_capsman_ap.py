@@ -154,6 +154,9 @@ def _yes(flag):
 def _template(row):
     with wifi._locked() as data:
         config, channel, security, datapath = wifi._profiles(data, row)
+        if config.get("mode") == "station":
+            raise ValueError("Choose a configuration with mode=ap for an access point")
+        wifi.ready(data, config, channel, security)
         if any(item.get("disabled") for item in (config, channel, security, datapath)):
             raise ValueError("Enable all referenced template profiles")
         if config.get("rate") or datapath.get("bridge") or "beacon-interval" in config:
@@ -161,6 +164,8 @@ def _template(row):
         if (wifi._extra(data, config) or wifi.profiles.additional(data, security)
                 or security.keys() & wifi.profiles.SECURITY_KEYS or config.get("multicast-enhance")):
             raise ValueError("An OpenROS-specific AP extension cannot be applied by the RouterOS AP template")
+        if not security.get("passphrase") or config.keys() & {"tx-power", "antenna-gain", "load-balancing-group"} or "mtu" in datapath:
+            raise ValueError("A direct AP template needs a passphrase, and cannot set transmit power, MTU or load balancing")
         _, protection = wifi._auth(security)
         frequency = str(channel["frequency"])
         auth = security.get("authentication-types", "wpa2-psk")

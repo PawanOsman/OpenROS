@@ -1,0 +1,1085 @@
+{
+  "ipv6/route": {
+    "style": "brief",
+    "flags": [
+      [
+        1,
+        "D:dynamic"
+      ],
+      [
+        1,
+        "X:disabled",
+        "I:inactive",
+        "A:active"
+      ],
+      [
+        1,
+        "c:connect",
+        "s:static",
+        "r:rip",
+        "b:bgp",
+        "o:ospf",
+        "i:is-is",
+        "d:dhcp",
+        "g:slaac",
+        "v:vpn"
+      ],
+      [
+        1,
+        "+:ecmp"
+      ]
+    ],
+    "columns": [
+      "dst-address",
+      "gateway",
+      "routing-table",
+      "distance"
+    ],
+    "order": [
+      "dst-address",
+      "routing-table",
+      "pref-src",
+      "gateway",
+      "blackhole",
+      "immediate-gw",
+      "check-gateway",
+      "distance",
+      "scope",
+      "target-scope",
+      "vrf-interface"
+    ],
+    "kinds": {
+      "dst-address": "prefix",
+      "gateway": "raw",
+      "pref-src": "ip",
+      "routing-table": "raw",
+      "blackhole": "flag",
+      "vrf-interface": "ref:interface"
+    },
+    "readonly": {
+      "immediate-gw": "raw",
+      "dynamic": "bool",
+      "active": "bool",
+      "inactive": "bool",
+      "connect": "bool",
+      "static": "bool",
+      "dhcp": "bool",
+      "ecmp": "bool",
+      "rip": "bool",
+      "bgp": "bool",
+      "ospf": "bool",
+      "is-is": "bool",
+      "slaac": "bool",
+      "vpn": "bool"
+    },
+    "defaults": {
+      "distance": "1",
+      "scope": "30",
+      "target-scope": "10",
+      "routing-table": "main",
+      "dst-address": "::/0"
+    },
+    "unnumbered": "dynamic",
+    "explicit": [
+      "dst-address",
+      "routing-table",
+      "distance",
+      "scope",
+      "target-scope",
+      "disabled",
+      "dst-address"
+    ],
+    "reset": {
+      "keep": [
+        "comment",
+        "dst-address",
+        "disabled"
+      ]
+    },
+    "name": null,
+    "ids": {
+      "first": "80000001"
+    },
+    "export": {
+      "given": [
+        "dst-address",
+        "routing-table",
+        "distance",
+        "scope",
+        "target-scope",
+        "dst-address"
+      ],
+      "verbose": []
+    },
+    "as-listed": true,
+    "on-only": ["routing-table", "distance", "scope", "target-scope"]
+  },
+  "mpls/ldp/local-mapping": {
+    "backend": {
+      "menu": "mpls/local-mapping"
+    }
+  },
+  "mpls/ldp/remote-mapping": {
+    "backend": {
+      "menu": "mpls/remote-mapping"
+    },
+    "kinds": {
+      "nexthop": "raw"
+    }
+  },
+  "mpls/forwarding-table": {
+    "readonly": {
+      "ldp": "bool",
+      "vpls": "bool"
+    },
+    "flags": [
+      [
+        2,
+        "L:ldp",
+        "V:vpls"
+      ]
+    ],
+    "order": [
+      "label",
+      "type",
+      "vpls",
+      "vrf",
+      "prefix",
+      "nexthops"
+    ]
+  },
+  "mpls/ldp/neighbor": {
+    "kinds": {
+      "transport": "raw"
+    }
+  },
+  "mpls/traffic-eng/path": {
+    "backend": {
+      "menu": "mpls/traffic-eng/tunnel-path"
+    },
+    "kinds": {
+      "hops": "raw"
+    }
+  },
+  "mpls/traffic-eng/tunnel": {
+    "backend": {
+      "menu": "mpls/traffic-eng/tunnel"
+    },
+    "kinds": {
+      "auto-bandwidth-range": "raw",
+      "auto-bandwidth-reserve": "raw",
+      "auto-bandwidth-avg-interval": "time",
+      "auto-bandwidth-update-interval": "time"
+    }
+  },
+  "openflow": {
+    "backend": {
+      "menu": "openflow/switch"
+    }
+  },
+  "routing/bgp/instance": {
+    "backend": {
+      "names": {
+        "ignore-as-path-len": "ignore-as-path"
+      }
+    },
+    "kinds": {
+      "router-id": "raw"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name"
+      ]
+    }
+  },
+  "routing/bgp/template": {
+    "backend": {
+      "names": {
+        "input.filter": "input-filter",
+        "input.allow-as": "allow-as-in",
+        "output.filter-chain": "output-filter",
+        "output.filter-select": "output-selection-policy",
+        "output.as-override": "as-override",
+        "output.remove-private-as": "remove-private-as",
+        "output.default-originate": "default-originate",
+        "output.default-prepend": "default-prepend",
+        "output.network": "output-network",
+        "output.redistribute": "redistribute",
+        "output.no-client-to-client-reflection": "no-client-to-client-reflection",
+        "output.network-blackhole": "output-blackhole",
+        "input.filter-unknown": "input-filter-unknown",
+        "input.limit-process-routes-ipv4": "input-limit-ipv4",
+        "input.limit-process-routes-ipv6": "input-limit-ipv6"
+      }
+    },
+    "kinds": {
+      "hold-time": "time",
+      "keepalive-time": "time"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name"
+      ]
+    }
+  },
+  "routing/bgp/connection": {
+    "required": [
+      "name",
+      "instance",
+      "local.role"
+    ],
+    "backend": {
+      "names": {
+        "input.filter": "input-filter",
+        "input.allow-as": "allow-as-in",
+        "output.filter-chain": "output-filter",
+        "output.filter-select": "output-selection-policy",
+        "output.as-override": "as-override",
+        "output.remove-private-as": "remove-private-as",
+        "output.default-originate": "default-originate",
+        "output.default-prepend": "default-prepend",
+        "output.network": "output-network",
+        "output.redistribute": "redistribute",
+        "output.no-client-to-client-reflection": "no-client-to-client-reflection",
+        "output.network-blackhole": "output-blackhole",
+        "input.filter-unknown": "input-filter-unknown",
+        "input.limit-process-routes-ipv4": "input-limit-ipv4",
+        "input.limit-process-routes-ipv6": "input-limit-ipv6",
+        "remote.address": "remote-address",
+        "remote.as": "remote-as",
+        "remote.port": "remote-port",
+        "remote.ttl": "remote-ttl",
+        "local.address": "local-address",
+        "local.role": "local-role",
+        "remote.allowed-as": "allowed-as"
+      }
+    },
+    "kinds": {
+      "hold-time": "time",
+      "keepalive-time": "time",
+      "remote.address": "raw",
+      "local.address": "raw"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name",
+        "instance",
+        "local.role"
+      ]
+    }
+  },
+  "routing/bgp/vpn": {
+    "backend": {
+      "names": {
+        "import.filter-chain": "import-filter",
+        "export.filter-chain": "export-filter",
+        "export.filter-select": "export-select",
+        "export.redistribute": "redistribute",
+        "import.route-targets": "import-route-targets",
+        "export.route-targets": "export-route-targets"
+      }
+    }
+  },
+  "routing/bgp/evpn": {
+    "backend": {
+      "names": {
+        "rd": "route-distinguisher",
+        "import.route-targets": "import-route-targets",
+        "export.route-targets": "export-route-targets"
+      }
+    },
+    "order": [
+      "name",
+      "instance",
+      "vrf",
+      "rd",
+      "vni",
+      "import.route-targets",
+      "export.route-targets"
+    ],
+    "required": [
+      "instance"
+    ],
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "instance"
+      ]
+    }
+  },
+  "routing/ospf/instance": {
+    "backend": {
+      "names": {
+        "in-filter-chain": "in-filter",
+        "out-filter-chain": "out-filter",
+        "out-filter-select": "out-select"
+      }
+    },
+    "defaults": {
+      "router-id": "main"
+    },
+    "kinds": {
+      "router-id": "raw"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name",
+        "router-id"
+      ]
+    }
+  },
+  "routing/ospf/area": {
+    "kinds": {
+      "no-summaries": "flag"
+    },
+    "defaults": {
+      "area-id": "0.0.0.0"
+    },
+    "required": [
+      "name",
+      "instance"
+    ],
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name",
+        "instance"
+      ]
+    }
+  },
+  "routing/ospf/interface-template": {
+    "backend": {
+      "names": {
+        "type": "network-type"
+      }
+    },
+    "kinds": {
+      "retransmit-interval": "time",
+      "transmit-delay": "time",
+      "hello-interval": "time",
+      "dead-interval": "time",
+      "passive": "flag",
+      "networks": "raw"
+    },
+    "defaults": {
+      "instance-id": "0"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "area"
+      ]
+    }
+  },
+  "routing/ospf/interface": {
+    "kinds": {
+      "retransmit-interval": "time",
+      "transmit-delay": "time",
+      "hello-interval": "time",
+      "dead-interval": "time",
+      "passive": "flag"
+    }
+  },
+  "routing/ospf/static-neighbor": {
+    "kinds": {
+      "address": "raw"
+    },
+    "defaults": {
+      "instance-id": "0"
+    },
+    "required": [
+      "area",
+      "address"
+    ],
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "area",
+        "address"
+      ]
+    }
+  },
+  "routing/rip/instance": {
+    "backend": {
+      "names": {
+        "in-filter-chain": "input-filter",
+        "out-filter-chain": "output-filter",
+        "out-filter-select": "out-select"
+      }
+    }
+  },
+  "routing/rip/keys": {
+    "backend": {
+      "menu": "routing/rip/key"
+    }
+  },
+  "routing/filter/num-list": {
+    "backend": {
+      "menu": "routing/filter/num-set",
+      "names": {
+        "list": "set"
+      }
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "list",
+        "range"
+      ]
+    }
+  },
+  "routing/filter/community-list": {
+    "backend": {
+      "names": {
+        "list": "name"
+      }
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "list",
+        "communities",
+        "regexp"
+      ]
+    }
+  },
+  "routing/filter/community-ext-list": {
+    "backend": {
+      "names": {
+        "list": "name"
+      }
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "list",
+        "communities",
+        "regexp"
+      ]
+    }
+  },
+  "routing/filter/community-large-list": {
+    "backend": {
+      "names": {
+        "list": "name"
+      }
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "list",
+        "communities",
+        "regexp"
+      ]
+    }
+  },
+  "routing/route": {
+    "reads": {
+      "dst-address": "prefix",
+      "immediate-gw": "array",
+      "nexthop-id": "id"
+    },
+    "kinds": {
+      "contribution": "raw"
+    },
+    "readonly": {
+      "active": "bool",
+      "connect": "bool",
+      "static": "bool",
+      "rip": "bool",
+      "bgp": "bool",
+      "ospf": "bool",
+      "isis": "bool",
+      "dhcp": "bool",
+      "slaac": "bool",
+      "vpn": "bool",
+      "unreachable": "bool",
+      "blackhole": "bool",
+      "ecmp": "bool",
+      "belongs-to": "str",
+      "bgp.as-path": "str",
+      "local-address": "raw",
+      "nexthop-id": "raw"
+    },
+    "order": [
+      "afi",
+      "contribution",
+      "dst-address",
+      "routing-table",
+      "gateway",
+      "immediate-gw",
+      "check-gateway",
+      "distance",
+      "scope",
+      "target-scope",
+      "pref-src",
+      "belongs-to",
+      "local-address",
+      "bgp.session",
+      "bgp.as-path",
+      "bgp.origin",
+      "bgp.local-pref",
+      "bgp.med"
+    ],
+    "flags": [
+      [
+        1,
+        "X:disabled",
+        "U:unreachable",
+        "A:active"
+      ],
+      [
+        1,
+        "c:connect",
+        "s:static",
+        "r:rip",
+        "b:bgp",
+        "o:ospf",
+        "i:isis",
+        "d:dhcp",
+        "g:slaac",
+        "v:vpn"
+      ],
+      [
+        1,
+        "B:blackhole",
+        "+:ecmp"
+      ]
+    ]
+  },
+  "routing/nexthop": {
+    "reads": {
+      "immediate-gw.address": "array",
+      "immediate-gw.blackhole": "array",
+      "immediate-gw.interface-idx": "array",
+      "immediate-gw.weight": "array"
+    },
+    "order": [
+      "afi",
+      "address",
+      "scope",
+      "target-scope",
+      "check-gateway",
+      "gw-check-ok",
+      "interface-ok",
+      "bgp-vpn",
+      "immediate-gw.address",
+      "immediate-gw.weight",
+      "immediate-gw.flap-count",
+      "immediate-gw.interface-idx",
+      "immediate-gw.mpls-peer-id",
+      "immediate-gw.mpls-label",
+      "immediate-gw.blackhole"
+    ]
+  },
+  "routing/bgp/session": {
+    "style": "detail",
+    "readonly": {
+      "established": "bool",
+      "ebgp": "flag",
+      "ibgp": "flag",
+      "stopped": "flag",
+      "limit-exceeded": "flag",
+      "name": "str"
+    }
+  },
+  "routing/bgp/advertisements": {
+    "order": [
+      "peer",
+      "dst",
+      "afi",
+      "nexthop",
+      "origin",
+      "local-pref",
+      "med",
+      "as-path"
+    ]
+  },
+  "routing/filter/chain": {
+    "style": "detail",
+    "readonly": {
+      "name": "str"
+    }
+  },
+  "routing/ospf/lsa": {
+    "style": "detail",
+    "block": [
+      "body"
+    ],
+    "readonly": {
+      "type": "str",
+      "self-originated": "bool"
+    },
+    "order": [
+      "instance",
+      "area",
+      "link",
+      "type",
+      "originator",
+      "id",
+      "sequence",
+      "age",
+      "checksum",
+      "body"
+    ]
+  },
+  "routing/ospf/neighbor": {
+    "style": "detail",
+    "readonly": {
+      "state": "str"
+    }
+  },
+  "routing/bfd/session": {
+    "style": "detail",
+    "flags": [[2, "U:up", "I:inactive"]],
+    "readonly": {
+      "up": "bool"
+    },
+    "order": [
+      "multihop",
+      "vrf",
+      "remote-address",
+      "local-address",
+      "state",
+      "state-changes",
+      "uptime",
+      "desired-tx-interval",
+      "actual-tx-interval",
+      "required-min-rx",
+      "remote-min-rx",
+      "remote-min-tx",
+      "multiplier",
+      "hold-time",
+      "packets-rx",
+      "packets-tx"
+    ]
+  },
+  "routing/rip/neighbor": {
+    "style": "detail",
+    "order": [
+      "instance",
+      "address",
+      "routes",
+      "packets-total",
+      "packets-bad",
+      "entries-bad",
+      "last-update"
+    ]
+  },
+  "routing/pimsm/neighbor": {
+    "readonly": {
+      "designated-router": "bool",
+      "join-tracking": "bool"
+    }
+  },
+  "routing/isis/instance": {
+    "backend": {
+      "names": {
+        "in-filter-chain": "in-filter",
+        "l1.out-filter-chain": "l1-out-filter",
+        "l2.out-filter-chain": "l2-out-filter",
+        "l1.out-filter-select": "l1-out-select",
+        "l2.out-filter-select": "l2-out-select"
+      }
+    },
+    "required": [
+      "system-id",
+      "areas",
+      "afi"
+    ],
+    "kinds": {
+      "areas": "raw",
+      "afi": "raw"
+    },
+    "order": [
+      "name",
+      "afi",
+      "system-id",
+      "areas",
+      "vrf",
+      "areas-max",
+      "in-filter-chain",
+      "metric-type",
+      "l1.redistribute",
+      "l1.out-filter-select",
+      "l1.out-filter-chain",
+      "l1.originate-default",
+      "l1.lsp-max-age",
+      "l1.lsp-max-size",
+      "l1.lsp-update-interval",
+      "l1.lsp-refresh-interval",
+      "l2.redistribute",
+      "l2.out-filter-select",
+      "l2.out-filter-chain",
+      "l2.originate-default",
+      "l2.lsp-max-age",
+      "l2.lsp-max-size",
+      "l2.lsp-update-interval",
+      "l2.lsp-refresh-interval"
+    ],
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name",
+        "afi",
+        "areas",
+        "system-id"
+      ]
+    }
+  },
+  "routing/isis/interface-template": {
+    "kinds": {
+      "passive": "flag",
+      "ptp": "flag",
+      "ptp.hello-3way": "flag",
+      "levels": "raw"
+    },
+    "required": [
+      "instance",
+      "interfaces",
+      "levels"
+    ],
+    "order": [
+      "instance",
+      "interfaces",
+      "levels",
+      "ptp",
+      "passive",
+      "bcast.l1.hello-interval",
+      "bcast.l1.hello-interval-dr",
+      "bcast.l1.hello-multiplier",
+      "bcast.l1.priority",
+      "bcast.l1.csnp-interval",
+      "bcast.l1.psnp-interval",
+      "bcast.l1.metric",
+      "bcast.l2.hello-interval",
+      "bcast.l2.hello-interval-dr",
+      "bcast.l2.hello-multiplier",
+      "bcast.l2.priority",
+      "bcast.l2.csnp-interval",
+      "bcast.l2.psnp-interval",
+      "bcast.l2.metric",
+      "ptp.hello-interval",
+      "ptp.hello-multiplier",
+      "ptp.hello-3way",
+      "ptp.l1.csnp-interval",
+      "ptp.l1.psnp-interval",
+      "ptp.l1.metric",
+      "ptp.l2.csnp-interval",
+      "ptp.l2.psnp-interval",
+      "ptp.l2.metric"
+    ]
+  },
+  "routing/isis/interface": {
+    "style": "detail",
+    "kinds": {
+      "ptp": "flag",
+      "l1.passive": "flag",
+      "l2.passive": "flag"
+    },
+    "order": [
+      "instance",
+      "interface",
+      "ptp",
+      "hello-interval",
+      "l1.passive",
+      "l1.psnp-interval",
+      "l1.csnp-interval",
+      "l1.metric",
+      "l1.hello-interval",
+      "l1.hello-dr-interval",
+      "l1.hello-multiplier",
+      "l1.priority",
+      "l2.passive",
+      "l2.psnp-interval",
+      "l2.csnp-interval",
+      "l2.metric",
+      "l2.hello-interval",
+      "l2.hello-dr-interval",
+      "l2.hello-multiplier",
+      "l2.priority"
+    ]
+  },
+  "routing/isis/neighbor": {
+    "style": "detail",
+    "order": [
+      "instance",
+      "interface",
+      "level-type",
+      "snpa",
+      "srcid",
+      "state"
+    ]
+  },
+  "routing/isis/lsp": {
+    "style": "detail",
+    "block": [
+      "body"
+    ],
+    "kinds": {
+      "checksum": "raw",
+      "sequence": "raw"
+    },
+    "order": [
+      "instance",
+      "level",
+      "lsp-id",
+      "age",
+      "checksum",
+      "sequence",
+      "body"
+    ]
+  },
+  "routing/id": {
+    "reads": {
+      "dynamic-id": "ip",
+      "select-dynamic-id": "array"
+    },
+    "kinds": {
+      "id": "ip"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name"
+      ]
+    }
+  },
+  "routing/igmp-proxy/interface": {
+    "flags": [
+      [
+        2,
+        "X:disabled",
+        "I:inactive",
+        "D:dynamic"
+      ],
+      [
+        1,
+        "U:upstream"
+      ]
+    ]
+  },
+  "routing/pimsm/bsr/candidate": {
+    "backend": {
+      "menu": "routing/pimsm/candidate"
+    },
+    "kinds": {
+      "address": "raw"
+    }
+  },
+  "routing/pimsm/bsr/rp-candidate": {
+    "backend": {
+      "menu": "routing/pimsm/rp-candidate"
+    },
+    "kinds": {
+      "address": "raw",
+      "group": "raw"
+    }
+  },
+  "routing/pimsm/static-rp": {
+    "kinds": {
+      "group": "raw"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "instance",
+        "address",
+        "group"
+      ]
+    }
+  },
+  "routing/gmp": {
+    "backend": {
+      "names": {
+        "groups": "group"
+      }
+    },
+    "kinds": {
+      "exclude": "flag",
+      "groups": "raw",
+      "sources": "raw"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "interfaces",
+        "groups"
+      ]
+    }
+  },
+  "routing/filter/rule": {
+    "kinds": {
+      "rule": "str"
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "chain",
+        "rule"
+      ]
+    }
+  },
+  "routing/rule": {
+    "kinds": {
+      "vrf": "flag"
+    },
+    "export": {
+      "verbose": "*",
+      "unset": [
+        "realm"
+      ]
+    },
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "action"
+      ]
+    }
+  },
+  "routing/settings": {
+    "reads": {
+      "check-gateway-ping-interval": "time",
+      "check-gateway-ping-timeout": "time"
+    },
+    "kinds": {
+      "policy-rules": "list:str"
+    }
+  },
+  "routing/bfd/configuration": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled"
+      ]
+    }
+  },
+  "routing/table": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name"
+      ]
+    }
+  },
+  "routing/pimsm/instance": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "name",
+        "afi",
+        "vrf"
+      ]
+    }
+  },
+  "routing/pimsm/interface-template": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "instance",
+        "priority"
+      ]
+    }
+  },
+  "routing/rip/interface-template": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "instance",
+        "cost"
+      ]
+    }
+  },
+  "routing/rpki": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "group",
+        "address",
+        "port"
+      ]
+    }
+  },
+  "mpls/interface": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "interface"
+      ]
+    }
+  },
+  "mpls/ldp": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled"
+      ]
+    }
+  },
+  "mpls/ldp/interface": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled",
+        "interface"
+      ]
+    }
+  },
+  "mpls/ldp/accept-filter": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled"
+      ]
+    }
+  },
+  "mpls/ldp/advertise-filter": {
+    "reset": {
+      "keep": [
+        "comment",
+        "disabled"
+      ]
+    }
+  },
+  "routing/igmp-proxy": {
+    "reads": {
+      "query-interval": "time",
+      "query-response-interval": "time"
+    }
+  },
+  "routing/stats/origin": {
+    "reads": {
+      "instance-id": "num",
+      "route-count": "array",
+      "total-route-count": "num"
+    }
+  }
+}

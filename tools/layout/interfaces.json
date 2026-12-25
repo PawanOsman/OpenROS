@@ -1,0 +1,458 @@
+{
+  "interface": {
+    "reads": {
+      "mtu": "num"
+    },
+    "flags": [[2, "D:dynamic"], [1, "X:disabled"], [1, "I:inactive", "R:running"], [1, "S:slave"]],
+    "columns": [
+      "name",
+      "type",
+      "actual-mtu",
+      "l2mtu",
+      "mac-address"
+    ],
+    "order": [
+      "name",
+      "default-name",
+      "type",
+      "mtu",
+      "actual-mtu",
+      "l2mtu",
+      "vrf",
+      "mac-address",
+      "last-link-down-time",
+      "last-link-up-time",
+      "link-downs"
+    ],
+    "forms": {
+      "rx-byte": "grouped",
+      "rx-packet": "grouped",
+      "rx-drop": "grouped",
+      "rx-error": "grouped",
+      "tx-byte": "grouped",
+      "tx-packet": "grouped",
+      "tx-drop": "grouped",
+      "tx-error": "grouped",
+      "tx-queue-drop": "grouped",
+      "fp-rx-byte": "grouped",
+      "fp-tx-byte": "grouped",
+      "fp-rx-packet": "grouped",
+      "fp-tx-packet": "grouped",
+      "fp-rps-drop": "grouped"
+    },
+    "readonly": {
+      "type": "str",
+      "default-name": "str"
+    }
+  },
+  "interface/6to4": {
+    "order": ["name", "mtu", "actual-mtu", "local-address", "remote-address", "current-remote-address", "keepalive",
+              "dscp", "clamp-tcp-mss", "dont-fragment", "about", "ipsec-secret"],
+    "flags": [[2, "X:disabled"], [1, "R:running"]],
+    "auto": "6to4-tunnel",
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/bonding": {
+    "flags": [[2, "X:disabled", "R:running"]],
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    }
+  },
+  "interface/bridge/port": {
+    "defaults": {
+      "hw": "true"
+    },
+    "sparse": [
+      "hw"
+    ],
+    "readonly": {
+      "edge-port": "bool",
+      "edge-port-discovery": "bool",
+      "point-to-point-port": "bool",
+      "external-fdb-status": "bool",
+      "sending-rstp": "bool",
+      "learning": "bool",
+      "forwarding": "bool",
+      "managed": "bool",
+      "tx-bpdu": "num",
+      "rx-bpdu": "num",
+      "tx-tc": "num",
+      "rx-tc": "num",
+      "discard-transitions": "num",
+      "forward-transitions": "num",
+      "topology-changes": "num",
+      "actual-path-cost": "num",
+      "designated-cost": "num"
+    },
+    "script": {
+      "horizon": {
+        "none": 0
+      }
+    },
+    "views": {
+      "debug": {
+        "order": [
+          "interface",
+          "bridge",
+          "debug-info"
+        ]
+      },
+      "stats": {
+        "order": [
+          "interface",
+          "bridge",
+          "priority",
+          "path-cost",
+          "internal-path-cost",
+          "edge",
+          "point-to-point",
+          "learn",
+          "horizon",
+          "auto-isolate",
+          "restricted-role",
+          "restricted-tcn",
+          "pvid",
+          "frame-types",
+          "ingress-filtering",
+          "unknown-unicast-flood",
+          "unknown-multicast-flood",
+          "broadcast-flood",
+          "tag-stacking",
+          "bpdu-guard",
+          "trusted",
+          "trusted-ra",
+          "trusted-dhcpv6",
+          "mvrp-registrar-state",
+          "mvrp-applicant-state",
+          "multicast-router",
+          "fast-leave",
+          "status",
+          "port-id",
+          "role",
+          "edge-port",
+          "edge-port-discovery",
+          "point-to-point-port",
+          "external-fdb-status",
+          "sending-rstp",
+          "learning",
+          "forwarding",
+          "actual-path-cost",
+          "designated-bridge-id",
+          "designated-cost",
+          "designated-port-id",
+          "tx-bpdu",
+          "rx-bpdu",
+          "discard-transitions",
+          "forward-transitions",
+          "tx-tc",
+          "rx-tc",
+          "topology-changes"
+        ]
+      }
+    }
+  },
+  "interface/bridge/vlan": {
+    "as-listed": true
+  },
+  "interface/bridge/msti": {
+    "as-listed": true
+  },
+  "interface/bridge/port/mst-override": {
+    "as-listed": true,
+    "columns": ["interface", "identifier", "internal-path-cost"]
+  },
+  "interface/detect-internet": {
+    "backend": {
+      "names": {
+        "request-interval": "cloud-request-interval"
+      }
+    }
+  },
+  "interface/eoip": {
+    "order": ["name", "mtu", "actual-mtu", "l2mtu", "mac-address", "arp", "arp-timeout", "loop-protect",
+              "loop-protect-status", "loop-protect-send-interval", "loop-protect-disable-time", "local-address",
+              "remote-address", "current-remote-address", "tunnel-id", "keepalive", "dscp", "clamp-tcp-mss",
+              "dont-fragment", "allow-fast-path", "about", "ipsec-secret"],
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/eoipv6": {
+    "order": ["name", "mtu", "actual-mtu", "l2mtu", "mac-address", "arp", "arp-timeout", "loop-protect",
+              "loop-protect-status", "loop-protect-send-interval", "loop-protect-disable-time", "local-address",
+              "remote-address", "current-remote-address", "tunnel-id", "keepalive", "dscp", "clamp-tcp-mss",
+              "dont-fragment", "about", "ipsec-secret"],
+    "flags": [[2, "X:disabled"], [1, "R:running"]],
+    "auto": "eoipv6-",
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "always": [
+        "local-address"
+      ],
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/ethernet": {
+    "order": [
+      "name",
+      "default-name",
+      "mtu",
+      "mac-address",
+      "orig-mac-address",
+      "arp",
+      "arp-timeout",
+      "loop-protect",
+      "loop-protect-status",
+      "loop-protect-send-interval",
+      "loop-protect-disable-time",
+      "disable-running-check",
+      "auto-negotiation",
+      "advertise",
+      "speed",
+      "tx-flow-control",
+      "rx-flow-control",
+      "cable-settings"
+    ],
+    "forms": {
+      "rx-bytes": "grouped",
+      "rx-packet": "grouped",
+      "rx-broadcast": "grouped",
+      "rx-multicast": "grouped",
+      "tx-bytes": "grouped",
+      "tx-packet": "grouped",
+      "tx-broadcast": "grouped",
+      "tx-multicast": "grouped"
+    },
+    "readonly": {
+      "default-name": "str"
+    }
+  },
+  "interface/gre": {
+    "order": ["name", "mtu", "actual-mtu", "local-address", "remote-address", "current-remote-address", "keepalive",
+              "dscp", "clamp-tcp-mss", "dont-fragment", "allow-fast-path", "about", "ipsec-secret"],
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/gre6": {
+    "order": ["name", "mtu", "actual-mtu", "local-address", "remote-address", "current-remote-address", "keepalive",
+              "clamp-tcp-mss", "dont-fragment", "about", "dscp", "ipsec-secret"],
+    "flags": [[2, "X:disabled"], [1, "R:running"]],
+    "auto": "gre6-tunnel",
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "always": [
+        "local-address"
+      ],
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/ipip": {
+    "order": ["name", "mtu", "actual-mtu", "local-address", "remote-address", "current-remote-address", "keepalive",
+              "dscp", "clamp-tcp-mss", "dont-fragment", "allow-fast-path", "about", "ipsec-secret"],
+    "flags": [[2, "X:disabled"], [1, "D:dynamic"], [1, "R:running"]],
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/ipipv6": {
+    "order": ["name", "mtu", "actual-mtu", "local-address", "remote-address", "current-remote-address", "keepalive",
+              "dscp", "clamp-tcp-mss", "dont-fragment", "about", "ipsec-secret"],
+    "flags": [[2, "X:disabled"], [1, "R:running"]],
+    "auto": "ipipv6-tunnel",
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "always": [
+        "local-address"
+      ],
+      "unset": [
+        "keepalive"
+      ],
+      "unset-always": true,
+      "verbose": "*"
+    }
+  },
+  "interface/macsec": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "defaults": {
+      "cak": "",
+      "ckn": ""
+    },
+    "export": {
+      "never": [
+        "cak"
+      ]
+    },
+    "order": [
+      "name",
+      "mtu",
+      "interface",
+      "status",
+      "cak",
+      "ckn",
+      "profile"
+    ],
+    "stored": [
+      "name"
+    ]
+  },
+  "interface/macsec/profile": {
+    "ids": {
+      "first": "2"
+    }
+  },
+  "interface/macvlan": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    }
+  },
+  "interface/mesh": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "order": [
+      "name",
+      "mtu",
+      "arp",
+      "arp-timeout",
+      "mac-address",
+      "auto-mac",
+      "admin-mac",
+      "mesh-portal",
+      "hwmp-default-hoplimit",
+      "hwmp-preq-waiting-time",
+      "hwmp-preq-retries",
+      "hwmp-preq-destination-only",
+      "hwmp-preq-reply-and-forward",
+      "hwmp-prep-lifetime",
+      "hwmp-rann-interval",
+      "hwmp-rann-propagation-delay",
+      "hwmp-rann-lifetime",
+      "reoptimize-paths"
+    ]
+  },
+  "interface/veth": {
+    "flags": [[2, "X:disabled", "R:running"]],
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "export": {
+      "always": [
+        "address",
+        "dhcp",
+        "gateway",
+        "gateway6"
+      ]
+    }
+  },
+  "interface/vrrp": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "kinds": {
+      "on-backup": "raw",
+      "on-master": "raw",
+      "on-fail": "raw"
+    }
+  },
+  "interface/vxlan": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    }
+  },
+  "interface/wireguard": {
+    "ids": {
+      "space": "interface",
+      "first": "3"
+    },
+    "defaults": {
+      "listen-port": "0"
+    },
+    "sparse": [
+      "listen-port"
+    ],
+    "export": {
+      "never": [
+        "private-key"
+      ]
+    }
+  },
+  "interface/wireguard/peers": {
+    "export": {
+      "never": [
+        "private-key",
+        "preshared-key"
+      ]
+    },
+    "kinds": {
+      "allowed-address": "raw",
+      "client-address": "raw",
+      "client-allowed-address": "raw",
+      "client-dns": "raw",
+      "client-endpoint": "raw",
+      "endpoint-address": "raw",
+      "client-keepalive": "time",
+      "persistent-keepalive": "time"
+    }
+  }
+}

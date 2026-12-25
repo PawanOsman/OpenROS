@@ -60,6 +60,9 @@ class M2:
     def parse(cls, data: bytes, depth=0) -> "M2":
         if depth > 12 or len(data) > 65535:
             raise ValueError("M2 nesting or size limit exceeded")
+        if not data and depth:
+            # A field that holds an empty message, such as no address.
+            return cls()
         if data[:2] != b"M2":
             raise ValueError(f"bad M2 magic: {data[:8]!r}")
         m = cls()

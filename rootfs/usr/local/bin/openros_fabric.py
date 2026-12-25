@@ -4,8 +4,9 @@
 """Dedicated VLAN-aware MST bridges and Linux batman-adv mesh interfaces.
 
 Existing bridges, physical radios, addresses and routes stay under their
-original owners. Only explicitly enrolled managed veth and VLAN links are
-eligible as member ports. Never issue user-selected batctl subcommands.
+original owners. A dedicated bridge takes only explicitly enrolled managed veth
+and VLAN links, a mesh every Ethernet interface that is no port of another one.
+Never issue user-selected batctl subcommands.
 """
 from collections import defaultdict
 import hashlib
@@ -66,7 +67,7 @@ HINTS = {
     MESH: "Linux batman-adv over dedicated isolated links. Use BATMAN_IV or BATMAN_V, arp=enabled or disabled "
           "and a per-link ARP timer in seconds. Mesh portal advertises batman-adv gateway bandwidth. "
           "Gateway client selects a remote gateway. Provide internet service separately.",
-    PORT: "Assign an active unnumbered OpenROS veth or VLAN. Path cost is a 0–255 hard-interface penalty. "
+    PORT: "Assign an Ethernet interface that is no port of a bridge, a bond or another mesh. Path cost is a 0–255 hard-interface penalty. "
           "BATMAN_V allows a hello interval in milliseconds and bandwidth override in kbit/s. Starts disabled.",
     FDB: "Live batman-adv translation tables. Lifetime in seconds estimates time until local entry aging. "
          "Global clients follow originator announcements. Originator age is independent of client activity.",
@@ -99,6 +100,10 @@ def _vlans(row):
                 raise ValueError("Use up to 64 distinct tagged VLANs per instance")
             vids.add(vid)
     return sorted(vids)
+
+
+def _known(dev):
+    return any(_owned(dev, kind) for kind in ("batadv", "bridge"))
 
 
 def _validate(tables):
@@ -137,8 +142,8 @@ def _validate(tables):
                     raise ValueError("BATMAN_V uses a gateway switch threshold in steps of 100 kbit/s")
             else:
                 net.number(row["gateway-selection-class"], 1, 255)
-        if "arp-timeout" in row:
-            net.number(row["arp-timeout"], 1, 3600)
+        # 0: the time of the kernel.
+        net.number(row.get("arp-timeout", 0), 0, 3600)
         if "hop-penalty" in row:
             net.number(row["hop-penalty"], 0, 255)
         if row.get("admin-mac-address"):
@@ -152,8 +157,9 @@ def _validate(tables):
             port = _name(row["interface"])
             owner = row["mesh"] if kind == PORT else row["bridge"]
             key = owner, 0 if kind == PORT else net.number(row["identifier"], 1, 4094)
-            if key not in parents or not row["disabled"] and parents[key]["disabled"]:
-                raise ValueError("Create and enable the corresponding instance first")
+            if key not in parents:
+                raise ValueError(f"{port} is a port of the mesh {owner}. Remove it there first" if kind == PORT and _known(owner)
+                                 else f"There is no mesh {owner}" if kind == PORT else "Create the corresponding instance first")
             if port in {k[0] for k in parents} or uses.setdefault(port, owner) != owner or (port, key) in entries:
                 raise ValueError("A port can belong to only one fabric device and once per instance")
             entries.add((port, key))
@@ -182,6 +188,8 @@ def _validate(tables):
         raise ValueError("Limit of 512 MST port VLAN memberships")
 
 
+# What a new batman-adv device does.
+MESH_USUAL = {"arp": "enabled", "fragmentation": True, "distributed-arp": True, "hop-penalty": 30, "originator-interval": 1000, "mtu": 1500}
 DB = provider.Database("fabric", SCHEMAS, DEFAULTS, SINGLE, _validate)
 validate_settings = DB.validate_settings
 
@@ -193,11 +201,14 @@ def _plans(tables):
             plan = result.setdefault(row["bridge"], {"kind": "bridge", "ports": [], "vlans": {}})
             plan["vlans"][row["identifier"]] = _vlans(row)
     for row in tables[MESH]:
-        if not row["disabled"]:
-            result[row["name"]] = {"kind": "batadv", "params": {k:v for k,v in row.items() if k != "comment"}, "ports": []}
+        # The device of a disabled mesh stays, since addresses and other settings name it.
+        result[row["name"]] = {"kind": "batadv", "params": {k:v for k,v in row.items() if k != "comment"}, "ports": []}
+    # The ports of a disabled mesh or instance wait until it is enabled.
+    active = {(row["name"], 0) for row in tables[MESH] if not row["disabled"]}
+    active |= {(row["bridge"], row["identifier"]) for row in tables[INSTANCE] if not row["disabled"]}
     for path in (OVERRIDE, PORT):
         for row in tables[path]:
-            if not row["disabled"]:
+            if not row["disabled"] and (row.get("bridge", row.get("mesh")), row.get("identifier", 0)) in active:
                 result[row.get("bridge", row.get("mesh"))]["ports"].append({k:v for k,v in row.items() if k != "comment"})
     return result
 
@@ -318,15 +329,32 @@ def _monitor():
         time.sleep(1)
 
 
+def _off(plan):
+    return plan["kind"] == "batadv" and plan["params"]["disabled"]
+
+
 def owns(dev):
     if not DB.path.exists():
         return False
     active = _plans(DB.load())
-    return dev in active or any(dev in _ports(p) for p in active.values())
+    return dev in active and not _off(active[dev]) or any(dev in _ports(p) for p in active.values())
+
+
+def meshed(dev):
+    """Whether this is a port of a mesh, which carries the frames of the mesh and nothing else changes on it."""
+    return DB.path.exists() and any(plan["kind"] == "batadv" and dev in _ports(plan) for plan in _plans(DB.load()).values())
+
+
+def held(dev):
+    """Whether this is a port of a fabric or a bridge of its own. A mesh interface is used as any other."""
+    if not DB.path.exists():
+        return False
+    active = _plans(DB.load())
+    return active.get(dev, {}).get("kind") == "bridge" or any(dev in _ports(p) for p in active.values())
 
 
 def check_detach(devices):
-    if DB.path.exists() and any(owns(dev) for dev in devices):
+    if any(held(dev) for dev in devices):
         raise ValueError("Disable the corresponding mesh or MST attachment first")
 
 
@@ -336,7 +364,9 @@ def _tag(dev, kind):
 
 def _owned(dev, kind):
     try:
-        return (SYS / dev / "ifalias").read_text().strip() == _tag(dev, kind)
+        mark = (SYS / dev / "ifalias").read_text().strip()
+        # A mesh keeps its device, and with it the mark, when it gets another name.
+        return mark.startswith(_tag("", kind)) if kind == "batadv" else mark == _tag(dev, kind)
     except OSError:
         return False
 
@@ -395,8 +425,33 @@ def _preflight(dev, old, new):
         if _master(port) and (not old or _master(port) != dev or port not in _ports(old)):
             raise ValueError("The fabric port is already attached")
         _idle(port, cfg, link)
-        if new["kind"] == "batadv" and int(link["mtu"]) < new["params"]["mtu"] + 64:
-            raise ValueError("Allow at least 64 bytes for mesh overhead")
+
+
+def _free(port, dev, plan):
+    """Refuse an interface that cannot carry the frames of a mesh."""
+    from openros_wifi_ports import reserved
+    from openros_lines import owns as lines
+    from openros_flow import check_detach as check_flow
+    if not (SYS / port).exists():
+        raise ValueError(f"There is no interface {port}")
+    if _get(SYS / port / "type") != "1" or port == "lo" or (SYS / port / "bridge").exists() or "DEVTYPE=vrf" in _get(SYS / port / "uevent"):
+        raise ValueError(f"{port} carries no Ethernet frames of its own")
+    if _master(port) not in ("", dev) or net.load()["ports"].get(port):
+        raise ValueError(f"{port} is a port of another interface already")
+    if reserved(port) or lines(port):
+        raise ValueError(f"Another service has {port} for itself")
+    check_flow({port})
+    # A mesh that may split its frames, which is the usual case, works on links with the MTU of its own.
+    if int(_get(SYS / port / "mtu")) < (plan["params"]["mtu"] + 64 if plan["params"].get("fragmentation") is False else 1280):
+        raise ValueError("Allow at least 64 bytes for mesh overhead")
+
+
+def _unused(dev, cfg):
+    if (any(dev in cfg[key] for key in ("ports", "dhcp", "dhcp-clients", "servers", "queues"))
+            or any(owner == dev for owner, _ in cfg["addresses"]) or any(row.get("interface") == dev for row in cfg["routes"])
+            or any(link.get("link") == dev for link in cfg["links"].values()) or _master(dev)):
+        raise ValueError("Remove the addresses, routes and ports of this mesh first")
+    net.check_features({dev})
 
 
 def _delete(dev, plan):
@@ -477,8 +532,11 @@ def _update_states(dev, before, after, *, fail_closed=False):
         raise
 
 
+ARP_TIMER = Path("/proc/sys/net/ipv4/neigh")
+
+
 def _arp_timer(dev):
-    return Path("/proc/sys/net/ipv4/neigh") / _name(dev) / "base_reachable_time_ms"
+    return ARP_TIMER / _name(dev) / "base_reachable_time_ms"
 
 
 def _mesh_info(dev):
@@ -509,63 +567,180 @@ def _gateway(dev, params):
             raise ValueError("Kernel did not apply gateway selection class")
 
 
-def _mesh(dev, plan):
-    params = plan["params"]
-    if params.get("admin-mac-address"):
+def _mesh(dev, plan, before=None):
+    """Give the device its settings. before: the plan it has, or None for a new one."""
+    params, old = {**MESH_USUAL, **plan["params"]}, {**MESH_USUAL, **(before or {"params": {}})["params"]}
+    changed = {key for key in params.keys() | old.keys() if params.get(key) != old.get(key)}
+    if params.get("admin-mac-address") and "admin-mac-address" in changed:
         net.command("ip", "link", "set", "dev", dev, "address", params["admin-mac-address"])
-    if "arp" in params:
+    if "arp" in changed:
         net.command("ip", "link", "set", "dev", dev, "arp", "on" if params["arp"] == "enabled" else "off")
-    if "arp-timeout" in params:
+    if "arp-timeout" in changed:
         timer = _arp_timer(dev)
-        value = str(params["arp-timeout"] * 1000)
+        value = str(params["arp-timeout"] * 1000) if params.get("arp-timeout") else _get(ARP_TIMER / "default/base_reachable_time_ms")
         timer.write_text(value + "\n")
         if timer.read_text().strip() != value:
             raise ValueError("Unable to confirm mesh ARP reachability timer")
-    for field, option in (("fragmentation", "fragmentation"), ("distributed-arp", "distributed_arp_table"),
-                          ("bridge-loop-avoidance", "bridge_loop_avoidance"), ("hop-penalty", "hop_penalty")):
-        if field in params:
+    for field, option in (("fragmentation", "fragmentation"), ("distributed-arp", "distributed_arp_table"), ("hop-penalty", "hop_penalty"),
+                          ("originator-interval", "orig_interval")):
+        if field in changed:
             net.command("batctl", "meshif", dev, option, int(params[field]))
-    for row in plan["ports"]:
-        port = row["interface"]
-        net.command("ip", "link", "set", "dev", port, "master", dev)
-        if row["path-cost"]:
-            net.command("batctl", "hardif", port, "hop_penalty", row["path-cost"])
-        if "hello-interval" in row:
-            net.command("batctl", "hardif", port, "elp_interval", row["hello-interval"])
-        if "throughput-kbit" in row:
-            net.command("batctl", "hardif", port, "throughput_override", str(row["throughput-kbit"]) + "kbit")
-    net.command("batctl", "meshif", dev, "orig_interval", params["originator-interval"])
-    net.command("ip", "link", "set", "dev", dev, "mtu", params["mtu"])
-    if params.get("mesh-portal") or params.get("gateway-client"):
+    _loops(dev, params, net.load())
+    if str(params["mtu"]) != _get(SYS / dev / "mtu"):
+        net.command("ip", "link", "set", "dev", dev, "mtu", params["mtu"])
+    if changed & {"mesh-portal", "gateway-client", "gateway-down-kbit", "gateway-up-kbit", "gateway-selection-class"}:
         _gateway(dev, params)
+    net.command("ip", "link", "set", "dev", dev, "down" if params["disabled"] else "up")
 
 
-def _create(dev, plan):
+def _loops(dev, params, cfg):
+    """Loop avoidance is for a mesh that is a port of a bridge. It keeps every broadcast back for the first half a minute,
+    so a mesh with addresses of its own works without it unless somebody asked for it."""
+    net.command("batctl", "meshif", dev, "bridge_loop_avoidance", int(params.get("bridge-loop-avoidance", dev in cfg["ports"])))
+
+
+def bridged(dev, cfg):
+    """Follow a mesh interface that joins a bridge or leaves it. The caller has the network lock."""
+    plan = _plans(DB.load()).get(dev) if DB.path.exists() else None
+    if plan and plan["kind"] == "batadv" and _owned(dev, "batadv"):
+        _loops(dev, plan["params"], cfg)
+
+
+def _mesh_ports(dev, plan, before=None, attempt=False):
+    """Give the mesh its ports. attempt: one that cannot be used now does not keep the others from working."""
+    was = {row["interface"]: row for row in before["ports"]} if before else {}
+    wanted = {row["interface"]: row for row in plan["ports"]}
+    for path in SYS.glob("*/master"):
+        port = path.parent.name
+        if _master(port) == dev and port not in wanted:
+            net.command("ip", "link", "set", "dev", port, "nomaster")
+    settings = net.load()["settings"]
+    for port, row in wanted.items():
+        try:
+            joined = _master(port) != dev
+            if joined:
+                _free(port, dev, plan)
+                net.command("ip", "link", "set", "dev", port, "master", dev)
+                if not net.yes(settings.get(port, {}).get("disabled", "no")):
+                    net.command("ip", "link", "set", "dev", port, "up")
+            if not joined and was.get(port) == row:
+                continue
+            net.command("batctl", "hardif", port, "hop_penalty", row["path-cost"])
+            if "hello-interval" in row:
+                net.command("batctl", "hardif", port, "elp_interval", row["hello-interval"])
+            if "throughput-kbit" in row:
+                net.command("batctl", "hardif", port, "throughput_override", str(row["throughput-kbit"]) + "kbit")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if not attempt:
+                raise
+            print(f"OpenROS: {port} is not in the mesh {dev}: {exc}", file=sys.stderr)
+
+
+def _algorithm(plan):
+    return plan["params"].get("routing-algorithm", "BATMAN_IV")
+
+
+def _new_mesh(dev, plan, index=""):
+    cfg = net.load()
+    if dev in cfg["links"] or any(entry.get("peer") == dev for entry in cfg["links"].values()):
+        raise ValueError("Choose an unused fabric name")
+    net.command("ip", "link", "add", *(["index", index] if index else []), "name", dev, "type", "batadv", "ra", _algorithm(plan))
+    # The kernel drops an alias given while a device is made.
+    net.command("ip", "link", "set", "dev", dev, "alias", _tag(dev, "batadv"))
+
+
+def _mesh_apply(dev, old, new, *, starting=False):
+    """Bring one mesh in step with its settings. Addresses, routes and other settings on it stay."""
+    if new is None:
+        if (SYS / dev).exists():
+            _unused(dev, net.load())
+            _delete(dev, old)
+        return
+    there = (SYS / dev).exists()
+    if there and not _owned(dev, "batadv"):
+        raise ValueError("An existing interface cannot be adopted as a fabric")
+    before, index = old if there else None, _get(SYS / dev / "ifindex")
+    again = before is not None and _algorithm(before) != _algorithm(new)
+    if again:
+        # The kernel fixes the protocol when it makes the device.
+        cfg = net.load()
+        if any(link.get("link") == dev for link in cfg["links"].values()):
+            raise ValueError("Remove the interfaces made on this mesh first")
+        net.check_features({dev})
+        net.check_clients(cfg, {dev})
+        net.command("ip", "link", "del", "dev", dev)
+        before = None
+    try:
+        if again or not there:
+            _new_mesh(dev, new, index if again else "")
+        _mesh(dev, new, before)
+        _mesh_ports(dev, new, before, starting)
+    except Exception:
+        if not there and (SYS / dev).exists():
+            _delete(dev, new)
+        raise
+    if not starting and (again or not there):
+        import openros_interfaces
+        cfg = net.load()
+        net.restore_link(cfg, dev)
+        openros_interfaces.join(dev)
+
+
+def _create(dev, plan, index=""):
     kind = plan["kind"]
-    options = []
-    if kind == "bridge":
-        options = ["stp_state", "0", "vlan_filtering", "1", "vlan_default_pvid", "0",
-                   "vlan_stats_enabled", "1", "vlan_stats_per_port", "1"]
-    elif "routing-algorithm" in plan["params"]:
-        options = ["ra", plan["params"]["routing-algorithm"]]
-    net.command("ip", "link", "add", "name", dev, "alias", _tag(dev, kind), "type", kind, *options)
+    options = ["stp_state", "0", "vlan_filtering", "1", "vlan_default_pvid", "0",
+               "vlan_stats_enabled", "1", "vlan_stats_per_port", "1"]
+    # A device that is made again keeps its number, since other settings and open windows refer to it.
+    net.command("ip", "link", "add", *(["index", index] if index else []), "name", dev, "type", kind, *options)
+    try:
+        # The kernel drops an alias given while a device is made.
+        net.command("ip", "link", "set", "dev", dev, "alias", _tag(dev, kind))
+    except ValueError:
+        net.command("ip", "link", "del", "dev", dev)
+        raise
     try:
         if not _owned(dev, kind):
             raise ValueError("Kernel did not assign the fabric ownership marker")
         initial = _fixed_plan(plan, {}) if _protected(plan) else plan
-        (_bridge if kind == "bridge" else _mesh)(dev, initial)
+        _bridge(dev, initial)
         net.command("ip", "link", "set", "dev", dev, "up")
-        if kind == "bridge":
-            _assert_states(dev, initial)
-            if _protected(plan):
-                _reselect(dev, plan, initialize=True)
+        _assert_states(dev, initial)
+        if _protected(plan):
+            _reselect(dev, plan, initialize=True)
     except Exception:
         _delete(dev, plan)
         raise
 
 
-def _apply(tables, previous):
+def _apply(tables, previous, *, starting=False):
     old, new = _plans(previous), _plans(tables)
+    changed = sorted(dev for dev in old.keys() | new.keys() if old.get(dev) != new.get(dev))
+    kinds = {dev: (new.get(dev) or old[dev])["kind"] for dev in changed}
+    done = []
+    try:
+        for dev in (dev for dev in changed if kinds[dev] == "batadv"):
+            done.append(dev)
+            try:
+                _mesh_apply(dev, old.get(dev), new.get(dev), starting=starting)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if not starting:
+                    raise
+                print(f"OpenROS: the mesh {dev} does not start: {exc}", file=sys.stderr)
+        _apply_bridges({dev: plan for dev, plan in old.items() if plan["kind"] == "bridge"},
+                       {dev: plan for dev, plan in new.items() if plan["kind"] == "bridge"})
+    except Exception:
+        failed = []
+        for dev in reversed(done):
+            try:
+                _mesh_apply(dev, new.get(dev), old.get(dev))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                failed.append(dev)
+        if failed:
+            raise ValueError("Review fabric rollback on " + ",".join(failed)) from None
+        raise
+
+
+def _apply_bridges(old, new):
     if any(_protected(plan) for plan in new.values()):
         provider.worker(__file__, "fabric")
     changed = sorted(dev for dev in old.keys() | new.keys() if old.get(dev) != new.get(dev))
@@ -575,6 +750,7 @@ def _apply(tables, previous):
         dev = changed[0]
         return _update_states(dev, old[dev], new[dev])
     removed, created = [], []
+    numbers = {dev: _get(SYS / dev / "ifindex") for dev in changed if dev in old}
     try:
         for dev in changed:
             if dev in old:
@@ -582,7 +758,7 @@ def _apply(tables, previous):
                 removed.append(dev)
         for dev in changed:
             if dev in new:
-                _create(dev, new[dev])
+                _create(dev, new[dev], numbers.get(dev))
                 created.append(dev)
     except Exception:
         failed = []
@@ -593,7 +769,7 @@ def _apply(tables, previous):
                 failed.append(dev)
         for dev in removed:
             try:
-                _create(dev, old[dev])
+                _create(dev, old[dev], numbers.get(dev))
             except Exception:
                 failed.append(dev)
         if failed:
@@ -605,7 +781,13 @@ def _query(dev, operation):
     if operation not in ("originators_json", "transtable_global_json", "transtable_local_json", "neighbors_json",
                          "gateways_json", "hardifs_json"):
         raise ValueError("Unsupported mesh view")
-    rows = json.loads(net.command("batctl", "meshif", dev, operation))
+    try:
+        rows = json.loads(net.command("batctl", "meshif", dev, operation))
+    except ValueError as exc:
+        # A mesh without an active port has empty tables, which batctl prints and then reports as a failure.
+        if str(exc) != "[]":
+            raise
+        rows = []
     if not isinstance(rows, list) or len(rows) > 8192:
         raise ValueError("Unsupported mesh table size or format")
     return rows
@@ -895,9 +1077,21 @@ def change(path, verb, attrs):
         return DB.change(path, verb, attrs, apply=_apply)
 
 
+def prepare():
+    """Make the devices of the meshes before the network settings that name them. Their ports follow in boot()."""
+    if DB.path.exists():
+        with provider.locked(DB.name):
+            for dev, plan in _plans(DB.load()).items():
+                if plan["kind"] == "batadv":
+                    try:
+                        _mesh_apply(dev, None, {**plan, "ports": []}, starting=True)
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        print(f"OpenROS: the mesh {dev} does not start: {exc}", file=sys.stderr)
+
+
 def boot():
     with provider.locked("network"), provider.locked(DB.name):
-        _apply(DB.load(), DB.empty()["tables"])
+        _apply(DB.load(), DB.empty()["tables"], starting=True)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:

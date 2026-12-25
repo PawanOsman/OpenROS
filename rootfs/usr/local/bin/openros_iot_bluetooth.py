@@ -59,7 +59,7 @@ HINTS = {
     SCANNERS: "Passive Linux LE events from enabled whitelist entries. Interval and Window in ms gate local event acceptance. "
               "Choose off, keep-newest, keep-oldest, keep-unique or recent per scanner. Recent uses Duplicate Timeout "
               "in seconds, default 30. Own Address shows the local adapter identity. No controller scanning is initiated.",
-    STRUCT: "Use name, short-name, uuid16/32/128 (comma-separated hex), service16/32/128 (wire order hex), "
+    STRUCT: "Use name, short-name, uuid16/32/128 (comma-separated hex), service16/32/128 and manufacturer (wire order hex), "
             "appearance (four hex digits), tx-power (signed dBm), battery (percentage), or flags=04 for LE-only.",
     ADS: "Use a dedicated, already powered LE adapter with Connectable off. Comma-separated structures. "
          "One non-connectable beacon per controller, up to 31 bytes. Set both intervals in ms, "
@@ -119,6 +119,8 @@ def encode(row):
         data = bytes.fromhex(value)
         if len(data) < size:
             raise ValueError("The service identifier is incomplete")
+    elif kind == "manufacturer" and re.fullmatch(r"(?:[0-9a-fA-F]{2}){2,29}", value):
+        code, data = 0xff, bytes.fromhex(value)
     elif kind == "tx-power" and re.fullmatch(r"-?[0-9]{1,3}", value) and -127 <= int(value) <= 127:
         code, data = 0x0a, struct.pack("b", int(value))
     elif kind == "battery" and re.fullmatch(r"[0-9]{1,3}", value) and int(value) <= 100:

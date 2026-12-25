@@ -1,0 +1,252 @@
+{
+  "ppp/profile": {
+    "order": ["name", "local-address", "remote-address", "remote-ipv6-prefix-pool", "remote-ipv6-prefix-reuse", "dhcpv6-pd-pool", "dhcpv6-use-radius", "dhcpv6-lease-time", "bridge", "bridge-port-priority", "bridge-path-cost", "bridge-horizon", "bridge-learning", "bridge-port-vid", "bridge-port-trusted", "session-timeout", "idle-timeout", "use-ipv6", "use-mpls", "use-compression", "use-encryption", "only-one", "change-tcp-mss", "use-upnp", "rate-limit", "insert-queue-before", "parent-queue", "queue-type", "incoming-filter", "outgoing-filter", "address-list", "interface-list", "dns-server", "wins-server", "on-up", "on-down"],
+    "reads": {"address-list": "array"},
+    "defaults": {
+      "default": "false",
+      "address-list": "",
+      "on-up": "",
+      "on-down": ""
+    },
+    "kinds": {
+      "session-timeout": "time",
+      "idle-timeout": "time",
+      "remote-address": "raw",
+      "local-address": "raw",
+      "dns-server": "raw"
+    },
+    "stored": ["use-compression", "use-mpls", "use-upnp", "change-tcp-mss"],
+    "backend": {
+      "names": {}
+    }
+  },
+  "ppp/secret": {
+    "defaults": {
+      "caller-id": "",
+      "routes": "",
+      "ipv6-routes": "",
+      "last-logged-out": "1970-01-01 00:00:00"
+    }
+  },
+  "ppp/active": {
+    "ids": {"first": "80000000"},
+    "as-listed": true,
+    "defaults": {"limit-bytes-in": "0", "limit-bytes-out": "0", "radius": "false"},
+    "kinds": {},
+    "readonly": {
+      "session-id": "raw",
+      "uptime": "time"
+    }
+  },
+  "ppp/l2tp-secret": {
+    "kinds": {
+      "address": "raw"
+    }
+  },
+  "interface/pppoe-client": {
+    "kinds": {"user": "str", "service-name": "str", "ac-name": "str"},
+    "defaults": {
+      "ac-name": "",
+      "service-name": "",
+      "user": "",
+      "invalid": "false",
+      "running": "false"
+    },
+    "when": {
+      "default-route-distance": [
+        "add-default-route",
+        "true"
+      ]
+    }
+  },
+  "interface/ppp-client": {
+    "kinds": {"user": "str", "phone": "str", "modem-init": "str"},
+    "defaults": {
+      "modem-init": "",
+      "phone": "",
+      "user": "",
+      "running": "false"
+    }
+  },
+  "interface/ppp-server": {
+    "flags": [[2, "X:disabled"], [1, "R:running"]],
+    "defaults": {
+      "modem-init": "",
+      "running": "false"
+    }
+  },
+  "interface/l2tp-client": {
+    "auto": "l2tp-out",
+    "when": {
+      "default-route-distance": [
+        "add-default-route",
+        "true"
+      ]
+    },
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/l2tp-server": {
+    "flags": [[2, "X:disabled"], [1, "D:dynamic"], [1, "R:running"]],
+    "auto": "l2tp-in",
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/l2tp-ether": {
+    "flags": [[2, "X:disabled", "D:dynamic", "R:running"], [1, "u:unmanaged"]],
+    "auto": "l2tp-ether",
+    "order": ["name", "mtu", "connect-to", "mac-address", "use-ipsec", "ipsec-secret", "allow-fast-path", "l2tp-proto-version", "circuit-id", "cookie-length", "digest-hash", "use-l2-specific-sublayer", "local-address", "local-tunnel-id", "local-session-id", "remote-tunnel-id", "remote-session-id", "peer-cookie", "send-cookie", "unmanaged-mode"],
+    "kinds": {
+      "peer-cookie": "str",
+      "send-cookie": "str"
+    },
+    "defaults": {
+      "circuit-id": "",
+      "running": "false",
+      "unmanaged": "false"
+    },
+    "stored": [
+      "circuit-id"
+    ]
+  },
+  "interface/pppoe-server/server": {
+    "defaults": {
+      "pppoe-over-vlan-range": "",
+      "service-name": "",
+      "invalid": "false"
+    }
+  },
+  "interface/ovpn-client": {
+    "flags": [[2, "X:disabled"], [1, "R:running", "H:hw-crypto"]],
+    "defaults": {
+      "disconnect-notify": "true",
+      "hw-crypto": "false",
+      "running": "false"
+    },
+    "when": {"disconnect-notify": ["protocol", "udp"]},
+    "kinds": {
+      "connect-to": "raw"
+    },
+    "backend": {
+      "names": {
+        "route-nopull": "don-t-add-pushed-routes-route-nopull"
+      }
+    }
+  },
+  "ip/ipsec/key/rsa": {
+    "units": {"key-size": "-bit"}
+  },
+  "interface/ovpn-server/server": {
+    "defaults": {
+      "push-routes": "",
+      "push-routes-ipv6": "",
+      "inactive": "false"
+    },
+    "backend": {
+      "names": {
+        "auth": "authentication",
+        "ipv6-prefix-len": "server-ipv6-prefix-length",
+        "reneg-sec": "key-renegotiate-sec",
+        "user-auth-method": "user-authentication-method"
+      }
+    },
+    "kinds": {
+      "netmask": "num"
+    }
+  },
+  "interface/pptp-client": {
+    "defaults": {
+      "running": "false"
+    },
+    "when": {
+      "default-route-distance": [
+        "add-default-route",
+        "true"
+      ]
+    }
+  },
+  "interface/sstp-client": {
+    "flags": [[2, "X:disabled"], [1, "R:running", "H:hw-crypto"]],
+    "defaults": {
+      "running": "false",
+      "hw-crypto": "false"
+    },
+    "when": {
+      "default-route-distance": [
+        "add-default-route",
+        "true"
+      ]
+    }
+  },
+  "interface/ovpn-server": {
+    "flags": [[2, "X:disabled"], [1, "D:dynamic"], [1, "R:running", "H:hw-crypto"]],
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/pptp-server": {
+    "readonly": {"encoding": "str"},
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/sstp-server": {
+    "flags": [[2, "X:disabled"], [1, "D:dynamic"], [1, "R:running", "H:hw-crypto"]],
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "interface/pppoe-server": {
+    "readonly": {"encoding": "str"},
+    "flags": [[2, "X:disabled"], [1, "D:dynamic"], [1, "R:running"]],
+    "defaults": {
+      "running": "false"
+    }
+  },
+  "ip/ipsec/peer": {
+    "defaults": {"dynamic": "false"},
+    "kinds": {
+      "port": "num",
+      "address": "raw",
+      "local-address": "raw"
+    },
+    "auto-by-id": "own"
+  },
+  "ip/ipsec/identity": {
+    "defaults": {
+      "dynamic": "false"
+    }
+  },
+  "ip/ipsec/policy": {
+    "kinds": {
+      "src-address": "raw",
+      "dst-address": "raw"
+    },
+    "defaults": {
+      "sa-dst-address": "0.0.0.0",
+      "group": "default"
+    },
+    "sparse": ["action", "dst-port", "group", "ipsec-protocols", "level", "sa-dst-address", "sa-src-address", "src-port"]
+  },
+  "ip/ipsec/policy/group": {
+    "defaults": {
+      "default": "false"
+    }
+  },
+  "ip/ipsec/mode-config": {
+    "quiet": {"responder": "true"},
+    "order": ["name", "responder", "src-address-list", "connection-mark", "use-responder-dns", "address-pool", "address-prefix-length", "split-include", "split-dns", "system-dns", "static-dns", "address"],
+    "kinds": {
+      "src-address-list": "raw",
+      "address-pool": "raw",
+      "static-dns": "raw"
+    }
+  },
+  "interface/vpls": {
+    "defaults": {
+      "running": "false"
+    }
+  }
+}

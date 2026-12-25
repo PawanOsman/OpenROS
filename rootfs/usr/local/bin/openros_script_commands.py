@@ -40,17 +40,17 @@ EXTRA = {
     "ip/dhcp-server/lease": ("add set remove", "mac-address address server", "mac-address"),
     "ip/dhcp-server/network": ("add set remove", "address gateway dns-server dns", "address"),
     "ip/pool": ("add set remove", "name ranges", "name"),
-    "ip/dns": ("set", "servers allow-remote-requests", ""),
-    "ipv6/address": ("add remove", "interface address", "interface address"),
+    "ip/dns": ("set", "servers allow-remote-requests max-udp-packet-size query-server-timeout query-total-timeout"
+                      " max-concurrent-queries max-concurrent-tcp-sessions cache-size cache-max-ttl address-list-extra-time"
+                      " use-doh-server verify-doh-cert doh-max-server-connections doh-max-concurrent-queries doh-timeout vrf", ""),
     "ipv6/route": ("add remove set", "dst-address gateway interface", "dst-address"),
     "ip/route": ("add remove set", "dst-address gateway interface", "dst-address"),
-    "queue/simple": ("add set", "target name max-limit", "target"),
 }
 READ = {"find", "get", "print"}
 SAMPLE = SAMPLE_VERBS
 WRITE = {"add", "set", "remove", "enable", "disable", "comment"}
 SECRET = {"password", "passphrase", "private-key", "preshared-key", "secret", "key", "psk"}
-HOOKS = {"lease-script", "on-event", "on-alert", "on-up", "on-down",
+HOOKS = {"lease-script", "binding-script", "on-event", "on-alert", "on-up", "on-down",
          "up-script", "down-script", "test-script", "script"}
 MONITOR = {
     "interface/wifi/network/radio", "interface/wifi/freq-usage", "interface/wireless/freq-usage",
@@ -176,8 +176,6 @@ def _rows(base):
         return [r for r in values if r.get("type") == LINKS[base]]
     if base in COMMON or base == "interface/ethernet":
         values = management.rows_for(base)
-    elif base == "ipv6/address":
-        values = management.rows_for("ipv6/address")
     elif base in EXTRA:
         values = management.cli(*base.split("/"), "print")
     else:
@@ -573,9 +571,11 @@ def _change(base, verb, attrs, row):
                 raise ValueError("choose a supported virtual interface type")
             _check(attrs, (LINK_FIELDS[kind] + " name disabled").split(), ["name"])
             return _cli(base, verb, attrs)
+        if row and verb == "set" and attrs.get("name", row["name"]) != row["name"]:
+            from openros_rename import follow
+            return {"name": follow(row, attrs, lambda others: _change(
+                base, verb, {key: management.scalar(value) for key, value in others.items()}, row))}
         if row:
-            if "name" in attrs:
-                raise ValueError("interface renaming is unavailable")
             attrs["name"] = row["name"]
         if verb == "remove":
             _check(attrs, {"name"}, {"name"})
@@ -617,15 +617,10 @@ def _change(base, verb, attrs, row):
             if not row or not (attrs.keys() & {"gateway", "interface"}):
                 raise ValueError("route set requires a selector and a new gateway or interface")
             verb = "add"  # The network CLI uses ip route replace.
-    if base == "queue/simple" and verb == "set":
-        if not row:
-            raise ValueError("queue set requires a selector")
-        attrs = {**{key: row[key] for key in fields.split()}, **attrs}
-        verb = "add"
     return _cli(base, verb, attrs)
 
 
-def command(words: list[str], *, write=True, event=False):
+def command(words: list[str], *, write=True):
     """Execute a single parsed statement. Caller handles scripts and scheduling."""
     if not words or len(words) > 96 or any(not isinstance(w, str) or not w.isprintable()
                                            or len(w) > 2048 for w in words):
@@ -663,8 +658,6 @@ def command(words: list[str], *, write=True, event=False):
         raise ValueError("Expected a DHCP operation")
     if not write:
         raise ValueError("script policy denies configuration changes")
-    if event and (base.startswith(("ip/dhcp-", "ipv6/dhcp-", "ip/dns/")) or base in ("ip/pool", "ip/dns")):
-        raise ValueError("event handlers cannot change DHCP or DNS configuration")
     if verb == "comment":
         if len(args) != 2 or base in SINGLE:
             raise ValueError("expected comment <item> <text>")

@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
 """Read local Linux link observations and controller-owned BSS state."""
+import ipaddress
 import re
+import subprocess
 import time
 from collections import Counter
 from datetime import datetime, timezone
 
 import openros_provider as provider
 import openros_wifi as wifi
+import openros_wifi_monitor as monitor
 import openros_wifi_reports as reports
 
 SCAN = "interface/wifi/scan"
@@ -17,6 +20,8 @@ CAP = "caps-man/caps-scanner"
 LEGACY = "interface/wireless/scanner"
 SNOOP = "interface/wireless/wireless-snooper"
 OPTIONS = SNOOP + "-settings"
+SNIFF = "interface/wireless/sniffer"
+ALIGN = "interface/wireless/align"
 SINGLE = {OPTIONS}
 BASE = "!interface !address !ssid !channel !frequency !security !signal !sta-count !source !last-seen"
 SIGNAL = " !signal-strength !noise-floor !signal-to-noise !radio-name !routeros-version"
@@ -30,6 +35,11 @@ SCHEMAS = {
     OPTIONS: ("set", "?multiple-channels #channel-time ?receive-errors"),
     SNOOP: ("refresh", BASE + " !of-freq !of-traf !bandwidth !networks !stations !rx-ms !tx-ms !errors !interval-ms"),
 }
+# Settings of tools that only WinBox shows. They have no menu of their own yet.
+TOOLS = {
+    SNIFF: ("set", "?multiple-channels #channel-time ?only-headers ?receive-errors #memory-limit file-name #file-limit "
+            "?streaming-enabled streaming-server #streaming-max-rate"),
+    ALIGN: ("set", "?active-mode #frame-size #frames-per-second ?receive-all ?ssid-all filter-mac")}
 HINTS = {p: "Reads managed APs and current wireless associations. No radio retuning or off-network discovery."
          for p in SCHEMAS}
 HINTS[CAP] = "Live enrolled CAPs, their assigned configurations and associated station signal."
@@ -38,17 +48,51 @@ HINTS[SNOOP] = "Channel utilization uses driver survey deltas. Bandwidth is loca
 
 
 def _validate(t):
-    if not 20 <= t[OPTIONS][0]["channel-time"] <= 1000:
-        raise ValueError("Choose a sampling interval of 20 to 1000 ms")
+    capture, align = t[SNIFF][0], t[ALIGN][0]
+    if not 20 <= t[OPTIONS][0]["channel-time"] <= 1000 or not 20 <= capture["channel-time"] <= 60000:
+        raise ValueError("Choose a channel time of 20 to 1000 ms, or up to a minute for the sniffer")
+    if not 1 <= capture["memory-limit"] <= 65536 or not 1 <= capture["file-limit"] <= 1048576 or capture["streaming-max-rate"] < 0:
+        raise ValueError("Use 1-65536 KiB of memory and 1-1048576 KiB of disk")
+    if capture["file-name"] and not monitor.FILE_NAME.fullmatch(capture["file-name"]):
+        raise ValueError("Use a simple file name of letters, digits, dots and dashes")
+    try:
+        server = ipaddress.IPv4Address(capture["streaming-server"])
+    except ValueError:
+        raise ValueError("Enter the address of the streaming server") from None
+    if capture["streaming-enabled"] and (not int(server) or server.is_multicast):
+        raise ValueError("Enter the address of the streaming server")
+    if not 200 <= align["frame-size"] <= 1500 or not 1 <= align["frames-per-second"] <= 100:
+        raise ValueError("Use frames of 200 to 1500 bytes and 1 to 100 of them per second")
+    if align["filter-mac"] and not wifi.MAC.fullmatch(align["filter-mac"]):
+        raise ValueError("Enter one MAC address in lower case")
 
 
-DB = provider.Database("radio-observations", SCHEMAS, {OPTIONS: {
-    "multiple-channels": False, "channel-time": 100, "receive-errors": False}}, SINGLE, _validate)
+class Settings(provider.Database):
+    def validate_settings(self, data):
+        # Files of an earlier version have no tables for the sniffer and the alignment.
+        if isinstance(data, dict) and isinstance(data.get("tables"), dict) and OPTIONS in data["tables"]:
+            for path, rows in self.empty()["tables"].items():
+                data["tables"].setdefault(path, rows)
+        super().validate_settings(data)
+
+
+DB = Settings("radio-observations", {**SCHEMAS, **TOOLS}, {
+    OPTIONS: {"multiple-channels": True, "channel-time": 200, "receive-errors": False},
+    SNIFF: {"multiple-channels": False, "channel-time": 200, "only-headers": False, "receive-errors": False, "memory-limit": 10,
+            "file-name": "", "file-limit": 10, "streaming-enabled": False, "streaming-server": "0.0.0.0", "streaming-max-rate": 0},
+    ALIGN: {"active-mode": True, "frame-size": 300, "frames-per-second": 25, "receive-all": False, "ssid-all": False, "filter-mac": ""},
+}, {OPTIONS, SNIFF, ALIGN}, _validate)
 validate_settings = DB.validate_settings
 
 
 def boot():
     DB.load()
+
+
+def choose(path, attrs):
+    """Change settings of a tool. The values are text, as a client sends them."""
+    import openros_sections as sections
+    return DB.change(path, "set", sections._validate({"fields": sections.fields(TOOLS[path][1])}, attrs))
 
 
 def _quality(row, observations, noise=None):
@@ -173,6 +217,118 @@ def _counters(radios):
         data[dev] = (time.monotonic(), counts, ident)
     survey = {row[".id"]: row for row in reports.survey(radios, True, wifi._iw, wifi._id)}
     return data, survey
+
+
+AKMS = {"PSK": "wpa2-psk", "SAE": "wpa3-psk", "IEEE 802.1X": "wpa2-eap", "FT/PSK": "ft-wpa2-psk", "FT/SAE": "ft-wpa3-psk",
+        "FT/IEEE 802.1X": "ft-eap", "PSK/SHA-256": "wpa2-psk-sha2", "IEEE 802.1X/SHA-256": "wpa3-eap", "OWE": "owe"}
+OLD_AKMS = {"PSK": "wpa-psk", "IEEE 802.1X": "wpa-eap"}
+
+
+def _suites(block, name, words):
+    """The key methods one security element of a network lists."""
+    part = re.search(r"(?m)^\t" + name + r":(.*(?:\n\t\t .*)*)", block)
+    found = part and re.search(r"Authentication suites: (.*)", part[1])
+    text = found[1].replace("IEEE 802.1X", "IEEE-802.1X") if found else ""
+    return [words[item.replace("IEEE-802.1X", "IEEE 802.1X")] for item in text.split() if item.replace("IEEE-802.1X", "IEEE 802.1X") in words]
+
+
+def _channel_name(block, frequency):
+    """The channel as RouterOS writes it: frequency, standard and the place of the control channel, 5180/ac/Ceee."""
+    kind = next((word for mark, word in (("EHT ", "be"), ("HE ", "ax"), ("VHT ", "ac"), ("HT ", "n"))
+                 if re.search(r"(?m)^\t" + mark + r"(?:capabilities|operation|MAC Capabilities)", block)), "a" if frequency >= 5000 else "g")
+    width = ""
+    if re.search(r"(?m)^\t\t \* channel width: 1 ", block) and frequency >= 5000:
+        base = 5745 if frequency >= 5745 else 5500 if frequency >= 5500 else 5180
+        spot = (frequency - base) // 20 % 4
+        width = "e" * spot + "C" + "e" * (3 - spot)
+    elif side := re.search(r"secondary channel offset: (above|below)", block):
+        width = "Ce" if side[1] == "above" else "eC"
+    return "/".join(filter(None, (str(frequency), kind, width)))
+
+
+def networks_heard(text):
+    """The access points in the answer of a scan."""
+    for block in re.split(r"(?m)^BSS ", text)[1:]:
+        address, frequency = block[:17].lower(), re.search(r"(?m)^\tfreq: (\d+)", block)
+        if not wifi.MAC.fullmatch(address) or not frequency:
+            continue
+        name, signal = re.search(r"(?m)^\tSSID: (.*)$", block), re.search(r"(?m)^\tsignal: (-?\d+)", block)
+        stations = re.search(r"\* station count: (\d+)", block)
+        yield {"address": address, "ssid": "".join(c for c in name[1] if c.isprintable())[:32] if name else "",
+               "frequency": frequency[1], "channel": _channel_name(block, int(frequency[1])),
+               "security": ",".join(_suites(block, "RSN", AKMS) + _suites(block, "WPA", OLD_AKMS)),
+               **({"signal": int(signal[1])} if signal else {}), **({"sta-count": int(stations[1])} if stations else {}),
+               "active": True}
+
+
+def _recent(dev, since):
+    """The networks a radio heard since a moment, from the memory of its driver."""
+    for block in re.split(r"(?m)^(?=BSS )", wifi._iw(dev, "scan", "dump")):
+        age = re.search(r"(?m)^\tlast seen: (\d+) ms ago", block)
+        if age and int(age[1]) <= 1000 * (time.monotonic() - since):
+            yield from networks_heard(block)
+
+
+def survey(name, stopped=lambda: False):
+    """Let a radio listen on every channel, and give the networks as they are found. An access point leaves its channel
+    for that time, as on RouterOS."""
+    radio = next((row for row in wifi._radios().values() if row["interface"] == name), None)
+    if radio is None:
+        raise ValueError("No such WiFi interface")
+    start, args = time.monotonic(), ["iw", "dev", name, "scan", *(["ap-force"] if radio["mode"] == "AP" else [])]
+    while not stopped():
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        except OSError:
+            raise ValueError("The radio cannot scan") from None
+        while True:
+            try:
+                found, fault = proc.communicate(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                if stopped() or time.monotonic() - start > 40:
+                    proc.kill()
+                    proc.communicate()
+                    wifi._iw(name, "scan", "abort")
+                    if stopped():
+                        return
+                    raise ValueError("The radio did not finish the scan") from None
+                yield list(_recent(name, start))
+        if not proc.returncode:
+            yield list(networks_heard(found))
+            return
+        # Another scan of the same radio, or one its driver makes for itself, soon ends. A station that looks for its
+        # network scans all the time, and what it hears is as good.
+        heard = list(_recent(name, start)) if "(-16)" in fault else []
+        if heard and time.monotonic() - start > 5:
+            yield heard
+            return
+        if "(-16)" not in fault or time.monotonic() - start > 15:
+            raise ValueError("Enable the interface before scanning" if "(-100)" in fault else
+                             "The radio is busy or cannot scan in its present mode")
+        time.sleep(.5)
+
+
+def peers(name):
+    """The stations connected to a radio, or the access point a station is connected to."""
+    radio = next((row for row in wifi._radios().values() if row["interface"] == name), None)
+    return [row for row in wifi._stations(radio) if row.get("authorized") == "yes"] if radio else []
+
+
+def disconnect(name, address):
+    """End the connection of one station of a local access point."""
+    address = address.lower()
+    if not wifi.MAC.fullmatch(address):
+        raise ValueError("Expected the address of a station")
+    ident = next((ident for ident, row in wifi._radios().items() if row["interface"] == name), "")
+    if not ident or not wifi._running(ident):
+        raise ValueError("This station is not connected to an access point of OpenROS")
+    try:
+        reply = wifi.ports._control(wifi.RUN / (ident[1:] + ".rrm"), name, "DEAUTHENTICATE " + address)
+    except OSError:
+        raise ValueError("The access point did not answer") from None
+    if reply != ["OK"]:
+        raise ValueError("The station is no longer connected")
 
 
 def _utilization(radios):

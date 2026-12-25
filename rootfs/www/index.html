@@ -6,47 +6,46 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
 <title>OpenROS · WebFig</title>
-<style nonce="__NONCE__">__CSS__</style>
+<style nonce="__NONCE__">
+__FILE:webfig.css__
+__FILE:webfig-dude.css__
+</style>
 </head>
 <body>
-<aside id="rail">
-  <a href="#overview" class="brand" aria-label="OpenROS overview"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
-    <path fill="#6de5be" d="M2 9 18 0l16 9v18l-16 9-16-9Z"/>
-    <path fill="#112c35" d="M8 13h12V9l8 6-8 6v-4H8zm20 10H16v4l-8-6 8-2v1h12z"/>
-  </svg>OpenROS <small>WebFig</small></a>
-  <input type="search" id="jump" placeholder="Find a page    Ctrl K" aria-label="Find a page">
-  <select id="packages" aria-label="Filter navigation by package" hidden><option value="">All packages</option></select>
-  <nav id="nav" aria-label="Management"></nav>
-  <footer><strong id="identity">OpenROS</strong><small id="version"></small></footer>
-</aside>
-<main>
-  <header>
-    <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="rail">☰</button>
-    <span id="crumb">OpenROS</span>
-    <div id="status" role="status">Connecting</div>
-    <button id="refresh">↻ Refresh</button>
-  </header>
-  <article>
-    <div class="title"><h1 id="heading">Overview</h1><div id="scope"></div></div>
-    <div id="tabs" role="navigation" aria-label="Window tabs" hidden></div>
-    <p id="catalogWarning" role="status" hidden></p>
-    <p id="hint" hidden></p>
-    <p id="notice" role="alert" hidden></p>
-    <div id="tools"></div>
-    <section id="content" aria-live="polite"></section>
-  </article>
+<a class="skip" id="skip" href="#">Skip to the window</a>
+<header id="top">
+  <button type="button" id="fold" class="tool" aria-label="Menu" aria-controls="rail" aria-expanded="true"></button>
+  <strong id="identity">OpenROS</strong>
+  <div id="speed" title="Traffic of the interface this page comes through"><span id="tx">Tx: 0 bps</span><span id="rx">Rx: 0 bps</span></div>
+  <button type="button" id="undo" class="tool" aria-label="Undo" disabled></button>
+  <button type="button" id="redo" class="tool" aria-label="Redo" disabled></button>
+  <label id="safely"><button type="button" id="safe" class="switch" role="switch" aria-checked="false"></button><span>Safe Mode</span></label>
+  <nav id="modes" aria-label="Views"></nav>
+  <button type="button" id="more" class="tool" aria-label="More" aria-expanded="false" aria-controls="extra"></button>
+  <ul id="extra" hidden></ul>
+</header>
+<aside id="rail"><nav id="nav" aria-label="Menu"></nav></aside>
+<div id="shade"></div>
+<main id="main" tabindex="-1">
+  <p id="offline" class="problem" role="alert" hidden></p>
+  <div id="head"></div>
+  <div id="view"><p class="hint">Loading…</p></div>
 </main>
-<dialog id="editor" aria-labelledby="editorTitle">
-  <form id="record" autocomplete="off">
-    <div class="title"><h2 id="editorTitle"></h2><button type="button" id="close" aria-label="Close">×</button></div>
-    <div id="fields"></div>
-    <div id="rowActions"></div>
-    <p id="problem" role="alert" hidden></p>
-    <div class="actions"><button type="button" id="cancel">Cancel</button>
-      <button type="submit" class="primary" id="submit">Save changes</button></div>
-  </form>
-</dialog>
-<script nonce="__NONCE__">__MENU__</script>
-<script nonce="__NONCE__">__JS__</script>
+<div id="notices" aria-live="polite"></div>
+<noscript>This page needs JavaScript.</noscript>
+<script nonce="__NONCE__">
+__FILE:webfig-values.js__
+__FILE:webfig-model.js__
+__FILE:webfig-dom.js__
+__FILE:webfig-fields.js__
+__FILE:webfig-form.js__
+__FILE:webfig-table.js__
+__FILE:webfig-graphs.js__
+__FILE:webfig-dude.js__
+__FILE:webfig-terminal.js__
+__FILE:webfig-menu.js__
+__FILE:webfig.js__
+</script>
 </body></html>

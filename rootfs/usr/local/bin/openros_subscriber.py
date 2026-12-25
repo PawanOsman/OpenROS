@@ -8,16 +8,19 @@ import hmac
 import ipaddress
 import json
 import re
+import secrets
+import string
 import time
 
 BASE = "user-manager/"
 ATTRIBUTE = BASE + "attribute"
 GROUP, PLAN, ASSIGN, LIMIT, BIND = (BASE + key for key in
     ("user/group", "profile", "user-profile", "limitation", "profile-limitation"))
+USERS = BASE + "user"
 EDIT = "add set remove"
 SCHEMAS = {
-    ATTRIBUTE: (EDIT, "*name *#vendor-id *#type-id *value-type packet-types !standard-name !subscriber-reply !custom"),
-    GROUP: (EDIT, "*name outer-auths inner-auths attributes comment"),
+    ATTRIBUTE: (EDIT, "*name #vendor-id *#type-id *value-type packet-types !standard-name !subscriber-reply !custom"),
+    GROUP: (EDIT, "*name outer-auths inner-auths attributes comment !default"),
     PLAN: (EDIT, "*name validity starts-when override-shared-users price name-for-users comment"),
     ASSIGN: (EDIT + " activate", "*user *profile !state !end-time !start-time !time-left !name-for-users "
              "!active-limitations !quota-usage !quota-remaining !quota-reset-time !admission"),
@@ -26,19 +29,62 @@ SCHEMAS = {
             "#rate-limit-priority rx-tx-min-rate rx-tx-min-rate-limit reset-counters-start-time reset-counters-interval comment"),
     BIND: (EDIT, "*profile *limitation from-time till-time weekdays comment !login-window !active-now !next-change"),
 }
-DEFAULTS = {ATTRIBUTE: {"packet-types": "Access-Accept"}, GROUP: {"attributes": ""}, PLAN: {"validity": 0}, ASSIGN: {},
+DEFAULTS = {ATTRIBUTE: {"vendor-id": 0, "packet-types": "access-accept"}, GROUP: {"outer-auths": "", "inner-auths": "", "attributes": ""},
+            PLAN: {"validity": 0}, ASSIGN: {},
             LIMIT: {"session-limit": 0, "idle-timeout": 0, "rx-tx-rate-limit": ""}, BIND: {}}
 HINTS = {
-    ATTRIBUTE: "Add OpenROS- prefixed vendor-specific reply names for a private dictionary vendor. "
-               "Provide its enterprise number and attribute code. Installed dictionary records cannot be edited.",
-    GROUP: "Choose direct pap, chap or eap-ttls. TTLS requires an explicit inner pap or chap selection and HTTPS-style server credential. Choose only eap-ttls to deny direct password authentication.",
+    ATTRIBUTE: "An attribute of your own needs a name, the number of its vendor (zero for a standard one), its type number and "
+               "a value type. Users and groups can then send it with an accepted login.",
+    GROUP: "Outer methods are what a router may ask with, inner methods what runs inside an encrypted tunnel. The TLS, TTLS and "
+           "PEAP methods need a server certificate in the User Manager settings. EAP-TLS checks the certificate of the user "
+           "against the certificates that are trusted for userman.",
     PLAN: "Use starts-when=assigned or first-accounting to begin at the first verified NAS Start. Shared-user override accepts off, unlimited or a number. Zero validity means no expiration.",
     ASSIGN: "Additional profiles queue in creation order. Signed accounting advances the queue after expiry once all sessions close. Activate starts the chosen profile immediately while the subscriber is offline. Remove used entries before deleting the last current profile.",
-    LIMIT: "Limits apply per session unless a counter interval is selected. Intervals are hourly, daily, weekly or monthly in UTC with an optional start. Cumulative limits and shared users require NAS accounting. MikroTik rates use NAS rx/tx order.",
+    LIMIT: "Time and byte limits count from the start of the user's profile, or from the last reset with a counter interval. Intervals are hourly, daily, weekly or monthly in UTC with an optional start. Both and shared users require NAS accounting. MikroTik rates use NAS rx/tx order.",
     BIND: "Use UTC HH:MM times and weekdays mon through sun. Overnight windows continue into the next day. Overlapping limitations all apply. Multiple limitations on one profile require signed NAS accounting.",
 }
-REPLIES = {"Filter-Id", "Framed-Pool", "Mikrotik-Group", "Mikrotik-Address-List", "Mikrotik-Delegated-IPv6-Pool"}
-REPLIES.update({"Reply-Message", "Framed-IPv6-Pool", "Delegated-IPv6-Prefix-Pool", "Tunnel-Private-Group-Id"})
+VENDORS = {"standard": 0, "Cisco": 9, "Microsoft": 311, "Mikrotik": 14988}
+KINDS = {"a": "ip-address", "p": "ip6-prefix", "s": "string", "u": "uint32"}
+
+
+def _known():
+    """The attributes that need no entry: the common standard ones, and those of the vendor in the order of their numbers."""
+    rows = []
+    for at, item in enumerate((
+            "Framed-IP-Address 8a", "Framed-IP-Netmask 9a", "Session-Timeout 27u", "Idle-Timeout 28u", "Framed-Pool 88s",
+            "Framed-IPv6-Address 168a", "Framed-IPv6-Pool 100s", "Framed-IPv6-Prefix 97p", "Delegated-IPv6-Prefix 123p",
+            "Tunnel-Type 64u", "Tunnel-Medium-Type 65u", "Tunnel-Private-Group-ID 81s", "Acct-Interim-Interval 85u"), 1):
+        name, code = item.split()
+        rows.append((at, name, name, int(code[:-1]), code[-1], 0))
+    for code, item in enumerate((
+            "Recv-Limit u", "Xmit-Limit u", "Group s", "Wireless-Forward u", "Wireless-Skip-Dot1x u", "Wireless-Enc-Algo u",
+            "Wireless-Enc-Key s", "Rate-Limit s", "Realm s", "Host-IP a", "Mark-Id s", "Advertise-URL s", "Advertise-Interval u",
+            "Recv-Limit-Gigawords u", "Xmit-Limit-Gigawords u", "Wireless-PSK s", "Total-Limit u", "Total-Limit-Gigawords u",
+            "Address-List s", "Wireless-MPKey s Management-Protection-Key", "Wireless-Comment s", "Delegated-IPv6-Pool s",
+            "DHCP-Option-Set s", "DHCP-Option-Param-STR1 s DHCP-Option-Param-Str1", "DHCP-Option-Param-STR2 s DHCP-Option-Param-Str2",
+            "Wireless-VLANID u Wireless-VLAN-ID", "Wireless-VLANIDtype u Wireless-VLAN-ID-Type",
+            "Wireless-Minsignal s Wireless-Min-Signal", "Wireless-Maxsignal s Wireless-Max-Signal", "Switching-Filter s"), 1):
+        name, kind, *other = item.split()
+        rows.append((999 + code, "Mikrotik-" + name, "MT-" + (other or [name])[0], code, kind, 14988))
+    return [{".id": f"*{0x7F000000 + at:X}", "name": name, "standard-name": standard, "type-id": code, "value-type": KINDS[kind],
+             "vendor-id": vendor, "packet-types": "access-accept"} for at, name, standard, code, kind, vendor in rows]
+
+
+KNOWN = _known()
+# More standard attributes that an answer may carry by name.
+REPLIES = {"Filter-Id": "string", "Reply-Message": "string", "Delegated-IPv6-Prefix-Pool": "string",
+           **{row["name"]: row["value-type"] for row in KNOWN}}
+# Where the name of an item stands in others.
+NAMED = {GROUP: ((USERS, "group"),), PLAN: ((ASSIGN, "profile"), (BIND, "profile")), LIMIT: ((BIND, "limitation"),),
+         USERS: ((ASSIGN, "user"),)}
+# What the server itself puts into an answer, and nobody else may.
+RESERVED = {(0, code) for code in (2, 3, 24, 25, 26, 33, 60, 79, 80)} | {(311, code) for code in (7, 8, 12, 16, 17, 26)}
+METHODS = {"pap": "User-Password", "chap": "CHAP-Password", "mschap1": "MS-CHAP-Response", "mschap2": "MS-CHAP2-Response"}
+OUTER = (*METHODS, "eap-tls", "eap-ttls", "eap-peap", "eap-mschap2")
+INNER = (*("ttls-" + method for method in METHODS), "peap-mschap2")
+# Groups that always exist. The second one is for the name that a device shows outside of its tunnel.
+BUILT_IN = {"default": {"outer-auths": ",".join(OUTER), "inner-auths": ",".join(INNER), "attributes": ""},
+            "default-anonymous": {"outer-auths": "eap-ttls,eap-peap", "inner-auths": "", "attributes": ""}}
 DAYS = {"mon": "Mo", "tue": "Tu", "wed": "We", "thu": "Th", "fri": "Fr", "sat": "Sa", "sun": "Su"}
 RATES = ("rx-tx-rate-limit", "rx-tx-rate-limit-burst", "rx-tx-rate-limit-burst-threshold",
          "rx-tx-rate-limit-burst-time", "rate-limit-priority", "rx-tx-min-rate")
@@ -128,7 +174,8 @@ def combined_rate(limits):
     if any(" " in v for v in rates):
         raise ValueError("Overlapping burst policies must specify the same rate and burst settings")
     ceilings = [_pair(v) for v in rates]
-    return "/".join(str(min(pair[i] for pair in ceilings)) for i in (0, 1))
+    # Zero is no limit.
+    return "/".join(str(min((pair[i] for pair in ceilings if pair[i]), default=0)) for i in (0, 1))
 
 
 def _validate_windows(bindings, tables):
@@ -151,8 +198,8 @@ def _validate_windows(bindings, tables):
 
 def _pair(value, *, seconds=False):
     unit = "" if seconds else "[kMG]?"
-    if not re.fullmatch(rf"[1-9][0-9]{{0,8}}{unit}/[1-9][0-9]{{0,8}}{unit}", value):
-        raise ValueError("Use positive paired seconds or rates in NAS rx/tx order, e.g. 10/10 or 5M/20M")
+    if not re.fullmatch(rf"(?:0|[1-9][0-9]{{0,11}}){unit}/(?:0|[1-9][0-9]{{0,11}}){unit}", value):
+        raise ValueError("Use paired seconds or rates in NAS rx/tx order, e.g. 10/10 or 5M/20M. Zero is no limit")
     result = []
     for item in value.split("/"):
         multiplier = {"k": 1000, "M": 10**6, "G": 10**9}.get(item[-1], 1)
@@ -164,33 +211,24 @@ def _pair(value, *, seconds=False):
 
 
 def rate_limit(row):
+    """The rates in one text: rate, burst, threshold, time, priority and the smallest rate. What is not set is zero, and
+    the priority eight, when a later part is there. A rate that no router can use, such as a burst below it, is left as
+    it was entered."""
     values = [row.get(k, "") for k in RATES]
     if row.get("rx-tx-min-rate-limit"):
         if values[-1] and values[-1] != row["rx-tx-min-rate-limit"]:
             raise ValueError("Minimum rate and its legacy alias disagree")
         values[-1] = row["rx-tx-min-rate-limit"]
-    if values[4] == 0:
-        values[4] = ""
-    while values and values[-1] == "":
-        values.pop()
-    if not values:
+    if type(values[4]) is int and not 0 <= values[4] <= 8:
+        raise ValueError("Rate priority must be 1 through 8")
+    pairs = [value if i == 4 else _pair(value or "0/0", seconds=i == 3) for i, value in enumerate(values)]
+    used = [bool(pair) if i == 4 else any(pair) for i, pair in enumerate(pairs)]
+    if not any(used):
         return ""
-    if "" in values or len(values) in (2, 3):
-        raise ValueError("Use base rate, optionally all three burst fields, then priority and minimum rate in order")
-    pairs = []
-    for i, value in enumerate(values):
-        if i == 4:
-            if type(value) is not int or not 1 <= value <= 8:
-                raise ValueError("Rate priority must be 1 through 8")
-            continue
-        pairs.append(_pair(value, seconds=i == 3))
-    if len(pairs) >= 4:
-        for i in range(2):
-            if pairs[1][i] < pairs[0][i] or pairs[2][i] > pairs[1][i]:
-                raise ValueError("Burst rate must cover both the base rate and burst threshold")
-            if len(pairs) > 4 and pairs[4][i] > pairs[0][i]:
-                raise ValueError("Minimum rates cannot exceed base rates")
-    return " ".join(map(str, values))
+    last = max(i for i, there in enumerate(used) if there)
+    # The three burst fields belong together.
+    last = 3 if last in (1, 2) else last
+    return " ".join(str(value or (8 if i == 4 else "0/0")) for i, value in enumerate(values[:last + 1]))
 
 
 def byte_replies(row):
@@ -212,44 +250,71 @@ def byte_replies(row):
     return replies
 
 
+def octets(kind, value, name=""):
+    """The bytes of a value on the wire. Raise for one that its type does not have."""
+    try:
+        if kind == "uint32" and re.fullmatch("0|[1-9][0-9]{0,9}", value):
+            return int(value).to_bytes(4, "big")
+        if kind == "ip-address":
+            address = ipaddress.ip_address(value)
+            if name not in REPLIES or (address.version == 6) == ("IPv6" in name):
+                return address.packed
+        if kind == "ip6-prefix":
+            prefix = ipaddress.IPv6Network(value)
+            return bytes((0, prefix.prefixlen)) + prefix.network_address.packed[:(prefix.prefixlen + 7) // 8]
+        if kind == "hex" and re.fullmatch("0[xX](?:[0-9A-Fa-f]{2}){1,120}", value):
+            return bytes.fromhex(value[2:])
+        if kind == "string" and re.fullmatch(r"[ !#&-+./0-9:-@A-Z\[\]^_a-z|~-]{1,240}", value):
+            return value.encode("ascii")
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"The value of {name or 'the attribute'} does not fit its type {kind}")
+
+
+def own(tables):
+    return {row["name"]: row for row in (tables or {}).get(ATTRIBUTE, ())}
+
+
 def attributes(value, tables=None):
-    definitions = {r["name"]: r["value-type"] for r in (tables or {}).get(ATTRIBUTE, [])}
-    result = {}
+    """The attributes of an answer, {name: value}. They are written name:value, and name=value in older settings."""
+    definitions, result = own(tables), {}
     for entry in value.split(",") if value else ():
-        key, _, arg = entry.strip().partition("=")
-        if (key not in REPLIES and key not in definitions or key in result
-                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,63}", arg)):
-            raise ValueError("Expected unique supported RADIUS reply attributes with simple values")
-        if definitions.get(key) == "integer" and (not re.fullmatch("0|[1-9][0-9]{0,9}", arg) or int(arg) > 0xffffffff):
-            raise ValueError("Expected an unsigned 32-bit subscriber attribute")
-        if definitions.get(key) == "ipaddr" and str(ipaddress.IPv4Address(arg)) != arg:
-            raise ValueError("Expected a canonical IPv4 subscriber attribute")
+        key, _, arg = entry.strip().partition(":" if re.match("[^=]*:", entry) else "=")
+        key = key.strip()
+        kind = definitions[key]["value-type"] if key in definitions else REPLIES.get(key)
+        if kind is None or key in result:
+            raise ValueError("input does not match any value of attribute")
+        octets(kind, arg, key)
         result[key] = arg
     return result
 
 
-def dictionary(tables):
-    """Only private definitions in the isolated instance. Never extend system defaults."""
-    groups = {}
-    names, seen = set(), set()
+def answer(name, value, tables):
+    """One line of an accepted login for the server. An attribute of the administrator is sent by its numbers."""
+    row = own(tables).get(name)
+    if row is None:
+        return f"{name} := {value}" if REPLIES[name] != "string" else f'{name} := "{value}"'
+    number = f"26.{row['vendor-id']}.{row['type-id']}" if row["vendor-id"] else str(row["type-id"])
+    return f"Attr-{number} := 0x{octets(row['value-type'], value, name).hex()}"
+
+
+def definitions(tables):
+    """Check the attributes that the administrator added."""
+    names, seen = {name.lower() for name in REPLIES}, {(row["vendor-id"], row["type-id"]) for row in KNOWN}
     for row in tables[ATTRIBUTE]:
-        vendor, code = row["vendor-id"], row["type-id"]
-        name, kind = row["name"], row["value-type"]
-        if (not re.fullmatch(r"OpenROS-[A-Za-z][A-Za-z0-9-]{0,44}", name)
-                or not 1 <= vendor <= 0xffffff or not 1 <= code <= 255
-                or vendor in (9, 311, 14988) or kind not in ("integer", "string", "ipaddr")
-                or row["packet-types"] != "Access-Accept"):
-            raise ValueError("Use a private OpenROS- name, enterprise number, code 1–255 and supported reply type")
-        if (vendor, code) in seen or name.lower() in names or len(seen) >= 64:
-            raise ValueError("Use at most 64 vendor attributes, each with a unique name and code")
-        seen.add((vendor, code))
-        names.add(name.lower())
-        groups.setdefault(vendor, []).append(f"ATTRIBUTE {name} {code} {kind}")
-    lines = []
-    for vendor, entries in sorted(groups.items()):
-        marker = "OpenROS-Enterprise-" + str(vendor)
-        lines.extend([f"VENDOR {marker} {vendor}", f"BEGIN-VENDOR {marker}", *entries, f"END-VENDOR {marker}"])
-    return "\n".join(lines) + "\n"
+        number = row["vendor-id"], row["type-id"]
+        if row["value-type"] not in ("hex", "ip-address", "ip6-prefix", "string", "uint32"):
+            raise ValueError("Choose the value type hex, ip-address, ip6-prefix, string or uint32")
+        if row["packet-types"] != "access-accept":
+            raise ValueError("The server sends attributes with an accepted login only. Choose access-accept")
+        if number in RESERVED or not 0 <= number[0] <= 0xffffff or not 1 <= number[1] <= 255:
+            raise ValueError("The server sets this attribute itself")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,62}", row["name"]) or row["name"].lower() in names:
+            raise ValueError("Use a new name of letters, digits, dots, hyphens and underscores")
+        if number in seen or len(tables[ATTRIBUTE]) > 64:
+            raise ValueError("Use at most 64 attributes, each with a vendor and type that no other one has")
+        names.add(row["name"].lower())
+        seen.add(number)
 
 
 def price(value):
@@ -280,11 +345,7 @@ def period(limit, epoch):
     """UTC reset boundaries, anchored to the original day even in short months."""
     every = limit.get("reset-counters-interval", "disabled")
     raw = limit.get("reset-counters-start-time")
-    if every == "disabled":
-        if raw:
-            raise ValueError("Choose a counter interval before setting a start time")
-        return None
-    if every not in ("hourly", "daily", "weekly", "monthly"):
+    if every not in ("disabled", "hourly", "daily", "weekly", "monthly"):
         raise ValueError("Use disabled, hourly, daily, weekly or monthly for counter resets")
     if raw:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}Z?", raw):
@@ -295,6 +356,8 @@ def period(limit, epoch):
     else:
         base = _date(4 * 86400 if every == "weekly" else 0)
     first = int(base.timestamp())
+    if every == "disabled":
+        return None
     if epoch < first:
         return 0, first
     if every != "monthly":
@@ -309,24 +372,45 @@ def period(limit, epoch):
     return (boundary(-1), boundary(0)) if epoch < boundary(0) else (boundary(0), boundary(1))
 
 
+def upgrade(data):
+    """Settings of earlier versions have no built-in groups, and other words for methods and types."""
+    tables = data["tables"]
+    for row in tables[ATTRIBUTE]:
+        row["value-type"] = {"integer": "uint32", "ipaddr": "ip-address"}.get(row["value-type"], row["value-type"])
+        row["packet-types"] = row["packet-types"].lower()
+    for row in tables[GROUP]:
+        # An empty choice of outer methods meant both direct ones.
+        row.setdefault("outer-auths", "pap,chap")
+        row["inner-auths"] = ",".join("ttls-" + word if word in METHODS else word for word in row.get("inner-auths", "").split(","))
+    for at, (name, values) in enumerate(BUILT_IN.items()):
+        if all(row["name"] != name for row in tables[GROUP]) and len(tables[GROUP]) < 512:
+            tables[GROUP].insert(at, {".id": f"*{data['next']:X}", "name": name, **values})
+            data["next"] += 1
+
+
+def words(value, known, message):
+    chosen = value.split(",") if value else []
+    if set(chosen) - set(known) or len(chosen) != len(set(chosen)):
+        raise ValueError(message + ", ".join(known))
+    return chosen
+
+
 def validate(tables):
-    dictionary(tables)
+    definitions(tables)
     users = tables[BASE + "user"]
     groups = {r["name"] for r in tables[GROUP]}
     if any(r.get("group") and r["group"] not in groups for r in users):
         raise ValueError("Unknown subscriber group or group in use")
     for row in tables[GROUP]:
         attributes(row["attributes"], tables)
-        outer = (row.get("outer-auths") or "pap,chap").split(",")
-        inner = row["inner-auths"].split(",") if row.get("inner-auths") else []
-        if (set(outer) - {"pap", "chap", "eap-ttls"} or len(outer) != len(set(outer))
-                or set(inner) - {"pap", "chap"} or len(inner) != len(set(inner))
-                or bool(inner) != ("eap-ttls" in outer)):
-            raise ValueError("Choose separate outer methods and set inner pap or chap only for EAP-TTLS")
+        words(row["outer-auths"], OUTER, "Choose outer methods among ")
+        words(row["inner-auths"], INNER, "Choose inner methods among ")
     for row in users:
         attributes(row.get("attributes", ""), tables)
         if row.get("caller-id") and not re.fullmatch("[a-zA-Z0-9_.+@:-]{1,64}", row["caller-id"]):
             raise ValueError("Use an exact Calling-Station-Id with simple characters")
+        if row.get("otp-secret") and not re.fullmatch("[A-Z2-7]{16,128}={0,6}", row["otp-secret"]):
+            raise ValueError("Use a one-time password secret of 16 to 128 base32 characters (A-Z and 2-7)")
     windows = {}
     for row in tables[BIND]:
         windows.setdefault(row["profile"], []).append(row)
@@ -340,10 +424,7 @@ def validate(tables):
                 not re.fullmatch(r"[1-9][0-9]{0,2}", override) or int(override) > 512):
             raise ValueError("Shared user override must be off, unlimited or 1..512")
     for row in tables[LIMIT]:
-        if not any((rate_limit(row), byte_replies(row), row["session-limit"], row["idle-timeout"])):
-            raise ValueError("Configure at least one limitation")
-        if period(row, int(time.time())) and not (byte_replies(row) or row["session-limit"]):
-            raise ValueError("Counter intervals require a time or byte quota")
+        rate_limit(row), byte_replies(row), period(row, int(time.time()))
     for path, left, first, right, second in (
             (ASSIGN, "user", users, "profile", tables[PLAN]),
             (BIND, "profile", tables[PLAN], "limitation", tables[LIMIT])):
@@ -368,8 +449,8 @@ def validate(tables):
         owners.add(r["user"])
         if not r["_since"] and start_time(tables, r["profile"], 1):
             raise ValueError("Activate pending subscriptions before changing their start policy")
-    if owners != {r["user"] for r in tables[ASSIGN]}:
-        raise ValueError("Activate another profile or remove the other subscriptions for this user first")
+    if {r["user"] for r in tables[ASSIGN] if r.get("_queue") == "waiting"} - owners:
+        raise ValueError("A profile cannot wait for one that is not there")
 
 
 def selected(tables, user):
@@ -391,6 +472,13 @@ def activate(tables, entry, now, *, manual=False):
     entry.pop("_queue", None)
     entry.pop("_closed", None)
     entry["_since"] = now if manual else start_time(tables, entry["profile"], now)
+
+
+def removed(tables, entry, now):
+    """The next profile of the user takes the place of one that was removed."""
+    following = next((r for r in tables[ASSIGN] if r["user"] == entry["user"] and r.get("_queue") == "waiting"), None)
+    if following and not selected(tables, entry["user"]):
+        activate(tables, following, now)
 
 
 def _find(rows, field, value):
@@ -423,11 +511,57 @@ def public(row, tables):
     return result
 
 
+CHARACTERS = {"numbers": string.digits, "uppercase": string.ascii_uppercase, "lowercase": string.ascii_lowercase}
+
+
+# How many random names there must be for each one that is made. Nine letters, or seven letters and digits, are enough.
+GUESSES = 1 << 32
+
+
+def batch(number, length, prefix, characters, profile, values):
+    """Add subscribers with random names in one step. Passwords are never shown, so each one is the name itself."""
+    import openros_access as access
+    import openros_radius as radius
+    if characters - CHARACTERS.keys() or not characters:
+        raise ValueError("Choose the characters of the names")
+    if not 1 <= number <= 256 or not 3 <= length <= 32:
+        raise ValueError("Add 1 to 256 subscribers with names of 3 to 32 characters")
+    if len(prefix) + length < 12:
+        raise ValueError("The names are the passwords, so they need at least 12 characters with the prefix")
+    pool = "".join(CHARACTERS[kind] for kind in sorted(characters))
+    if len(pool) ** length < GUESSES * number:
+        # Everyone knows the prefix. Only the random part keeps a name, and with it the password, from being guessed.
+        raise ValueError("The names are the passwords. Use a longer random part or more kinds of characters")
+    access._require(USERS)
+    with access._locked():
+        data, previous = access._load(), access._load()
+        tables, now = data["tables"], int(time.time())
+        taken = {row["name"] for row in tables[USERS]}
+
+        def insert(path, attrs):
+            row = {".id": f"*{data['next']:X}", **access.DEFAULT[path], **access._normalize(path, attrs)}
+            data["next"] += 1
+            if path == ASSIGN:
+                enqueue(tables, row, now)
+            tables[path].append(row)
+        for _ in range(number):
+            name = next(name for name in iter(lambda: prefix + "".join(secrets.choice(pool) for _ in range(length)), None)
+                        if name not in taken)
+            taken.add(name)
+            insert(USERS, {**values, "name": name, "password": name})
+            if profile:
+                insert(ASSIGN, {"user": name, "profile": profile})
+        access.validate_settings(data)
+        radius.commit(data, previous, access._server_files(tables))
+    return number
+
+
+def group_of(row, tables):
+    return _find(tables[GROUP], "name", row.get("group") or "default") or BUILT_IN["default"]
+
+
 def effective_replies(row, tables):
-    group = _find(tables[GROUP], "name", row["group"]) if row.get("group") else None
-    replies = attributes(group["attributes"], tables) if group else {}
-    replies.update(attributes(row.get("attributes", ""), tables))
-    return replies
+    return {**attributes(group_of(row, tables)["attributes"], tables), **attributes(row.get("attributes", ""), tables)}
 
 
 def accounting_class(row, tables, ledger_key):
@@ -440,24 +574,46 @@ def accounting_class(row, tables, ledger_key):
     return b"OR1-" + hmac.digest(key, json.dumps(values, sort_keys=True).encode(), "sha256").hex().encode()
 
 
-def compile_user(row, tables, *, inner=False):
-    checks = [f'Cleartext-Password := "{row["password"]}"']
+# The numbers of the EAP methods in the packets, and the mark that lets a user of the server use each of them.
+TYPES = {"eap-tls": ("0d", "Tmp-Integer-2"), "eap-ttls": ("15", "Tmp-Integer-3"), "eap-peap": ("19", "Tmp-Integer-4"),
+         "eap-mschap2": ("1a", "Tmp-Integer-5")}
+
+
+def compile_user(row, tables, *, mode="plain"):
+    """The checks and answers of one user: with a password at once, inside a tunnel (ttls, peap), or for EAP itself."""
+    group = group_of(row, tables)
+    outer, inner = group["outer-auths"].split(","), group["inner-auths"].split(",")
+    password, otp, checks = row.get("password"), row.get("otp-secret"), []
+    if mode in ("plain", "ttls"):
+        methods = {name for name in METHODS if (name in outer if mode == "plain" else "eap-ttls" in outer and "ttls-" + name in inner)}
+        if otp:
+            # Only a password that arrives readable can have the one-time code at its end.
+            methods &= {"pap"}
+        if not methods or not password:
+            return None
+        checks += [f"{attribute} !* ANY" for name, attribute in METHODS.items() if name not in methods]
+        if otp:
+            checks.append(f'TOTP-Secret := "{otp}"')
+    elif mode == "peap":
+        if "eap-peap" not in outer or "peap-mschap2" not in inner or not password or otp:
+            return None
+    else:
+        # The name outside of a tunnel needs no password of its own.
+        checks = [f"{mark} := 1" for name, (_, mark) in TYPES.items()
+                  if name in outer and (name != "eap-mschap2" or password and not otp)]
+        if not checks:
+            return None
+        if not any(inner):
+            checks.append("Tmp-Integer-6 := 1")
+    if password:
+        checks.insert(0, f'Cleartext-Password := "{password}"')
     replies = []
     if row.get("address"):
         replies.append("Framed-IP-Address := " + row["address"])
     limits = [row.get("session-timeout", 0)]
-    if row.get("caller-id"):
+    if row.get("caller-id", "bind") != "bind":
         checks.append(f'Calling-Station-Id == "{row["caller-id"]}"')
-    group = _find(tables[GROUP], "name", row["group"]) if row.get("group") else {}
-    outer = (group.get("outer-auths") or "pap,chap").split(",")
-    methods = set(group.get("inner-auths", "").split(",")) if inner else set(outer)
-    if inner and "eap-ttls" not in outer or not methods.intersection(("pap", "chap")):
-        return None
-    if "chap" not in methods:
-        checks.extend(("User-Password =* ANY", "CHAP-Password !* ANY"))
-    elif "pap" not in methods:
-        checks.extend(("CHAP-Password =* ANY", "User-Password !* ANY"))
-    replies.extend(f'{k} := "{v}"' for k, v in effective_replies(row, tables).items())
+    replies.extend(answer(k, v, tables) for k, v in effective_replies(row, tables).items())
     assignment = selected(tables, row["name"])
     if assignment:
         end = _expiry(assignment, tables)

@@ -1,0 +1,245 @@
+{
+  "app": {
+    "order": ["app-store-url", "name", "description", "container-command-lines", "project-page", "category", "ui-url",
+      "default-credentials", "status", "use-https", "default-network", "network", "network-pvid", "network-outgoing-access", "interface",
+      "firewall-redirects", "yaml"],
+    "block": ["yaml"],
+    "empty": ["app-store-url", "status"],
+    "readonly": {"status": "str"},
+    "export": {"none": true}
+  },
+  "app/network": {
+    "backend": {"names": {"bridge-interface": "interface"}}
+  },
+  "app/settings": {
+    "reads": {"app-store-urls": "array"},
+    "defaults": {"download-path": "/rw/exchange/published", "show-in-webfig": "true", "auto-update": "false"},
+    "export": {"never": ["disk"], "verbose": "*"}
+  },
+  "container": {
+    "kinds": {"memory-high": "num", "memory-max": "num", "swap-max": "num", "shm-size": "num", "dns": "raw", "default-dns": "raw",
+      "envlists": "raw", "mountlists": "raw", "cpu-list": "raw", "devices": "raw", "stop-signal": "raw:words"},
+    "readonly": {"memory-current": "num", "swap-current": "num", "container-size": "num", "data-size": "num", "running": "bool",
+      "stopped": "bool", "starting": "bool", "stopping": "bool", "healthy": "bool", "unhealthy": "bool", "deleting": "bool"},
+    "forms": {"memory-high": "size", "memory-max": "size", "swap-max": "size", "shm-size": "size", "memory-current": "size",
+      "swap-current": "size", "container-size": "size", "data-size": "size"},
+    "defaults": {"privileged": "false", "stop-on-unhealthy": "false", "logging": "false", "start-on-boot": "false", "restart-policy":
+      "no"},
+    "flags": [[1, "R:running", "S:stopped"]],
+    "auto": "container",
+    "order": ["name", "remote-image", "tag", "image-id", "os", "arch", "interface", "root-dir", "cmd", "entrypoint", "env", "envlists",
+      "mount", "mountlists", "tmpfs", "workdir", "user", "hostname", "domain-name", "dns", "hosts", "logging", "start-on-boot",
+      "stop-signal", "stop-time", "restart-policy", "restart-interval", "restart-max-count", "restart-count", "cpu-list", "cpu-usage",
+      "memory-high", "memory-max", "memory-current", "swap-max", "swap-current", "shm-size", "container-size", "data-size",
+      "check-certificate", "ignore-remote-image-change", "privileged", "devices", "layer-dir", "file", "shell", "default-dns",
+      "healthcheck-cmd", "healthcheck-interval", "healthcheck-retries", "healthcheck-start-interval", "healthcheck-start-period",
+      "healthcheck-timeout", "healthcheck-status", "stop-on-unhealthy", "default-cmd", "default-entrypoint", "default-shell",
+      "default-user", "default-workdir", "default-stop-signal", "default-healthcheck-cmd", "default-healthcheck-interval",
+      "default-healthcheck-retries", "default-healthcheck-start-interval", "default-healthcheck-start-period",
+      "default-healthcheck-timeout", "env-current", "layers", "config-json", "about"],
+    "columns": ["name", "tag", "os", "arch", "interface", "cpu-usage", "memory-current"],
+    "export": {"never": ["env", "healthcheck-status"], "verbose": "*"}
+  },
+  "container/config": {
+    "script": {"memory-high": {"unlimited": 0}, "memory-max": {"unlimited": 0}, "swap-max": {"unlimited": 0}},
+    "kinds": {"memory-high": "num", "memory-max": "num", "swap-max": "num"},
+    "readonly": {"assumed-registry-url": "raw", "memory-current": "num", "swap-current": "num"},
+    "forms": {"memory-high": "size", "memory-max": "size", "swap-max": "size", "memory-current": "size", "swap-current": "size"},
+    "order": ["assumed-registry-url", "username", "layer-dir", "tmpdir", "memory-high", "memory-max", "memory-current", "swap-max",
+      "swap-current"],
+    "backend": {"names": {"memory-high": "total-memory-high", "memory-max": "total-memory-max", "swap-max": "total-swap-max"}}
+  },
+  "container/envs": {
+    "order": ["list", "key", "value", "about"],
+    "kinds": {"list": "raw"},
+    "export": {"never": ["value"], "verbose": "*"}
+  },
+  "container/log": {
+    "order": ["time", "container", "message", "about"],
+    "as-listed": true
+  },
+  "container/mounts": {
+    "order": ["list", "src", "dst", "mode", "about"],
+    "kinds": {"list": "raw", "src": "raw"},
+    "defaults": {"mode": "rw"}
+  },
+  "dude": {
+    "backend": {"menu": "dude/settings"}
+  },
+  "dude/device": {
+    "backend": {"menu": "dude/devices/device"}
+  },
+  "dude/device-type": {
+    "backend": {"menu": "dude/devices/device-type"}
+  },
+  "dude/notification": {
+    "backend": {"menu": "dude/notifications"}
+  },
+  "dude/probe": {
+    "backend": {"menu": "dude/probes"}
+  },
+  "dude/ros/address": {
+    "backend": {"menu": "dude/routeros-info/addresses"}
+  },
+  "dude/ros/arp": {
+    "backend": {"menu": "dude/routeros-info/arps", "names": {"address": "ip-address"}}
+  },
+  "dude/ros/health": {
+    "backend": {"menu": "dude/routeros-info/health"}
+  },
+  "dude/ros/interface": {
+    "backend": {"menu": "dude/routeros-info/interfaces", "names": {"rx-byte": "rx-bytes", "tx-byte": "tx-bytes"}}
+  },
+  "dude/ros/lease": {
+    "backend": {"menu": "dude/routeros-info/dhcp-leases", "names": {"dhcp-option": "dhcp-options", "host-name": "active-host-name"}}
+  },
+  "dude/ros/neighbor": {
+    "backend": {"menu": "dude/routeros-info/neighbors", "names": {"address": "ip-address", "address4": "ip-address", "address6":
+      "ipv6-address", "board": "board-name", "unpack": "unpacking"}}
+  },
+  "dude/ros/queue": {
+    "backend": {"menu": "dude/routeros-info/simple-queues"}
+  },
+  "dude/ros/registration-table": {
+    "backend": {"menu": "dude/routeros-info/wireless-registrations", "names": {"signal-strength": "signal"}}
+  },
+  "dude/ros/resource": {
+    "backend": {"menu": "dude/routeros-info/resources", "names": {"total-hdd-space": "total-hdd-size"}}
+  },
+  "dude/ros/route": {
+    "backend": {"menu": "dude/routeros-info/routes"}
+  },
+  "dude/ros/routerboard": {
+    "backend": {"menu": "dude/routeros-info/routerboard"}
+  },
+  "dude/service": {
+    "backend": {"menu": "dude/services"},
+    "stored": ["name"]
+  },
+  "file": {
+    "kinds": {"name": "raw", "type": "raw"},
+    "readonly": {"size": "num"},
+    "forms": {"size": "size"},
+    "order": ["name", "type", "size", "last-modified", "package-name", "package-version", "package-build-time", "package-architecture",
+      "shared", "about", "contents"],
+    "as-listed": true,
+    "reset": {"keep": ["name"]},
+    "block": ["contents"],
+    "long": ["contents"],
+    "export": {"none": true}
+  },
+  "file/rsync-daemon": {
+    "backend": {"menu": "file/rsync"},
+    "export": {"verbose": "*"}
+  },
+  "file/sync": {
+    "kinds": {"mode": "enum", "local-path": "raw"},
+    "style": "brief",
+    "columns": ["remote-address", "mode", "local-path", "remote-path", "status"],
+    "required": ["remote-address", "mode"],
+    "order": ["remote-address", "mode", "local-path", "remote-path", "user", "password", "status", "about"],
+    "empty": ["user", "password"]
+  },
+  "interface/lte": {
+    "backend": {"names": {"apn-profiles": "apn-profile"}}
+  },
+  "interface/lte/apn": {
+    "required": ["apn"]
+  },
+  "interface/lte/esim": {
+    "backend": {"names": {"name": "profile-name"}}
+  },
+  "interface/lte/settings": {
+    "own": {"apn-profile": "default"}
+  },
+  "iot/bluetooth": {
+    "backend": {"menu": "iot/bluetooth/devices", "names": {"rx-evt": "rx-events", "tx-cmd": "tx-commands"}}
+  },
+  "iot/bluetooth/advertisers": {
+    "backend": {"names": {"min-interval": "minimum-interval", "max-interval": "maximum-interval", "ad-size": "bytes"}}
+  },
+  "iot/bluetooth/advertisers/ad-structures": {
+    "backend": {"menu": "iot/bluetooth/ad-structures"},
+    "order": ["name", "type", "data"]
+  },
+  "iot/bluetooth/peripheral-devices": {
+    "backend": {"names": {"last-data": "last-pdu", "last-seen": "last-update"}}
+  },
+  "iot/bluetooth/scanners/advertisements": {
+    "backend": {"menu": "iot/bluetooth/advertising-reports", "names": {"data": "advertisement-hex", "epoch": "epoch-ms", "rssi":
+      "rssi-dbm"}}
+  },
+  "iot/lora": {
+    "backend": {"menu": "iot/lora/devices", "names": {"servers": "network-servers"}}
+  },
+  "iot/lora/channels": {
+    "backend": {"names": {"datarate": "data-rate", "name": "device"}}
+  },
+  "iot/lora/joineui": {
+    "backend": {"names": {"joineuis": "joineui-range"}},
+    "columns": ["name", "logging", "joineuis", "type"]
+  },
+  "iot/lora/netid": {
+    "backend": {"names": {"netids": "netid-range"}},
+    "columns": ["name", "logging", "netids", "type"]
+  },
+  "iot/lora/radios": {
+    "backend": {"names": {"rssi-off": "rssi-offset", "tx-freq-min": "min-freq", "tx-freq-max": "max-freq"}}
+  },
+  "iot/lora/servers": {
+    "backend": {"names": {"down-port": "port", "port": "lns-port", "interval": "refresh-interval"}},
+    "columns": ["name", "address", "protocol", "up-port", "down-port", "port", "ssl", "interval"],
+    "order": ["name", "address", "up-port", "down-port", "port", "interval", "ssl", "protocol", "netid", "joineui", "certificate", "key"],
+    "when": {"port": ["protocol", "!UDP"], "ssl": ["protocol", "!UDP"], "interval": ["protocol", "CUPS"], "up-port": ["protocol", "UDP"],
+      "down-port": ["protocol", "UDP"]},
+    "defaults": {"port": "8887", "ssl": "true", "interval": "86400", "up-port": "1700", "down-port": "1700", "netid": "", "joineui": ""}
+  },
+  "iot/lora/traffic": {
+    "backend": {"names": {"counter": "counter-us", "crc": "crc-status", "data": "payload", "devaddr": "dev-addr", "deveui": "dev-eui",
+      "devnonce": "dev-nonce", "freq": "freq-mhz", "gwid": "gateway-id", "ifchain": "if-chain", "joineui": "join-eui", "mod":
+      "modulation", "msgtype": "message-type", "mver": "major-version", "netid": "net-id", "rfchain": "rf-chain", "rssi": "rssi-db",
+      "snr": "snr-db", "snrmax": "snr-max-db", "snrmin": "snr-min-db"}}
+  },
+  "iot/lora/traffic/options": {
+    "backend": {"menu": "iot/lora/traffic-options", "names": {"crc-errors": "show-crc-errors", "pckt-limit":
+      "limit-number-of-packets-in-log"}},
+    "own": {"log-device": "all", "log-type": "all"}
+  },
+  "iot/modbus/security-rules": {
+    "backend": {"menu": "iot/modbus/security"},
+    "kinds": {"allowed-function-codes": "list:num"},
+    "order": ["ip-range", "allowed-function-codes"],
+    "flags": [[2, "X:disabled"]]
+  },
+  "iot/mqtt/brokers": {
+    "backend": {"names": {"will-qos": "will-message-qos", "will-retain": "retain-will-message", "parallel-scripts-limit":
+      "parallel-script-limit"}},
+    "style": "detail",
+    "empty": ["will-topic", "will-message"],
+    "sparse": ["username", "client-id"],
+    "order": ["name", "address", "port", "ssl", "certificate", "client-id", "username", "will-topic", "will-message", "will-qos",
+      "will-retain", "auto-connect", "keep-alive", "parallel-scripts-limit", "connected", "about"],
+    "defaults": {"port": "1883", "ssl": "false", "will-qos": "0", "will-retain": "false", "auto-connect": "false", "keep-alive": "60",
+      "parallel-scripts-limit": "3", "will-topic": "", "will-message": ""},
+    "export": {"always": ["port", "ssl"], "verbose": "*"}
+  },
+  "iot/mqtt/subscriptions": {
+    "style": "detail",
+    "order": ["broker", "topic", "qos", "on-message", "about"],
+    "defaults": {"qos": "0"}
+  },
+  "iot/mqtt/subscriptions/recv": {
+    "backend": {"menu": "iot/mqtt/subscriptions/data"}
+  },
+  "iot/wiliot": {
+    "reads": {"features": "array"},
+    "backend": {"names": {"server": "mqtt-server", "wi-fi": "wifi"}},
+    "kinds": {"gateway-id": "raw", "owner": "raw"}
+  },
+  "iot/wiliot/bluetooth-traffic": {
+    "backend": {"names": {"rssi": "rssi-dbm"}}
+  },
+  "iot/wiliot/options": {
+    "backend": {"names": {"pckt-limit": "bluetooth-traffic-log-packet-limit"}}
+  }
+}

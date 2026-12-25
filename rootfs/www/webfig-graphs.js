@@ -250,7 +250,8 @@ const historyChart = (() => {
           lastData=null
         }
       } finally {
-        if (valid() && version===serial && !state.paused) {
+        // A page refresh of never is sent as 0.
+        if (valid() && version===serial && !state.paused && lastData?.refresh!==0) {
           timer=setTimeout(refresh,Math.max(10,lastData?.refresh || 30)*1000)
         }
       }

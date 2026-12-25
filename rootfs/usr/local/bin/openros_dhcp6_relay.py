@@ -12,6 +12,7 @@ import sys
 import time
 
 from openros_dhcp6_client import option, parse, single, success, MAX_PACKET
+from openros_dhcp import interval
 from openros_dhcp_edge import RUN, _link, server6
 from openros_network import atomic
 
@@ -162,6 +163,9 @@ def main():
             if value and not ip.IPv6Address(value).is_link_local:
                 by_peer[ip.IPv6Address(value).packed] = link.packed
     pending, bindings = {}, {}
+    # What each relay sent on: [requests, replies]. An older count has nothing to do with it.
+    passed, told = {row[".id"]: [0, 0] for row in rows}, None
+    (RUN/"r6.zero").unlink(missing_ok=True)
     dirty, flush = False, time.monotonic() + 1
     atomic(RUN/"r6.status", "[]")
     while True:
@@ -173,6 +177,9 @@ def main():
             if dirty or len(active) != len(bindings):
                 atomic(RUN/"r6.status", json.dumps(list(active.values())))
             bindings, dirty, flush = active, False, now + 1
+            if json.dumps(passed) != told:
+                told = json.dumps(passed)
+                atomic(RUN/"r6.count", told)
         for sock in ready:
             try:
                 data, address = sock.recvfrom(MAX_PACKET + 1)
@@ -193,6 +200,8 @@ def main():
                     if query[0] not in (1,3,4,5,6,8,9,11):
                         continue
                     values = parse(query[4:])
+                    if "delay-threshold" in row and int.from_bytes(single(values, 8, b""), "big") < 100 * interval(row["delay-threshold"]):
+                        continue
                     duid = single(values, 1, b"")
                     if len(duid) > 130 or not duid and query[0] != 11:
                         continue
@@ -212,6 +221,7 @@ def main():
                         continue
                     released = ([(iaid, p) for iaid, p, _, _ in _prefixes(values)] if query[0] == 8 else None)
                     pending[key] = now + 120, now, query[0], expected_id, server_id, released, wire_link, values.get(14)==[b""]
+                    passed[row[".id"]][0] += 1
                     for server in servers:
                         try:
                             upstream.sendto(packet, (server, 547, 0, up_index))
@@ -247,6 +257,7 @@ def main():
                     continue
                 host = str(ip.IPv6Address(client))
                 downstream.sendto(reply, (host, 547 if depth else 546, 0, index))
+                passed[row[".id"]][1] += 1
                 if message[0] == 7:
                     pending.pop(key)
                     if row.get("store-relayed-bindings") and request in (1, 3, 5, 6, 8):

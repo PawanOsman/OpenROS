@@ -4,7 +4,8 @@
 """One link-scoped DHCPv6 client process, started by openros_dhcp_edge.
 
 Server messages are data only. The client installs finite-lived addresses and
-reports delegated pools. It does not change routes, DNS policy or advertisements.
+reports delegated pools. If its settings ask for it, it adds the default route
+to the router that answered and offers the DNS servers to the router's cache.
 """
 from __future__ import annotations
 
@@ -24,8 +25,11 @@ import sys
 import time
 
 from openros_dhcp import mac
+from openros_firewall_rules import routing_tables
 from openros_dhcp_edge import RUN, CLIENT, _load, _key, _status, server6
+import openros_ipv6_address as addresses
 from openros_network import atomic
+from openros_ppp_dns import DHCP6
 
 SOLICIT, ADVERTISE, REQUEST, RENEW, REBIND, REPLY, RELEASE, INFO = 1, 2, 3, 5, 6, 7, 8, 11
 PHASES = {SOLICIT: "searching", REQUEST: "requesting", RENEW: "renewing",
@@ -147,6 +151,15 @@ def lease_from(cfg, values, ids):
     return result
 
 
+def addresses_from(pool):
+    store = addresses._store()
+    return [row for row in store.saved().get(addresses.ADDRESS, []) if row["from-pool"] == pool] if store.STATE.is_file() else []
+
+
+# Behind every other route in Linux, that of a network of this router too.
+REST = 0x7fffffff
+
+
 def _ip(*args):
     result = subprocess.run(["ip", *map(str, args)], capture_output=True, timeout=1.5, text=True)
     if result.returncode:
@@ -175,6 +188,29 @@ def _remove(record):
         _ip("-6", "address", "del", record[2], "dev", record[0])
 
 
+def _router_mac(dev):
+    """The MAC address that stands for the whole router: that of its first Ethernet port."""
+    ports = [path for path in Path("/sys/class/net").iterdir()
+             if (path / "device").exists() and (path / "type").read_text().strip() == "1"]
+    ports = ports or [path for path in (Path("/sys/class/net") / dev, *sorted(Path("/sys/class/net").iterdir()))
+                      if (path / "type").exists() and (path / "type").read_text().strip() == "1"
+                      and (path / "address").read_text().strip(" 0:\n")][:1]
+    if not ports:
+        raise ValueError("no interface with a MAC address")
+    port = min(ports, key=lambda path: int((path / "ifindex").read_text()))
+    return (port / "address").read_text().strip()
+
+
+def own_duid(cfg):
+    """Who this client says it is: what the settings name, or the MAC address of its interface or of the router."""
+    if "custom-client-duid" in cfg:
+        return bytes.fromhex(cfg["custom-client-duid"].replace(":", ""))
+    dev = cfg["interface"]
+    # A PPP link has no address of its own.
+    own = cfg.get("use-interface-duid", True) and (Path("/sys/class/net") / dev / "address").read_text().strip() or _router_mac(dev)
+    return struct.pack("!HH", 3, 1) + bytes.fromhex(mac(own).replace(":", ""))
+
+
 class Client:
     def __init__(self, key, cfg):
         self.key, self.cfg = key, cfg
@@ -184,13 +220,10 @@ class Client:
         self.owned = {}
         self.lease = self.offer = None
         self.action, self.stopping = None, False
+        self.gateways, self.pool, self.rest = set(), None, None
         self.phase = None
         self.ids = {3: cfg.get("custom-iana-id", self.ifindex), 25: cfg.get("custom-iapd-id", self.ifindex)}
-        if "custom-client-duid" in cfg:
-            self.duid = bytes.fromhex(cfg["custom-client-duid"].replace(":", ""))
-        else:
-            hw = mac((Path("/sys/class/net") / self.dev / "address").read_text().strip())
-            self.duid = struct.pack("!HH", 3, 1) + bytes.fromhex(hw.replace(":", ""))
+        self.duid = own_duid(cfg)
         self.sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.dev.encode() + b"\0")
@@ -209,6 +242,7 @@ class Client:
             for key in ("prefix", "address"):
                 if key in data:
                     data[key + "-expiry"] = self.lease["expiry"]
+                    data[key + "-preferred-until"] = self.lease["expiry"] - self.lease[key + "-valid"] + self.lease[key + "-preferred"]
         atomic(self.path, json.dumps(data))
 
     def begin(self, phase):
@@ -263,7 +297,7 @@ class Client:
         if single(values, 1) != self.duid or not success(values):
             return None
         server_id = single(values, 2)
-        if not 3 <= len(server_id) <= 130 or not any(server_id):
+        if not 1 <= len(server_id) <= 130 or self.cfg.get("validate-server-duid", True) and (len(server_id) < 3 or not any(server_id)):
             return None
         if self.phase == SOLICIT:
             if packet[0] == REPLY and not (self.cfg["rapid-commit"] and single(values, 14) == b""):
@@ -293,8 +327,12 @@ class Client:
                 if _key(other) != self.key and (block := _status(other).get("prefix")):
                     if ip.IPv6Network(block).overlaps(prefix):
                         raise ValueError("delegation overlaps another client")
+            # The router's own addresses from this pool follow the delegation.
+            follow = {(row["interface"], row["actual"]) for row in addresses_from(self.cfg["pool-name"])}
             for dev, _, addr in addresses:
                 local = ip.IPv6Interface((addr["local"], addr["prefixlen"]))
+                if (dev, str(local)) in follow:
+                    continue
                 if local.network.overlaps(prefix) and not (dev in owned and owned[dev][2] == str(local)):
                     raise ValueError("delegation overlaps an existing local network")
         for dev, (cidr, _) in desired.items():
@@ -328,6 +366,58 @@ class Client:
         self.phase = None
         self.lease = lease
         self.report("bound")
+        self.offer_dns(lease["dns-servers"].split(",") if lease["dns-servers"] else [])
+        self.route(lease["server"])
+        self.drop(lease.get("prefix"), lease.get("prefix-valid"))
+        self.announce(lease.get("prefix"))
+
+    def route(self, server):
+        """The default route to the router that answered, in each of the tables that the settings name, or none."""
+        wanted, places = set(), self.cfg.get("default-route-tables", "default").split(",")
+        if self.cfg.get("add-default-route") and server and ip.IPv6Address(server).is_link_local:
+            known = routing_tables() if places != ["default"] else {}
+            for table, _, distance in (place.partition(":") for place in places):
+                if table == "default" or table in known:
+                    wanted.add((server, 254 if table == "default" else known[table][1], int(distance or self.cfg.get("default-route-distance", 1))))
+        for verb, lines in (("del", self.gateways - wanted), ("replace", wanted)):
+            for line in sorted(lines):
+                gateway, table, distance = line
+                try:
+                    if verb == "del":
+                        self.gateways.discard(line)
+                    _ip("-6", "route", verb, "default", "via", gateway, "dev", self.dev, "table", table, "metric", distance, "proto", "dhcp")
+                    if verb == "replace":
+                        self.gateways.add(line)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    # The address is there without the route. The next renewal tries again.
+                    pass
+
+    def drop(self, prefix, valid=None):
+        """What nobody uses of the delegated prefix ends here. It must not go back to the router that delegated it."""
+        for verb, block in (("del", self.rest if self.rest != prefix else None), ("replace", prefix)):
+            if block:
+                try:
+                    _ip("-6", "route", verb, "blackhole", block, "metric", REST, "proto", "dhcp", *(("expires", valid) if verb == "replace" else ()))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # The next renewal tries again. An old one goes when its time is over.
+        self.rest = prefix
+
+    def offer_dns(self, servers):
+        path = DHCP6 / self.dev
+        if not servers or not self.cfg.get("use-peer-dns"):
+            path.unlink(missing_ok=True)
+            return
+        DHCP6.mkdir(exist_ok=True)
+        # The DNS cache does not run as root.
+        DHCP6.chmod(0o755)
+        atomic(path, " ".join([str(self.ifindex), *servers[:2]]) + "\n")
+        path.chmod(0o644)
+
+    def announce(self, prefix):
+        """Addresses that come from the delegated pool follow a new prefix at once, address lists each new end of the lease."""
+        if prefix or self.pool:
+            self.pool = prefix
+            addresses.soon()
 
     def clear(self, release):
         if release and self.lease and "expiry" in self.lease:
@@ -345,8 +435,12 @@ class Client:
                 # an interface vanished or the address was changed externally.
                 pass
         self.owned.clear()
+        self.route(None)
+        self.drop(None)
+        self.offer_dns([])
         self.phase = self.lease = self.offer = None
         self.report("released")
+        self.announce(None)
 
     def handle_signal(self, sig, _frame):
         if sig in (signal.SIGTERM, signal.SIGINT):

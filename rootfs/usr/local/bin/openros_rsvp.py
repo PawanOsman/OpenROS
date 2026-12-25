@@ -22,8 +22,10 @@ RUN = Path("/run/openros-rsvp")
 STATUS = RUN / "status.json"
 WORKER = Path(__file__).with_name("openros_rsvp_engine.py")
 SINGLE = set()
+# Menus whose numbers and switches can be emptied. cleared() puts the default in their place.
+CLEARS = (PORT, PATH, TUNNEL)
 SCHEMAS = {
-    PORT: (provider.EDIT, "*+interface *local-address-ip *peer-address *bandwidth refresh-time #te-metric "
+    PORT: (provider.EDIT, "*+interface local-address-ip peer-address *bandwidth refresh-time #te-metric "
            "#resource-class #k-factor #blockade-k-factor hello-interval ?use-udp #udp-port "
            "?preemption ?disabled comment !remaining-bw !reserved-bw "
            "!remaining-bw-prios !lih !state !hello-state !last-hello"),
@@ -33,7 +35,7 @@ SCHEMAS = {
               "!bandwidth !remaining-bw-prios"),
     TOPOLOGY: (provider.EDIT, "*+from-address *+to-address *bandwidth #te-metric #resource-class ?disabled comment"),
     TUNNEL: (provider.EDIT + " reoptimize",
-             "*+name *from-address *to-address *#tunnel-id role *bandwidth primary-path secondary-paths "
+             "*+name from-address *to-address #tunnel-id role bandwidth primary-path secondary-paths "
              "incoming-interface #local-label dst-address primary-retry-interval reoptimize-interval "
              "bandwidth-limit auto-bandwidth-range auto-bandwidth-reserve auto-bandwidth-avg-interval "
              "auto-bandwidth-update-interval !measured-bw !offered-bytes !dropped-bytes !peak-bw !target-bw "
@@ -50,6 +52,7 @@ SCHEMAS = {
 HINTS = {
     PORT: "Unicast IPv4 RSVP on trusted adjacent links only. Protocol 46 by default, or explicit symmetric UDP "
             "on port 1698 or 1699. One peer per interface. "
+            "Both addresses follow from the interface when its network has room for one neighbor only. "
             "Bandwidth controls admission. Optional hello-interval uses 1s to 60s or disabled. "
             "Enabling preemption can interrupt lower priority sessions.",
     PATH: "Specify strict IPv4 hops ending at egress-hop or to-address, or use-cspf=yes on ingress for a computed route. "
@@ -58,13 +61,15 @@ HINTS = {
           "The database is polled only for active computed OSPF paths.",
     TOPOLOGY: "Remote directed edges for CSPF. Use the incoming IPv4 address at each hop and its available "
               "downstream bandwidth. First hops are derived from local RSVP links. No automatic IGP updates.",
-    TUNNEL: "Configure a matching tunnel ID and endpoints on each participating router. Ingress uses a path "
+    TUNNEL: "Configure a matching tunnel ID and endpoints on each participating router. The head end chooses "
+            "them itself when they are left out. Ingress uses a path "
             "and optional new destination prefix. Transit requires an incoming interface, local label and path "
             "suffix. Use egress-hop for a numbered final link to a router with a separate to-address. "
             "For local repair choose a dedicated pre-reserved bypass-tunnel to the same egress, enable "
             "secondary-standby here and local-protection at the head end. Use make-before-break at ingress. "
             "For automatic resizing set make-before-break, dst-address and auto-bandwidth-range (e.g. 2M-50M). "
-            "Enable shared-explicit along the path. Optional bandwidth-limit is an ingress bit/s policer.",
+            "Enable shared-explicit along the path. Optional bandwidth-limit is an ingress policer in bit/s, "
+            "or in percent of bandwidth.",
     FLOW: "Live path and reservation soft state. Forwarding is reported separately from signaling.",
 }
 DEFAULTS = {PORT: {"refresh-time":"30s","te-metric":1,"resource-class":0,"disabled":True},
@@ -96,6 +101,15 @@ def hops(path):
     return tuple(address(x.strip().removesuffix("/32")) for x in path["hops"].split(","))
 
 
+def stops(path):
+    """The hops that a computed way has to pass, each with the word whether the one before has to be next to it."""
+    found = []
+    for text in filter(None, (x.strip() for x in path.get("hops", "").split(","))):
+        loose = text.endswith("/loose")
+        found.append((address(text.removesuffix("/loose").removesuffix("/strict").removesuffix("/32")), not loose))
+    return tuple(found)
+
+
 def paths(row):
     return [x.strip() for x in (row["primary-path"] + "," + row["secondary-paths"]).split(",") if x.strip()]
 
@@ -107,7 +121,12 @@ def timer(value, minimum=5, maximum=86400):
 def metering(row):
     """Parse optional head-end controls. Keep old databases valid without new defaults."""
     cap = row.get("bandwidth-limit","")
-    limit = 0 if cap in ("","0","disabled","no") else rate(cap)
+    if re.fullmatch(r"[0-9]{1,4}%",cap):
+        limit = rate(row["bandwidth"])*int(cap[:-1])//100
+        if int(cap[:-1]) and not limit:
+            raise ValueError("Set the bandwidth that the limit is a share of")
+    else:
+        limit = 0 if cap in ("","0","disabled","no") else rate(cap)
     if limit and not 8000 <= limit <= 32_000_000_000:
         raise ValueError("Set bandwidth-limit between 8k and 32G, or disabled")
     span = row.get("auto-bandwidth-range","")
@@ -184,25 +203,35 @@ def compute(source, destination, required, constraints, links, topology, ted, id
         for record in topology:
             if not record["disabled"] and record["from-address"] != source:
                 edge(record["from-address"],record["to-address"],record,rate(record["bandwidth"]))
-    queue = [(0, (), source)]
+    def places(wanted):
+        # An address can be the router ID of a router, reached by any of its links.
+        return {wanted} | {edge["local-address"] for edge in ted.edges.values()
+                           if ospf and edge["local-vertex"] == int(ip.IPv4Address(wanted))}
+    goals = places(destination)
+    stages = [(places(hop), strict) for hop, strict in stops(constraints)]
+    queue = [(0, (), source, 0)]
     visited = set()
     while queue:
-        metric, seq, here = heapq.heappop(queue)
-        if here in visited:
+        metric, seq, here, done = heapq.heappop(queue)
+        if (here, done) in visited:
             continue
-        visited.add(here)
-        if here == destination:
+        visited.add((here, done))
+        if here in goals and done == len(stages):
             return seq
         if len(seq) < 24:
             for addr,cost in graph.get(here,[]):
-                if addr not in visited:
-                    heapq.heappush(queue,(metric+cost,(*seq,addr),addr))
+                nodes, strict = stages[done] if done < len(stages) else ((), False)
+                if addr not in seq and addr != source and (addr in nodes or not strict):
+                    heapq.heappush(queue,(metric+cost,(*seq,addr),addr,done + (addr in nodes)))
     raise ValueError("No constrained path to destination")
 
 
 def _validate(t):
     if len(t[PORT]) > 64 or len(t[PATH]) > 256 or len(t[TUNNEL]) > 128:
         raise ValueError("Limit of 64 RSVP links, 256 paths and 128 sessions")
+    if (any(not r.get(k) for r in t[PORT] for k in ("local-address-ip","peer-address"))
+            or any(not r.get(k) for r in t[TUNNEL] for k in ("from-address","tunnel-id","bandwidth"))):
+        raise ValueError("RSVP links and tunnels need both of their addresses")
     interfaces, peers, routes = {}, {}, {}
     for r in t[PORT]:
         dev, local, peer = net.name(r["interface"]), address(r["local-address-ip"]), address(r["peer-address"])
@@ -240,12 +269,16 @@ def _validate(t):
         if path["use-cspf"]:
             excluded = path["affinity-exclude"]
             any_of = path["affinity-include-any"]
-            if (path["hops"] or path["affinity-include-all"] & excluded
-                    or any_of and not any_of & ~excluded):
-                raise ValueError("Use compatible affinity masks and omit hops for CSPF")
+            if path["affinity-include-all"] & excluded or any_of and not any_of & ~excluded:
+                raise ValueError("Use compatible affinity masks for CSPF")
+            seq = [hop for hop, _ in stops(path)]
+            if len(seq) > 24 or len(set(seq)) != len(seq):
+                raise ValueError("Use up to 24 distinct IPv4 hops")
         else:
             if any(path[k] for k in ("affinity-include-all","affinity-include-any","affinity-exclude")):
                 raise ValueError("Affinity masks require a computed path")
+            if "/loose" in path["hops"]:
+                raise ValueError("Set use-cspf=yes to have the way to a loose hop computed")
             seq = hops(path)
             if not 1 <= len(seq) <= 24 or len(set(seq)) != len(seq):
                 raise ValueError("Use up to 24 distinct strict IPv4 hops")
@@ -436,7 +469,7 @@ def check_mpls(tables, policies=None):
         return
     import openros_mpls as mpls
     active = [r for r in (policies if policies is not None else DB.load())[TUNNEL] if not r["disabled"]]
-    inputs = {r["interface"] for r in tables[mpls.INTERFACE] if mpls._port(r)}
+    inputs = mpls.inputs(tables)
     maximum = tables[mpls.SETTINGS][0].get("platform-labels",0)
     static = {r["label"] for r in tables[mpls.LOCAL] if not r["disabled"]}
     import openros_mpls_vpls_bgp as bgp_vpls
@@ -453,6 +486,54 @@ def check_mpls(tables, policies=None):
             raise ValueError("The MPLS label table must include every enabled RSVP transit label")
         if row.get("local-label") in static:
             raise ValueError("RSVP and a static mapping cannot reserve the same incoming label")
+
+
+def link_ends(dev, peer=""):
+    """The own address and the neighbor of a link. Only a network with room for one neighbor names it."""
+    found = json.loads(net.command("ip","-j","-4","address","show","dev",net.name(dev)))
+    nets = [ip.IPv4Interface(f"{a['local']}/{a['prefixlen']}") for link in found for a in link.get("addr_info",())]
+    if peer:
+        own = next((str(n.ip) for n in nets if ip.IPv4Address(address(peer)) in n.network),"")
+        if not own:
+            raise ValueError("The peer address is not in a network of this interface")
+        return own,peer
+    pairs = [(str(n.ip),str(other)) for n in nets if n.network.prefixlen >= 30 for other in n.network.hosts() if other != n.ip]
+    if len(pairs) != 1:
+        raise ValueError("The network of this interface has room for more than one neighbor, or for none. "
+                         "Set peer-address in the console menu " + PORT)
+    return pairs[0]
+
+
+def complete(path, attrs, tables):
+    """Fill in what the head end of a tunnel, or the interface of a link, already says."""
+    if path == PORT and not (attrs.get("local-address-ip") and attrs.get("peer-address")) and attrs.get("interface"):
+        own,peer = link_ends(attrs["interface"],attrs.get("peer-address",""))
+        attrs["local-address-ip"] = attrs.get("local-address-ip") or own
+        attrs["peer-address"] = peer
+    if path != TUNNEL:
+        return
+    attrs["bandwidth"] = attrs.get("bandwidth") or "0"
+    if attrs.get("role","ingress") != "ingress":
+        if not attrs.get("from-address") or not attrs.get("tunnel-id"):
+            raise ValueError("Set the same from-address and tunnel-id as on the head end")
+        return
+    if not attrs.get("from-address") and attrs.get("to-address"):
+        found = json.loads(net.command("ip","-j","-4","route","get",address(attrs["to-address"])))
+        attrs["from-address"] = found[0].get("prefsrc","") if found else ""
+    if not attrs.get("tunnel-id"):
+        used = {r["tunnel-id"] for r in tables[TUNNEL]}
+        attrs["tunnel-id"] = next(n for n in range(1,65536) if n not in used)
+
+
+def cleared(tables, previous, row):
+    """An emptied value goes back to its default."""
+    for path,rows in tables.items():
+        if any(r is row for r in rows):
+            for key in [k for k,v in row.items() if v == ""]:
+                if key in DEFAULTS[path]:
+                    row[key] = DEFAULTS[path][key]
+                else:
+                    del row[key]
 
 
 def _start(tables, previous=None):
@@ -484,7 +565,10 @@ def change(path,verb,attrs):
                 if not p["disabled"] and p not in previous[PORT]:
                     socket.if_nametoindex(p["interface"])
             _start(tables, previous)
-        return DB.change(path,verb,attrs,apply=apply)
+        if verb == "add":
+            attrs = dict(attrs)
+            complete(path,attrs,DB.load())
+        return DB.change(path,verb,attrs,apply=apply,linked=cleared)
 
 
 def boot():

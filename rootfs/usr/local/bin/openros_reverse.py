@@ -418,7 +418,5 @@ def read(path):
 
 
 def change(path, verb, attrs):
-    if verb == "add" and attrs.get("disabled", True) is not True:
-        raise ValueError("Create a disabled rule and enable it separately")
     with provider.locked("network"), provider.locked("certs"):
         return DB.change(path, verb, attrs, apply=_apply)

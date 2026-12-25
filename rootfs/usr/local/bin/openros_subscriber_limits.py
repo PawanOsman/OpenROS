@@ -20,8 +20,16 @@ USER = "user-manager/user"
 TTL = 12
 
 
+def quota(limit):
+    """Whether a limitation has a time or a number of bytes to count."""
+    return bool(limit["session-limit"] or policy.byte_replies(limit))
+
+
 class Policies:
-    def __init__(self, tables):
+    """counted: the router reports what its users do. Without reports a time or byte limit holds for each session alone."""
+
+    def __init__(self, tables, counted=False):
+        self.counted = counted
         self.assignments = {r["user"]: r for r in tables[policy.ASSIGN] if not r.get("_queue")}
         self.queued = {r["user"] for r in tables[policy.ASSIGN] if r.get("_queue") == "waiting"}
         self.plans = {r["name"]: r for r in tables[policy.PLAN]}
@@ -54,7 +62,8 @@ class Policies:
         _, plan, choices = self.resolve(user)
         return (user["name"] in self.queued or shared(user, plan) > 0
                 or plan.get("starts-when") == "first-accounting" or len(choices) > 1
-                or any(self.limits[k].get("reset-counters-interval", "disabled") != "disabled" for k in choices))
+                or any(quota(self.limits[k]) and (self.counted or self.limits[k].get("reset-counters-interval", "disabled") != "disabled")
+                       for k in choices))
 
     def required(self, tables):
         return any(not r["disabled"] and self.guarded(r) for r in tables[USER])
@@ -72,9 +81,8 @@ def _key(assignment, limit):
 
 
 def _usage(rows, assignment, limit, now):
-    window = policy.period(limit, now)
-    if not window:
-        return {}, None
+    # Counters that are never reset run from the start of the profile.
+    window = policy.period(limit, now) or (assignment["_since"], None)
     # Accept the pre-multiple-limit format only when its complete identity
     # matches. An old counter must never migrate to a different profile.
     current = rows.quota.get(_key(assignment, limit), rows.quota.get(assignment[".id"], {}))
@@ -85,7 +93,7 @@ def _usage(rows, assignment, limit, now):
 
 
 def charge(data, rows, user, row, event, seconds, uploaded, downloaded, now):
-    config = Policies(data["tables"])
+    config = policies(data)
     assignment, plan, choices = config.resolve(user)
     if not assignment:
         return
@@ -111,7 +119,7 @@ def charge(data, rows, user, row, event, seconds, uploaded, downloaded, now):
         if limit[".id"] not in bound:
             continue
         counters, window = _usage(rows, assignment, limit, now)
-        if not window or not window[0] <= event < window[1]:
+        if event < window[0] or window[1] and event >= window[1]:
             continue
         if event == window[0] and row.get("_event", event) < event:
             # The NAS was told to terminate at the boundary. The delta
@@ -143,10 +151,11 @@ def details(config, user, rows, now):
     resets, usage, remaining = [], [], []
     for name in choices:
         limit = config.limits[name]
-        counters, window = _usage(rows, assignment, limit, now)
-        if not window:
+        if not quota(limit) or not config.guarded(user):
             continue
-        resets.append(window[1])
+        counters, window = _usage(rows, assignment, limit, now)
+        if window[1]:
+            resets.append(window[1])
         prefix = name + " " if len(choices) > 1 else ""
         usage.append(prefix + ",".join(k + "=" + str(counters[k]) for k in ("uptime", "download", "upload")))
         left = []
@@ -157,8 +166,9 @@ def details(config, user, rows, now):
             left.append(label + "=" + str(max(0, value)))
         remaining.append(prefix + ",".join(left))
     if resets:
-        result.update({"quota-reset-time": dt.datetime.fromtimestamp(min(resets), dt.timezone.utc).isoformat(),
-                       "quota-usage": " | ".join(usage), "quota-remaining": " | ".join(remaining)})
+        result["quota-reset-time"] = dt.datetime.fromtimestamp(min(resets), dt.timezone.utc).isoformat()
+    if usage:
+        result.update({"quota-usage": " | ".join(usage), "quota-remaining": " | ".join(remaining)})
     return result
 
 
@@ -181,20 +191,19 @@ def _admission(config, rows, user, active, now):
     replies, byte_caps, wide = {}, {}, set()
     for limit in selected:
         counters, window = _usage(rows, assignment, limit, now)
-        if window:
+        if window[1]:
             caps.append(window[1] - now)
         if limit["session-limit"]:
             remaining = limit["session-limit"] - counters.get("uptime", 0)
             if remaining <= 0:
                 return None
             caps.append(remaining)
-        if window or len(choices) > 1:
-            for field, remaining, original in _remaining(limit, counters):
-                if remaining <= 0:
-                    return None
-                byte_caps[field] = min(remaining, byte_caps.get(field, remaining))
-                if original >= 1 << 32:
-                    wide.add(field)
+        for field, remaining, original in _remaining(limit, counters):
+            if remaining <= 0:
+                return None
+            byte_caps[field] = min(remaining, byte_caps.get(field, remaining))
+            if original >= 1 << 32:
+                wide.add(field)
     for field, value in byte_caps.items():
         high, low = divmod(value, 1 << 32)
         name = "Mikrotik-" + field + "-Limit"
@@ -215,8 +224,12 @@ def _admission(config, rows, user, active, now):
     return replies
 
 
+def policies(data):
+    return Policies(data["tables"], data.get("server", {}).get("accounting-enabled", False))
+
+
 def publish(data, rows, group=None, *, ready=True):
-    config = Policies(data["tables"])
+    config = policies(data)
     if not config.required(data["tables"]):
         return
     if group is not None:

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Explicit EAP-TTLS policy for the private FreeRADIUS 3 service."""
+"""EAP for the private FreeRADIUS 3 service: MSCHAPv2 as it is, or inside of TTLS and PEAP, and TLS with user certificates."""
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -12,6 +12,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID as EKU
 from cryptography.hazmat.primitives import serialization as ser
 
 import openros_storage as storage
+from openros_subscriber import TYPES
 from openros_x509 import same_key, valid_at
 
 
@@ -32,27 +33,18 @@ def credential(name):
         raise ValueError("Choose a currently valid EAP certificate chain")
     leaf = chain[0]
     try:
-        if (not same_key(leaf, key) or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
-                or EKU.SERVER_AUTH not in leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-                or not leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)):
-            raise ValueError("Use a matching serverAuth leaf with a DNS SAN")
+        if not same_key(leaf, key) or EKU.SERVER_AUTH not in leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value:
+            raise ValueError("Use a certificate with its key and the key usage tls-server")
     except x509.ExtensionNotFound:
-        raise ValueError("EAP requires a dedicated server certificate with explicit constraints") from None
+        raise ValueError("EAP needs a certificate with the key usage tls-server") from None
     return {"ttls.crt": b"".join(cert.public_bytes(ser.Encoding.PEM) for cert in chain),
             "ttls.key": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption())}
 
 
-def modules(folder):
-    return f"""    files openros_inner {{
-        filename = {folder}/authorize-inner
-    }}
-    eap {{
-        default_eap_type = ttls
-        timer_expire = 60
-        ignore_unknown_eap_types = no
-        max_sessions = 128
-        tls-config openros-tls {{
-            private_key_file = {folder}/ttls.key
+def modules(folder, certificate, clients):
+    """EAP. certificate: there is one for the server, which the methods with a tunnel need. clients: there is a CA for the
+    certificates of users."""
+    tls = f"""            private_key_file = {folder}/ttls.key
             certificate_file = {folder}/ttls.crt
             auto_chain = no
             tls_min_version = "1.2"
@@ -62,74 +54,189 @@ def modules(folder):
             include_length = yes
             cache {{
                 enable = no
-            }}
+            }}"""
+    result = f"""    files openros_eap {{
+        filename = {folder}/authorize-eap
+    }}
+    files openros_accept {{
+        postauth_usersfile = {folder}/accept
+    }}
+    files openros_ttls {{
+        filename = {folder}/authorize-ttls
+    }}
+    files openros_peap {{
+        filename = {folder}/authorize-peap
+    }}
+    eap openros_tunneled {{
+        default_eap_type = mschapv2
+        timer_expire = 60
+        ignore_unknown_eap_types = no
+        max_sessions = 128
+        mschapv2 {{
+        }}
+    }}
+    eap {{
+        default_eap_type = {"peap" if certificate else "mschapv2"}
+        timer_expire = 60
+        ignore_unknown_eap_types = no
+        max_sessions = 128
+        mschapv2 {{
+        }}
+"""
+    if certificate:
+        result += f"""        tls-config openros-tls {{
+{tls}
         }}
         ttls {{
             tls = openros-tls
             copy_request_to_tunnel = no
             use_tunneled_reply = yes
-            virtual_server = "openros-inner"
+            virtual_server = "openros-ttls"
         }}
-    }}"""
+        peap {{
+            tls = openros-tls
+            default_eap_type = mschapv2
+            copy_request_to_tunnel = no
+            use_tunneled_reply = yes
+            virtual_server = "openros-peap"
+        }}
+"""
+    if certificate and clients:
+        result += f"""        tls-config openros-users {{
+{tls}
+            ca_file = {folder}/users.pem
+            check_cert_cn = "%{{User-Name}}"
+        }}
+        tls {{
+            tls = openros-users
+        }}
+"""
+    return result + "    }"
 
 
-DISPATCH = """        if (&EAP-Message) {
-            if (&User-Password || &CHAP-Password) {
+# The method that a packet speaks is the fifth byte of its EAP message.
+SPOKEN = '"%{hex:&EAP-Message[0]}" =~ /^02.{6}'
+WHOLE = SPOKEN + "(0d|1a)/"
+LIMITS = ("Session-Timeout", "Idle-Timeout", "Mikrotik-Rate-Limit",
+          *(f"Mikrotik-{way}-Limit{high}" for way in ("Recv", "Xmit", "Total") for high in ("", "-Gigawords")))
+
+
+def dispatch(certificate, clients, guard):
+    """A user gets the methods of its group only. Inside a tunnel the user is checked once more."""
+    missing = (["eap-ttls", "eap-peap"] if not certificate else []) + (["eap-tls"] if not certificate or not clients else [])
+    lines = ["if (&EAP-Message) {", "    if (&User-Password || &CHAP-Password || &MS-CHAP-Challenge) {", "        reject", "    }",
+             "    openros_eap"]
+    if missing:
+        lines += ["    update control {", *(f"        {TYPES[name][1]} !* ANY" for name in missing), "    }"]
+    marks = [mark for _, mark in TYPES.values()]
+    lines += [f"    if ({' && '.join('!&control:' + mark for mark in marks)}) {{", "        reject", "    }",
+              f"    if ({SPOKEN}01/) {{"]
+    for at, name in enumerate(("eap-peap", "eap-ttls", "eap-mschap2", "eap-tls")):
+        code, mark = TYPES[name]
+        lines += [f"        {'els' if at else ''}if (&control:{mark}) {{", "            update control {",
+                  f"                EAP-Type := {int(code, 16)}", "            }", "        }"]
+    lines.append("    }")
+    for code, mark in TYPES.values():
+        lines += [f"    if ({SPOKEN}{code}/ && !&control:{mark}) {{", "        reject", "    }"]
+    lines += [f"    if ({WHOLE}) {{", *("    " + line[4:] for line in guard.splitlines()), "        expiration", "        logintime",
+              "    }", "    eap", "    return", "}"]
+    return "\n".join("        " + line for line in lines)
+
+
+ONE_TIME = """        if (&control:TOTP-Secret) {
+            if (!(&User-Password =~ /^(.+)([0-9]{6})$/)) {
                 reject
             }
-            eap
-            return
-        }"""
-
-AUTH = """        Auth-Type eap {
-            eap
-        }"""
-
-REJECT = """    post-auth {
-        Post-Auth-Type REJECT {
-            if (&EAP-Message) {
-                eap
-            }
-        }
-    }"""
-
-
-def inner(guard):
-    # The NAS-supplied caller takes precedence over AVPs from the client.
-    # Keep the identity used by NAS accounting and the authenticated name
-    # identical. A tunneled packet never recursively invokes EAP.
-    return """server openros-inner {
-    authorize {
-        if (!&User-Name || !&outer.request:User-Name || &User-Name != &outer.request:User-Name || &EAP-Message) {
-            reject
-        }
-        if ((&User-Password && &CHAP-Password) || (!&User-Password && !&CHAP-Password)) {
-            reject
-        }
-        update request {
-            Calling-Station-Id !* ANY
-        }
-        if (&outer.request:Calling-Station-Id) {
             update request {
-                Calling-Station-Id := &outer.request:Calling-Station-Id
+                TOTP-Password := "%{2}"
+                User-Password := "%{1}"
             }
-        }
-        chap
-        openros_inner
-        if (!&control:Cleartext-Password) {
-            reject
-        }
-""" + guard + """
-        expiration
-        logintime
-        pap
-    }
-    authenticate {
-        Auth-Type PAP {
+            totp.authenticate
+            if (!ok) {
+                reject
+            }
+        }"""
+
+CREDENTIALS = ("User-Password", "CHAP-Password", "MS-CHAP-Challenge")
+# Two different credentials in one request could be checked against different rules.
+SINGLE = " || ".join(f"(&{first} && &{second})" for at, first in enumerate(CREDENTIALS) for second in CREDENTIALS[at + 1:])
+
+AUTH = """        Auth-Type PAP {
             pap
         }
         Auth-Type CHAP {
             chap
         }
-    }
-}"""
+        Auth-Type MS-CHAP {
+            mschap
+        }"""
+
+POST = f"""        if (&EAP-Message && {WHOLE}) {{
+            openros_accept
+        }}
+        Post-Auth-Type Challenge {{
+            update reply {{
+{chr(10).join("                " + name + " !* ANY" for name in LIMITS)}
+            }}
+        }}"""
+
+# A refusal carries nothing but the end of the EAP conversation.
+KEEP = """            if (&reply:EAP-Message) {
+                update control {
+                    Tmp-Octets-0 := &reply:EAP-Message
+                }
+            }"""
+REJECT = """            if (&control:Tmp-Octets-0) {
+                update reply {
+                    EAP-Message := &control:Tmp-Octets-0
+                }
+            }
+            elsif (&EAP-Message) {
+                eap
+            }"""
+
+
+def tunnel(kind, guard):
+    """The user inside a tunnel. The caller that the NAS reports counts, not what the client says of itself. The name must
+    be the one outside, which accounting uses, unless the outer one belongs to a group that is only for that."""
+    peap = kind == "peap"
+    wrong = "!&EAP-Message" if peap else f"&EAP-Message || !({' || '.join('&' + name for name in CREDENTIALS)}) || {SINGLE}"
+    return f"""server openros-{kind} {{
+    authorize {{
+        if (!&User-Name || !&outer.request:User-Name || {wrong}) {{
+            reject
+        }}
+        if (&User-Name != &outer.request:User-Name && !&outer.control:Tmp-Integer-6) {{
+            reject
+        }}
+        update request {{
+            Calling-Station-Id !* ANY
+        }}
+        if (&outer.request:Calling-Station-Id) {{
+            update request {{
+                Calling-Station-Id := &outer.request:Calling-Station-Id
+            }}
+        }}
+{"" if peap else "        chap" + chr(10) + "        mschap"}
+        openros_{kind}
+        if (!&control:Cleartext-Password) {{
+            reject
+        }}
+{"" if peap else ONE_TIME}
+{guard}
+        expiration
+        logintime
+        {"openros_tunneled" if peap else "pap"}
+    }}
+    authenticate {{
+{AUTH}
+{"        openros_tunneled" if peap else ""}
+    }}
+    post-auth {{
+        if (&User-Name != &outer.request:User-Name) {{
+            update reply {{
+                User-Name := &request:User-Name
+            }}
+        }}
+    }}
+}}"""

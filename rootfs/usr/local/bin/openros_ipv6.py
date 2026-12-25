@@ -4,9 +4,10 @@
 """IPv6 firewall and ND, IPv4 mangle/raw and bridge-level policies."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import fcntl
+from functools import lru_cache
 import ipaddress as ip
 import json
 import os
@@ -15,90 +16,90 @@ import re
 import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 
+import openros_bridge_rules as frames
+import openros_conntrack as conntrack
+import openros_firewall as firewall
+import openros_firewall_rules as rules
+import openros_ipv6_address as address
 from openros_network import atomic, command, name, number, yes
-from openros_firewall import _ports
 
 STATE = Path("/etc/openros/ipv6.json")
 RUN = Path("/run/openros-ipv6")
-NFT_TABLES = {"ip6": ("openros_ipv6", "openros_ipv6_owner_v1", "openros-v6-"),
-              "bridge": ("openros_bridge", "openros_bridge_owner_v1", "openros-l2-"),
-              "ip": ("openros_mangle4", "openros_ipv4_mangle_owner_v1", "openros-v4-")}
+# The addresses last found for the DNS names in the address lists.
+NAMES = Path("/run/openros-address-list-names6.json")
+TABLE6, MARKER6 = "openros_ipv6", "openros_ipv6_owner_v1"
 FILTER, NAT, MANGLE, RAW, LIST = ("ipv6/firewall/" + part for part in
                                   ("filter", "nat", "mangle", "raw", "address-list"))
 ND = "ipv6/nd"
 PREFIX, DEFAULT, PROXY = ND + "/prefix", ND + "/prefix/default", ND + "/proxy"
 ND_SETTINGS = ND + "/settings"
-SINGLE = {DEFAULT, ND_SETTINGS}
+SINGLE = {DEFAULT, ND_SETTINGS, conntrack.TRACKING}
+# Menus whose numbers and switches can be unset.
+CLEARS = {ND, PREFIX}
 FIREWALL = (FILTER, NAT, MANGLE, RAW, LIST)
 MANGLE4, RAW4 = "ip/firewall/mangle", "ip/firewall/raw"
 IPV4 = (MANGLE4, RAW4)
-BR_FILTER, BR_NAT = "interface/bridge/filter", "interface/bridge/nat"
-BRIDGE = (BR_FILTER, BR_NAT)
-FAMILIES = {"ip": IPV4, "ip6": FIREWALL, "bridge": BRIDGE}
+BRIDGE = frames.PATHS
 RA = (ND, PREFIX, DEFAULT)
 VERBS = "add set remove enable disable"
-L2 = ("*chain *action in-interface out-interface src-mac-address dst-mac-address "
-      "mac-protocol #vlan-id ?disabled comment !packets !bytes")
-MATCH = ("*chain *action protocol src-address dst-address src-address-list dst-address-list "
-         "src-port dst-port in-interface out-interface icmp-options tcp-flags #dscp #hop-limit "
-         "packet-size ?log log-prefix ?disabled comment !packets !bytes")
-STATEFUL = " connection-state #packet-mark #connection-mark"
-MATCH4 = MATCH.replace("src-address-list dst-address-list ", "").replace("hop-limit", "ttl")
-MODIFY = " #new-dscp #new-packet-mark #new-connection-mark new-hop-limit ?passthrough"
+RULES = {FILTER: (6, "filter"), NAT: (6, "nat"), MANGLE: (6, "mangle"), RAW: (6, "raw"),
+         MANGLE4: (4, "mangle"), RAW4: (4, "raw")}
+
+
 LIFETIMES = "?autonomous ?on-link valid-lifetime preferred-lifetime"
 SCHEMAS = {
-    BR_FILTER: (VERBS, L2),
-    BR_NAT: (VERBS, L2 + " to-src-mac-address to-dst-mac-address"),
-    FILTER: (VERBS, MATCH + STATEFUL),
-    NAT: (VERBS, MATCH + STATEFUL + " to-addresses to-ports"),
-    MANGLE: (VERBS, MATCH + STATEFUL + MODIFY),
-    RAW: (VERBS, MATCH),
-    MANGLE4: (VERBS, MATCH4 + STATEFUL + MODIFY.replace("hop-limit", "ttl")),
-    RAW4: (VERBS, MATCH4),
-    LIST: (VERBS, "*list *address ?disabled comment"),
+    **{path: (VERBS, fields) for path, fields in frames.SCHEMAS.items()},
+    **{path: (VERBS, rules.schema(*what)) for path, what in RULES.items()},
+    LIST: (VERBS, "*list *address timeout ?disabled comment ?dynamic !creation-time"),
     ND: (VERBS, "*interface ra-interval #ra-delay ra-preference #mtu #reachable-time #retransmit-interval "
-         "#ra-lifetime #hop-limit dns-servers ?advertise-mac-address advertise-dns "
-         "?managed-address-configuration ?other-configuration ?disabled comment !running"),
-    PREFIX: (VERBS, "*interface *prefix " + LIFETIMES + " ?disabled comment"),
+         "#ra-lifetime #hop-limit dns-servers pref64 ?advertise-mac-address advertise-dns "
+         "?managed-address-configuration ?other-configuration ?disabled comment !running !?default"),
+    PREFIX: (VERBS, "*interface prefix 6to4-interface " + LIFETIMES + " ?disabled comment !?dynamic !running"),
     DEFAULT: ("set", LIFETIMES),
     ND_SETTINGS: ("set", "#ra-route-distance ra-ignored-options ra-dns-interfaces ?ra-use-search !dynamic-dns-servers !dynamic-search-list "
                   "!ra-dns-status !default-metric !?default-accept-mtu !overrides"),
     PROXY: (VERBS, "*interface *address ?disabled comment !running"),
 }
+# The tables of the kernel's connections are served here too, but nothing of them is saved with the rules.
+OWN = tuple(SCHEMAS)
+# The entries that the address lists may have in all.
+MOST = 1 << 16
+SCHEMAS.update(conntrack.SCHEMAS)
 HINTS = {
-    BR_FILTER: "Input, forward or output. Match bridge ports, exact MACs, VLAN ID and frame protocol. Actions accept, drop or passthrough.",
-    BR_NAT: "Use srcnat with src-nat and to-src-mac-address, or dstnat with dst-nat and to-dst-mac-address. Rules rewrite individual Ethernet frames.",
-    MANGLE4: "IPv4 only. Change DSCP or TTL and set numeric packet or connection marks. Use a CIDR for address matching.",
-    RAW4: "IPv4 prerouting and output hooks. Actions accept, drop, notrack, log or passthrough. Use a CIDR for address matching.",
-    FILTER: "Chains input, forward, output. Actions accept, drop, reject, log, passthrough. Rules run in creation order.",
-    NAT: "Use srcnat with masquerade or src-nat, or dstnat with dst-nat or redirect. Specify a single IPv6 translation address.",
-    RAW: "Chains prerouting and output. Actions accept, drop, notrack, log and passthrough.",
-    MANGLE: "Use numeric packet and connection marks. Supported changes include DSCP and hop limit.",
-    LIST: "IPv6 hosts and routed prefixes. Removing the last member leaves an empty match set.",
-    ND: "Advertise on one named interface. RA interval uses min-max seconds. Advertise DNS with explicit IPv6 servers or self.",
-    PREFIX: "Create the ND interface first. Autonomous prefixes must be /64. Durations accept seconds, 1w2d or infinity.",
+    **frames.HINTS,
+    MANGLE4: "IPv4 only. Marks packets, connections and routes, and changes DSCP, TTL, MSS and priority. Marks have names.",
+    RAW4: "IPv4 only. Chains prerouting and output, before connections are tracked. Any other name makes a chain of your own.",
+    FILTER: "Chains input, forward and output. Any other name makes a chain that jump leads to. Rules run in their order.",
+    NAT: "Use srcnat with masquerade or src-nat, or dstnat with dst-nat or redirect. netmap keeps the host part of an address.",
+    RAW: "Chains prerouting and output, before connections are tracked.",
+    MANGLE: "Marks packets, connections and routes, and changes DSCP, hop limit, MSS and priority. Marks have names.",
+    LIST: "IPv6 hosts and routed prefixes. An entry with a timeout ends by itself. It is not saved, and neither is a dynamic one.",
+    ND: "Advertise on one interface, or with interface=all on those that have a prefix to advertise. RA interval uses min-max seconds. Advertise DNS sends the given servers, those of the router, or the router itself.",
+    PREFIX: "A prefix is advertised where an ND entry for its interface or for all is on. Autonomous prefixes must be /64. Durations accept seconds, 1w2d or infinity. "
+            "With a 6to4 interface the prefix starts with 2002 and the IPv4 address of that interface.",
     DEFAULT: "Lifetime and flag defaults apply to prefixes that omit those settings.",
     ND_SETTINGS: "Select trusted RA-enabled upstream interfaces. Active advertised servers override the default resolver until expiry. Named forwarding rules have priority. RA Use Search explicitly enables advertised suffixes for unqualified script lookups.",
     PROXY: "Proxy a single IPv6 host on one interface. Existing unmanaged Linux proxy entries are preserved.",
+    **conntrack.HINTS,
 }
 HOOKS = {
-    BR_FILTER: {key: ("filter", key, -200) for key in ("input", "forward", "output")},
-    BR_NAT: {"dstnat": ("filter", "prerouting", -300), "srcnat": ("filter", "postrouting", 300)},
-    FILTER: {x: ("filter", x, 0) for x in ("input", "forward", "output")},
-    RAW: {x: ("filter", x, -300) for x in ("prerouting", "output")},
-    MANGLE: {x: ("filter", x, -150) for x in ("prerouting", "input", "forward", "output", "postrouting")},
-    NAT: {"srcnat": ("nat", "postrouting", 100), "dstnat": ("nat", "prerouting", -100)},
+    **frames.HOOKS,
+    **{path: rules.HOOKS[kind] for path, (_, kind) in RULES.items()},
 }
-HOOKS[MANGLE4] = HOOKS[MANGLE]
-HOOKS[RAW4] = HOOKS[RAW]
+RESETS = ("reset-counters", "reset-counters-all")
 for _path in HOOKS:
-    SCHEMAS[_path] = (VERBS + " move", SCHEMAS[_path][1])
-PROTOCOLS = {"tcp", "udp", "sctp", "dccp", "ipv6-icmp", "esp", "ah", "gre"}
+    SCHEMAS[_path] = (" ".join((VERBS, "move", *RESETS)), SCHEMAS[_path][1])
 ND_DEFAULTS = {"ra-interval": "200-600", "ra-delay": 3, "ra-preference": "medium",
-               "ra-lifetime": 1800, "hop-limit": 64, "advertise-mac-address": True,
+               "ra-lifetime": 1800, "hop-limit": 0, "advertise-mac-address": True,
                "advertise-dns": "no", "managed-address-configuration": False, "other-configuration": False}
+# Until somebody changes it, one entry covers every interface that has a prefix to advertise.
+EVERY = {".id": "*FFFFFFFD", "interface": "all", **ND_DEFAULTS, "disabled": False}
+# What a prefix is while none is given. It is saved, and nothing of it is advertised.
+BLANK = "::/64"
 PREFIX_DEFAULTS = {"valid-lifetime": "30d", "preferred-lifetime": "7d", "autonomous": True, "on-link": True}
 
 
@@ -117,289 +118,109 @@ def _network(text):
     return ip.IPv6Network(text)
 
 
-def _set(label):
-    if not re.fullmatch("[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", label):
-        raise ValueError("invalid IPv6 address list")
-    return "v6_" + label.encode("ascii").hex()
+@lru_cache(65536)
+def _entry(text):
+    """What an entry of an address list stands for: a network, or the DNS name whose addresses it takes."""
+    try:
+        return _network(text)
+    except ValueError:
+        if not firewall.HOST.fullmatch(text) or not re.search("[A-Za-z]", text):
+            raise ValueError("expected an IPv6 address, network or DNS name") from None
+    return text.lower().rstrip(".")
 
 
-def _bounds(value, maximum):
-    if not re.fullmatch(r"[0-9]{1,5}(?:-[0-9]{1,5})?", value):
-        raise ValueError("expected an integer or range")
-    parts = [number(n, 0, maximum) for n in value.split("-")]
-    if parts[-1] < parts[0]:
-        raise ValueError("range end precedes start")
-    return "-".join(map(str, parts))
+def names(tables=None):
+    """The DNS names of the enabled entries, or without tables what was last found for each name."""
+    if tables is not None:
+        return sorted({entry for row in tables.get(LIST, []) if not row["disabled"] for entry in [_entry(row["address"])]
+                       if isinstance(entry, str)})
+    try:
+        return {name: [str(ip.IPv6Address(item)) for item in items] for name, items in json.loads(NAMES.read_text()).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
 
 
-def _mac(raw, unicast=False):
-    if not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", raw):
-        raise ValueError("Expected a six-byte MAC address")
-    if unicast and (int(raw[:2], 16) & 1 or raw == "00:00:00:00:00:00"):
-        raise ValueError("Expected a unicast source MAC address")
-    return raw.lower()
+def refresh_names():
+    """Look up the DNS names in the address lists. Fill the sets again when an answer changed."""
+    if not STATE.is_file():
+        return False
+    wanted, known = names(saved()), names()
+    found = {name: firewall._lookup(name, 6) for name in wanted[:64]}
+    if found == known:
+        return False
+    with _lock():
+        tables = _load()["tables"]
+        atomic(NAMES, json.dumps({name: found[name] for name in names(tables) if name in found}))
+        _apply_firewall(tables)
+    return True
 
 
-def _bridge_rule(path, row, stats):
-    chain, action = row["chain"], row["action"]
-    if chain not in HOOKS[path]:
-        raise ValueError("Invalid bridge chain")
-    parts = []
-    for key, token, blocked in (("in-interface", "iifname", ("output", "srcnat")),
-                                ("out-interface", "oifname", ("input", "dstnat"))):
-        if key in row:
-            if chain in blocked:
-                raise ValueError("Port selector unavailable at this hook")
-            parts.append(f'{token} "{name(row[key])}"')
-    for direction, field in (("src", "saddr"), ("dst", "daddr")):
-        key = direction + "-mac-address"
-        if key in row:
-            parts.append("ether " + field + " " + _mac(row[key]))
-    protocols = {"ip": "0x0800", "ipv6": "0x86dd", "arp": "0x0806", "vlan": "0x8100",
-                 "pppoe-discovery": "0x8863", "pppoe": "0x8864", "mpls-unicast": "0x8847"}
-    if "mac-protocol" in row:
-        if row["mac-protocol"] not in protocols:
-            raise ValueError("Unsupported Ethernet protocol")
-        parts.append("ether type " + protocols[row["mac-protocol"]])
-    if "vlan-id" in row:
-        if row.get("mac-protocol", "vlan") != "vlan":
-            raise ValueError("VLAN ID requires a VLAN frame")
-        parts.append("vlan id " + str(number(row["vlan-id"], 1, 4094)))
-    parts.append(f"counter packets {stats[0]} bytes {stats[1]}")
-    if path == BR_FILTER:
-        if action not in ("accept", "drop", "passthrough"):
-            raise ValueError("Unsupported bridge filter action")
-        if action != "passthrough":
-            parts.append(action)
-    else:
-        source = chain == "srcnat"
-        direction, field = ("src", "saddr") if source else ("dst", "daddr")
-        target = "to-" + direction + "-mac-address"
-        if action != direction + "-nat" or row.keys() & {"to-src-mac-address", "to-dst-mac-address"} != {target}:
-            raise ValueError("Specify one matching MAC translation action and target")
-        parts.append("ether " + field + " set " + _mac(row[target], source))
-        parts.append("accept")
-    parts.append('comment "' + NFT_TABLES["bridge"][2] + row[".id"][1:] + '"')
-    return " ".join(parts)
+def _compile(path, row, plan, *, tag="", stats=(0, 0)):
+    """The nftables rules of one firewall rule. The writer knows one name for the address of a translation."""
+    if "to-address" in row:
+        row = {**{key: value for key, value in row.items() if key != "to-address"}, "to-addresses": row["to-address"]}
+    return rules.compile_rule(row, RULES[path][1], plan, tag=tag, stats=stats)
 
 
-def _rule(path, row, stats=(0, 0)):
-    if path in BRIDGE:
-        return _bridge_rule(path, row, stats)
-    ipv4 = path in IPV4
-    family = "ip" if ipv4 else "ip6"
-    ttl = "ttl" if ipv4 else "hop-limit"
-    ttl_expr = "ip ttl" if ipv4 else "ip6 hoplimit"
-    chain, action = row["chain"], row["action"]
-    if chain not in HOOKS[path]:
-        raise ValueError("unsupported firewall chain")
-    hook = HOOKS[path][chain][1]
-    expr = []
-    for field, keyword in (("in-interface", "iifname"), ("out-interface", "oifname")):
-        if field not in row:
-            continue
-        if ((field == "out-interface" and hook in ("input", "prerouting")) or
-                (field == "in-interface" and hook in ("output", "postrouting"))):
-            raise ValueError("interface direction is unavailable on this hook")
-        value = row[field]
-        negate = "!= " if value.startswith("!") else ""
-        expr.append(f'{keyword} {negate}"{name(value.removeprefix("!"))}"')
-    for field, keyword in (("src-address", "saddr"), ("dst-address", "daddr")):
-        for key in ((field,) if ipv4 else (field, field + "-list")):
-            if key not in row:
-                continue
-            raw = row[key]
-            value = raw.removeprefix("!")
-            if ipv4:
-                target = str(ip.IPv4Network(value))
-            else:
-                target = str(_network(value)) if key == field else "@" + _set(value)
-            expr.append(f"{family} {keyword} " + ("!= " if raw.startswith("!") else "") + target)
-    if "connection-state" in row:
-        states = row["connection-state"].split(",")
-        if set(states) - {"new", "established", "related", "invalid", "untracked"}:
-            raise ValueError("invalid connection state")
-        expr.append("ct state " + ",".join(states))
-    for key, term, limit in (("packet-mark", "meta mark", 0xffffffff), ("connection-mark", "ct mark", 0xffffffff),
-                             ("dscp", family + " dscp", 63), (ttl, ttl_expr, 255)):
-        if key in row:
-            expr.append(f"{term} {number(row[key], 0, limit)}")
-    if "packet-size" in row:
-        expr.append("meta length " + _bounds(row["packet-size"], 65535))
-    proto = row.get("protocol")
-    if proto:
-        supported = (PROTOCOLS - {"ipv6-icmp"}) | {"icmp"} if ipv4 else PROTOCOLS
-        if proto not in supported:
-            raise ValueError("unsupported protocol for this address family")
-        expr.append("meta l4proto " + proto)
-    if any(key in row for key in ("src-port", "dst-port", "to-ports")) and proto not in ("tcp", "udp", "sctp", "dccp"):
-        raise ValueError("ports require a transport protocol")
-    for field, keyword in (("src-port", "sport"), ("dst-port", "dport")):
-        if field in row:
-            expr.append(f"{proto} {keyword} {_ports(row[field])}")
-    if "icmp-options" in row:
-        if proto != ("icmp" if ipv4 else "ipv6-icmp"):
-            raise ValueError("ICMP options require the matching ICMP protocol")
-        keyword = "icmp" if ipv4 else "icmpv6"
-        typ, sep, code = row["icmp-options"].partition(":")
-        expr.append(keyword + " type " + _bounds(typ, 255))
-        if sep:
-            expr.append(keyword + " code " + _bounds(code, 255))
-    if "tcp-flags" in row:
-        flags = row["tcp-flags"].split(",")
-        mask = [flag.removeprefix("!") for flag in flags]
-        if (proto != "tcp" or set(mask) - {"fin", "syn", "rst", "psh", "ack", "urg", "ecn", "cwr"}
-                or len(mask) != len(set(mask))):
-            raise ValueError("expected unique TCP flags")
-        yes_flags = " | ".join(f for f in flags if not f.startswith("!")) or "0"
-        expr.append("tcp flags & (" + " | ".join(mask) + ") == (" + yes_flags + ")")
-    packets, size = stats
-    expr.append(f"counter packets {packets} bytes {size}")
-    if row.get("log") or action == "log":
-        prefix = row.get("log-prefix", "openros-ipv4" if ipv4 else "openros-ipv6")
-        if not re.fullmatch("[A-Za-z0-9 ._:/-]{1,48}", prefix):
-            raise ValueError("invalid log prefix")
-        expr.append(f'log prefix "{prefix} "')
-    elif "log-prefix" in row:
-        raise ValueError("log-prefix requires logging")
-
-    changes = {"change-dscp": ("new-dscp", family + " dscp", 63),
-               "mark-packet": ("new-packet-mark", "meta mark", 0xffffffff),
-               "mark-connection": ("new-connection-mark", "ct mark", 0xffffffff),
-               "change-" + ttl: ("new-" + ttl, ttl_expr, 255)}
-    extras = {key for key in row if key.startswith("new-")}
-    if path in (MANGLE, MANGLE4) and action in changes:
-        key, term, limit = changes[action]
-        if extras != {key}:
-            raise ValueError(f"{action} requires only {key}")
-        expr.append(f"{term} set {number(str(row[key]).removeprefix('set:'), 0, limit)}")
-        if not row.get("passthrough", True):
-            expr.append("return")
-    elif extras:
-        raise ValueError("unexpected mangle setting")
-    elif action in ("log", "passthrough"):
-        pass
-    elif action == "accept" or action == "drop" and path != NAT:
-        expr.append(action)
-    elif path in (RAW, RAW4) and action == "notrack":
-        expr.append("notrack")
-    elif path == FILTER and action == "reject":
-        expr.append("reject")
-    elif path == NAT:
-        port = ":" + _ports(row["to-ports"], multiple=False) if "to-ports" in row else ""
-        if (chain, action) in (("srcnat", "masquerade"), ("dstnat", "redirect")):
-            expr.append(action + (" to " + port if port else ""))
-        elif (chain, action) in (("srcnat", "src-nat"), ("dstnat", "dst-nat")):
-            addr = _host(row.get("to-addresses", ""))
-            expr.append(("snat" if chain == "srcnat" else "dnat") + " to " +
-                        (f"[{addr}]{port}" if port else addr))
-        else:
-            raise ValueError("invalid IPv6 NAT action for this chain")
-    else:
-        raise ValueError("unsupported firewall action")
-    if "to-addresses" in row and action not in ("src-nat", "dst-nat"):
-        raise ValueError("unexpected to-addresses")
-    if "to-ports" in row and action not in ("src-nat", "dst-nat", "masquerade", "redirect"):
-        raise ValueError("unexpected to-ports")
-    expr.append('comment "' + NFT_TABLES[family][2] + row[".id"][1:] + '"')
-    return " ".join(expr)
-
-
-def _chain(path, chain):
-    return path.rsplit("/", 1)[1] + "_" + chain
-
-
-def _nft_snapshot(family):
-    table, marker, prefix = NFT_TABLES[family]
-    paths = FAMILIES[family]
-    tables = json.loads(command("nft", "-j", "list", "tables", family))["nftables"]
-    if not any(item.get("table", {}).get("name") == table for item in tables):
-        return None, {}
-    listing = json.loads(command("nft", "-j", "list", "table", family, table))["nftables"]
-    chains = {_chain(path, hook) for path in paths if path in HOOKS for hook in HOOKS[path]}
-    owned, handle, counters = False, None, {}
-    for item in listing:
-        if "metainfo" in item:
-            continue
-        if "table" in item:
-            if item["table"]["name"] != table or item["table"]["family"] != family:
-                raise ValueError("unexpected nftables table")
-            handle = number(item["table"].get("handle"), 1, (1 << 64) - 1)
-        elif "chain" in item and item["chain"]["name"] == marker and not item["chain"].get("hook"):
-            owned = True
-        elif "chain" in item and item["chain"]["name"] in chains:
-            continue
-        elif family == "ip6" and "set" in item and re.fullmatch("v6_[a-f0-9]+", item["set"]["name"]):
-            continue
-        elif "rule" in item:
-            rule = item["rule"]
-            match = re.fullmatch(prefix + r"([0-9A-F]{1,8})", rule.get("comment", ""))
-            if not match or rule["chain"] not in chains:
-                raise ValueError("unmanaged rule in the reserved firewall table")
-            for part in rule["expr"]:
-                counter = part.get("counter")
-                if isinstance(counter, dict):
-                    counters["*" + match[1]] = tuple(number(counter[k], 0, (1 << 64) - 1)
-                                                      for k in ("packets", "bytes"))
-        else:
-            raise ValueError("unmanaged object in the reserved firewall table")
-    if not owned or not handle:
+def _snapshot6():
+    """The handle of our IPv6 table, the counters of its rules and the entries rules put in its lists."""
+    items = firewall.contents("ip6 " + TABLE6)
+    if not items:
+        return None, {}, {}
+    if not any(item.get("chain", {}).get("name") == MARKER6 for item in items):
         raise ValueError("firewall table is not owned by OpenROS")
-    return handle, counters
+    handle = next(item["table"]["handle"] for item in items if "table" in item)
+    return (number(handle, 1, (1 << 64) - 1), *firewall.live(items))
 
 
-def _apply_firewall(tables, family="ip6"):
-    table, marker, _ = NFT_TABLES[family]
-    paths = FAMILIES[family]
-    current, counters = _nft_snapshot(family)
-    lines = []
+def _apply_firewall(tables):
+    current, stats, entries = _snapshot6()
+    parts = {path: [row for row in tables.get(path, []) if not row["disabled"]] for path in (FILTER, NAT, MANGLE, RAW)}
+    every = [row for rows in parts.values() for row in rows]
+    groups, known, timed = {}, names(), [row for row in firewall._timed() if row["family"] == 6]
+    for entry in tables.get(LIST, []):
+        members = groups.setdefault(entry["list"], [])
+        if not entry["disabled"]:
+            # A name stands for the addresses last found for it. One not looked up yet adds none.
+            what = _entry(entry["address"])
+            members.extend(map(_network, known.get(what, [])) if isinstance(what, str) else [what])
     # Delete by the inspected kernel handle. A replacement table under the
     # same name must cause the transaction to fail, never be overwritten.
-    if current:
-        lines.append(f"delete table {family} handle {current}")
-    groups, rules, used = {}, [], set()
-    for entry in (tables.get(LIST, []) if family == "ip6" else []):
-        if not entry["disabled"]:
-            groups.setdefault(entry["list"], []).append(_network(entry["address"]))
-    for path in HOOKS:
-        if path not in paths:
-            continue
-        for rule in tables.get(path, []):
-            if rule["disabled"]:
-                continue
-            for field in ("src-address-list", "dst-address-list"):
-                if field in rule:
-                    groups.setdefault(rule[field].removeprefix("!"), [])
-            used.add((path, rule["chain"]))
-            rules.append((path, rule))
-    if groups or rules:
-        lines.extend([f"create table {family} {table}", f"add chain {family} {table} {marker}"])
-        for label, addresses in groups.items():
-            target = f"ip6 {table} {_set(label)}"
-            lines.append(f"add set {target} {{ type ipv6_addr; flags interval; }}")
-            if addresses:
-                values = ", ".join(map(str, ip.collapse_addresses(addresses)))
-                lines.append(f"add element {target} {{ {values} }}")
-        for path, chain in sorted(used):
-            kind, hook, priority = HOOKS[path][chain]
-            lines.append(f"add chain {family} {table} {_chain(path, chain)} {{ type {kind} hook {hook} "
-                         f"priority {priority}; policy accept; }}")
-            if path == NAT and chain == "srcnat":
-                lines.append(f"add rule {family} {table} {_chain(path, chain)} "
-                             f'ipsec out reqid 805306368-1073741823 return comment "{NFT_TABLES[family][2]}0"')
-        for path, row in rules:
-            expr = _rule(path, row, counters.get(row[".id"], (0, 0)))
-            lines.append(f"add rule {family} {table} {_chain(path, row['chain'])} {expr}")
-    if lines:
-        command("nft", "-f", "-", stdin="\n".join(lines) + "\n")
+    lines = [f"delete table ip6 handle {current}"] if current else []
+    plan = rules.Plan(6, prefix="v6_", filled=rules.filled_by(every), tables=firewall._routing_for(every))
+    plan.real = True
+    members = {}
+    if groups or timed or every:
+        for row in timed:
+            groups.setdefault(row["list"], [])
+        chains, written = [], []
+        for path, rows in parts.items():
+            kind = RULES[path][1]
+            for chain, (hook_kind, hook, priority) in rules.HOOKS[kind].items():
+                if any(row["chain"] == chain for row in rows):
+                    chains.append(f"{rules.chain_name(kind, chain)} {{ type {hook_kind} hook {hook} "
+                                  f"priority {priority}; policy accept; }}")
+                    if chain == "srcnat":
+                        written.append(f"nat_srcnat ipsec out reqid 805306368-1073741823 return")
+            chains += [rules.chain_name(kind, chain) for chain in firewall.own_chains(kind, rows)]
+            for row in rows:
+                tag = "v" + row[".id"][1:]
+                written += [f"{rules.chain_name(kind, row['chain'])} {text}"
+                            for text in _compile(path, row, plan, tag=tag, stats=stats.get(tag, (0, 0)))]
+        members = rules.members(plan.groups)
+        table = "ip6 " + TABLE6
+        lines += [f"create table {table}", f"add chain {table} {MARKER6}", *(f"add chain {table} {chain}" for chain in chains),
+                  *firewall.write_table(table, plan, groups, timed, entries, members),
+                  *(f"add rule {table} {text}" for text in written)]
+        if every and conntrack.mode() == "auto":
+            lines += firewall.followed(table)
+    firewall._routes(6, plan)
+    firewall.complete(6, {"ip6 " + TABLE6: plan}, lambda: lines and command("nft", "-f", "-", stdin="\n".join(lines) + "\n"))
+    firewall._remember(6, {"ip6 " + TABLE6: plan}, members, every)
 
 
 def _apply_ipv4(tables):
-    _apply_firewall(tables, "ip")
-
-
-def _apply_bridge(tables):
-    _apply_firewall(tables, "bridge")
+    firewall._apply(firewall._load(), {"mangle": tables.get(MANGLE4, []), "raw": tables.get(RAW4, [])})
 
 
 def _seconds(s):
@@ -445,11 +266,14 @@ def _validate_nd(item):
         raise ValueError("advertise-dns must be yes, no or self")
     if "dns-servers" in item:
         nameservers = [_host(a.strip()) for a in item["dns-servers"].split(",")]
-        if len(nameservers) > 3 or len(nameservers) != len(set(nameservers)):
-            raise ValueError("provide one to three distinct IPv6 DNS servers")
+        if len(nameservers) > 16 or len(nameservers) != len(set(nameservers)):
+            raise ValueError("provide at most 16 distinct IPv6 DNS servers")
         item["dns-servers"] = ",".join(nameservers)
-    elif mode == "yes":
-        raise ValueError("advertise-dns=yes requires explicit IPv6 DNS servers")
+    if "pref64" in item:
+        blocks = [_network(a.strip()) for a in item["pref64"].split(",")]
+        if len(blocks) > 8 or any(block.prefixlen not in (32, 40, 48, 56, 64, 96) or block.network_address.is_unspecified for block in blocks):
+            raise ValueError("a NAT64 prefix has 32, 40, 48, 56, 64 or 96 bits")
+        item["pref64"] = ",".join(map(str, dict.fromkeys(blocks)))
 
 
 def _prefix_settings(row):
@@ -457,7 +281,12 @@ def _prefix_settings(row):
     preferred = _seconds(row["preferred-lifetime"])
     if preferred > valid or not valid:
         raise ValueError("preferred lifetime cannot exceed a positive valid lifetime")
-    if "prefix" in row:
+    if "6to4-interface" in row:
+        _device(row["6to4-interface"])
+        prefix = _network(row["prefix"])
+        if int(prefix.network_address) >> 80 or prefix.prefixlen < 48:
+            raise ValueError("The 6to4 interface gives the first 48 bits of the prefix. Leave them zero")
+    if "prefix" in row and row["prefix"] != BLANK and "6to4-interface" not in row:
         prefix = _network(row["prefix"])
         if (not prefix.prefixlen or prefix.network_address.is_multicast or prefix.network_address.is_link_local
                 or prefix.network_address.is_unspecified):
@@ -474,6 +303,13 @@ def _device(dev):
     return dev
 
 
+def _up(dev):
+    try:
+        return (Path("/sys/class/net") / dev / "carrier").read_text().strip() == "1"
+    except OSError:
+        return False  # there is no such link, or it is off
+
+
 def _local_dns(dev):
     devices = json.loads(command("ip", "-j", "-6", "address", "show", "dev", _device(dev)))
     valid = [addr for link in devices for addr in link.get("addr_info", [])
@@ -483,19 +319,56 @@ def _local_dns(dev):
     return _host(min(valid, key=lambda row: row.get("scope") != "global")["local"])
 
 
-def _ra_config(tables):
+def _resolvers():
+    """The IPv6 resolvers the router asks itself."""
+    from openros_network import load
+    return [server for server in load()["dns"].get("servers", []) if ":" in server and "%" not in server
+            and not ip.IPv6Address(server).is_loopback]
+
+
+def _announced(tables):
+    """The prefixes of the addresses that ask for it, by interface, without those that have an entry of their own."""
+    own = {(row["interface"], row["prefix"]) for row in tables.get(PREFIX, [])}
+    default = tables.get(DEFAULT, [PREFIX_DEFAULTS])[0]
+    return [{**{key: value for key, value in default.items() if key != ".id"}, "interface": dev, "prefix": str(block), "disabled": False,
+             "autonomous": default["autonomous"] and block.prefixlen == 64}
+            for dev, block in address.advertised(tables) if (dev, str(block)) not in own]
+
+
+def _prefixes(tables):
+    """The prefixes to advertise: those of the entries that are on and have one, then those of the addresses."""
+    return [row for row in [*tables.get(PREFIX, []), *_announced(tables)]
+            if not row["disabled"] and (row["prefix"] != BLANK or "6to4-interface" in row)]
+
+
+def _senders(tables, strict):
+    """The interfaces that send advertisements, each with its settings. An entry of an interface wins over the one for all."""
+    rows = tables.get(ND, [EVERY])
+    named = {row["interface"] for row in rows}
+    for row in rows:
+        if row["disabled"] or row["interface"] == "all":
+            continue
+        if (Path("/sys/class/net") / _device(row["interface"])).exists():
+            yield row
+        elif strict:
+            raise ValueError("no such IPv6 interface: " + row["interface"])
+    every = next((row for row in rows if row["interface"] == "all" and not row["disabled"]), None)
+    if every:
+        for dev in dict.fromkeys(row["interface"] for row in _prefixes(tables)):
+            if dev not in named and (Path("/sys/class/net") / _device(dev)).exists():
+                yield {**every, "interface": dev}
+
+
+def _ra_config(tables, strict=True):
     lines = []
     default = tables.get(DEFAULT, [PREFIX_DEFAULTS])[0]
     flag = lambda value: "on" if value else "off"
-    for item in tables.get(ND, []):
-        if item["disabled"]:
-            continue
-        dev = _device(item["interface"])
-        if not (Path("/sys/class/net") / dev).exists():
-            raise ValueError("no such IPv6 interface: " + dev)
+    prefixes = _prefixes(tables)
+    for item in _senders(tables, strict):
+        dev = item["interface"]
         low, high = _interval(item["ra-interval"])
         options = {
-            "AdvSendAdvert": "on", "IgnoreIfMissing": "off", "MinRtrAdvInterval": low,
+            "AdvSendAdvert": "on", "IgnoreIfMissing": "on", "MinRtrAdvInterval": low,
             "MaxRtrAdvInterval": high, "MinDelayBetweenRAs": item["ra-delay"],
             "AdvDefaultPreference": item["ra-preference"], "AdvDefaultLifetime": item["ra-lifetime"],
             "AdvCurHopLimit": item["hop-limit"], "AdvSourceLLAddress": flag(item["advertise-mac-address"]),
@@ -510,8 +383,8 @@ def _ra_config(tables):
             options["AdvLinkMTU"] = item["mtu"]
         lines.append(f"interface {dev} {{")
         lines.extend(f"    {key} {value};" for key, value in options.items())
-        for prefix in tables.get(PREFIX, []):
-            if prefix["interface"] != dev or prefix["disabled"]:
+        for prefix in prefixes:
+            if prefix["interface"] != dev:
                 continue
             row = {**default, **prefix}
             valid, preferred = _prefix_settings(row)
@@ -519,11 +392,15 @@ def _ra_config(tables):
                           "        AdvOnLink " + flag(row["on-link"]) + ";",
                           "        AdvAutonomous " + flag(row["autonomous"]) + ";",
                           f"        AdvValidLifetime {valid};", f"        AdvPreferredLifetime {preferred};",
+                          *([f"        Base6to4Interface {row['6to4-interface']};"] if "6to4-interface" in row else []),
                           "    };"])
         if item["advertise-dns"] != "no":
-            dns = (_local_dns(dev) if item["advertise-dns"] == "self"
-                   else " ".join(item["dns-servers"].split(",")))
-            lines.append(f"    RDNSS {dns} {{ AdvRDNSSLifetime {3 * high}; }};")
+            dns = ([_local_dns(dev)] if item["advertise-dns"] == "self"
+                   else item["dns-servers"].split(",") if "dns-servers" in item else _resolvers())
+            if dns:
+                lines.append(f"    RDNSS {' '.join(dns)} {{ AdvRDNSSLifetime {3 * high}; }};")
+        for block in item.get("pref64", "").split(",") if item.get("pref64") else ():
+            lines.append(f"    nat64prefix {block} {{ AdvValidLifetime {min(3 * high, 65528)}; }};")
         lines.append("};")
     return "\n".join(lines) + "\n" if lines else ""
 
@@ -551,8 +428,16 @@ def _radvd(signal_number=None):
         os.close(fd)
 
 
-def _apply_ra(tables):
-    content = _ra_config(tables)
+def advertise(tables):
+    """Bring the advertisements in line with the addresses. An address must not fail because of them."""
+    try:
+        _apply_ra(tables, strict=False)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("IPv6 router advertisements:", exc, file=sys.stderr)
+
+
+def _apply_ra(tables, strict=True):
+    content = _ra_config(tables, strict)
     config, pidfile = RUN / "radvd.conf", RUN / "radvd.pid"
     active = _radvd()
     if not content:
@@ -680,6 +565,18 @@ def _ra_inputs(row):
     return result
 
 
+def _usual():
+    """What the listings call the usual values, where the kernel has others: a default route from an advertisement counts
+    as much as a static one, and the neighbor table is larger. Saved settings are applied after this."""
+    for directory in _ra_targets():
+        try:
+            (directory / "ra_defrtr_metric").write_text("1\n")
+        except FileNotFoundError:
+            pass  # the link went away
+    for knob, count in (("gc_thresh3", 8192), ("gc_thresh2", 4096), ("gc_thresh1", 2048)):
+        (address.NEIGH / "default" / knob).write_text(f"{count}\n")
+
+
 def _ra_targets():
     # Linux consults the per-link value, with default copied on link creation.
     yield RA_SYSCTLS / "default"
@@ -756,6 +653,12 @@ def _incoming_view(rows):
 def _row(path, item):
     if not isinstance(item, dict) or not re.fullmatch(r"\*[0-9A-F]{1,8}", str(item.get(".id", ""))):
         raise ValueError("invalid IPv6 record ID")
+    if path in RULES:
+        return _rule_row(path, item)
+    if path in address.TABLES:
+        return address.clean(path, item)
+    if path in BRIDGE:
+        return frames.clean(path, item)
     row = {".id": item[".id"]}
     schema = {field.lstrip("*?!#"): field for field in SCHEMAS[path][1].split() if not field.startswith("!")}
     if item.keys() - schema.keys() - {".id"}:
@@ -778,16 +681,13 @@ def _row(path, item):
             row[key] = raw
     if path not in SINGLE:
         row.setdefault("disabled", False)
-    if path in HOOKS:
-        if path in IPV4 and row.get("protocol") == "1":
-            row["protocol"] = "icmp"
-        elif row.get("protocol") in ("icmpv6", "icmp6", "58"):
-            row["protocol"] = "ipv6-icmp"
-        _rule(path, row)
-    elif path == LIST:
-        _set(row["list"])
-        block = _network(row["address"])
-        row["address"] = str(block.network_address) if block.prefixlen == 128 else str(block)
+    if path == LIST:
+        rules.set_name(row["list"])
+        if row.keys() & {"timeout"}:
+            raise ValueError("an entry with a timeout is not saved")
+        block = _entry(row["address"])
+        if not isinstance(block, str):
+            row["address"] = str(block.network_address) if block.prefixlen == 128 else str(block)
     elif path == DEFAULT:
         row = {**PREFIX_DEFAULTS, **row}
         _prefix_settings(row)
@@ -795,14 +695,44 @@ def _row(path, item):
         if not _ra_inputs(row) and "ra-dns-interfaces" not in row:
             raise ValueError("Specify a route distance or ignored option")
     else:
-        _device(row["interface"])
+        if path != ND or row["interface"] != "all":
+            _device(row["interface"])
         if path == ND:
             row = {**ND_DEFAULTS, **row}
             _validate_nd(row)
         elif path == PREFIX:
-            row["prefix"] = str(_network(row["prefix"]))
+            row["prefix"] = str(_network(row.get("prefix", BLANK)))
         elif path == PROXY:
             row["address"] = _host(row["address"])
+    return row
+
+
+def _rule_row(path, item):
+    """A firewall rule as it is saved, with every property in the form the console shows."""
+    family, kind = RULES[path]
+    row, known = {".id": item[".id"]}, {"disabled": False, **item}
+    if kind == "nat" and "to-addresses" in known:
+        known["to-address"] = known.pop("to-addresses")
+    aside = known.pop("idle", {})
+    schema = {field.lstrip("*?!#") for field in SCHEMAS[path][1].split() if not field.startswith("!")}
+    if known.keys() - schema - {".id"} or not isinstance(aside, dict) or aside.keys() - rules.SPARE:
+        raise ValueError("unsupported or read-only IPv6 property")
+    kept = {}
+    for target, given in ((row, known), (kept, aside)):
+        for key, value in given.items():
+            if key == ".id" or value is None or value == "":
+                continue
+            if not isinstance(value, bool) and (not str(value).isprintable() or len(str(value).encode()) > 512):
+                raise ValueError("invalid IPv6 property " + key)
+            target[key] = rules.normal("to-addresses" if key == "to-address" else key, value, family)
+    if kept:
+        row["idle"] = kept
+    rules.settle(row)
+    if "chain" not in row:
+        raise ValueError("missing chain")
+    if "passthrough" in rules.TAKES.get(row.get("action"), ()):
+        row.setdefault("passthrough", True)
+    _compile(path, row, rules.Plan(family, wide=family == 4, prefix="addr_" if family == 4 else "v6_"))
     return row
 
 
@@ -810,11 +740,11 @@ def validate_settings(data):
     """Pure schema and dependency validation for disk replay and backup import."""
     if (not isinstance(data, dict) or data.keys() != {"next_id", "tables"} or
             type(data["next_id"]) is not int or not 1 <= data["next_id"] <= 0xffffffff or
-            not isinstance(data["tables"], dict) or data["tables"].keys() - SCHEMAS.keys()):
+            not isinstance(data["tables"], dict) or data["tables"].keys() - {*OWN, *address.TABLES}):
         raise ValueError("invalid IPv6 configuration")
     tables, ids = {}, set()
     for path, items in data["tables"].items():
-        if not isinstance(items, list) or len(items) > 4096 or path in SINGLE and len(items) != 1:
+        if not isinstance(items, list) or len(items) > (MOST if path == LIST else 4096) or path in (*SINGLE, address.SETTINGS) and len(items) != 1:
             raise ValueError("invalid IPv6 table size")
         rows = []
         for raw in items:
@@ -826,7 +756,7 @@ def validate_settings(data):
             ids.add(rid)
             rows.append(row)
         tables[path] = rows
-    if len(ids) > 8192:
+    if len(ids) - len(tables.get(LIST, [])) > 8192:
         raise ValueError("too many IPv6 entries")
     tables.setdefault(DEFAULT, [{".id": "*0", **PREFIX_DEFAULTS}])
     for path, keys in ((ND, ("interface",)), (PREFIX, ("interface", "prefix")),
@@ -834,47 +764,218 @@ def validate_settings(data):
         values = [tuple(row[key] for key in keys) for row in tables.get(path, [])]
         if len(set(values)) != len(values):
             raise ValueError("duplicate IPv6 entry")
-    devices = {row["interface"] for row in tables.get(ND, [])}
+    address.check(tables)
     for row in tables.get(PREFIX, []):
-        if row["interface"] not in devices:
-            raise ValueError("each prefix requires a configured ND interface")
         _prefix_settings({**tables[DEFAULT][0], **row})
     return {"next_id": data["next_id"], "tables": tables}
 
 
+# The text of the file whose contents were found in order. A list of thousands is read again with every change.
+_sound = None
+
+
+# The settings of this thread's together(), while it runs.
+_open = threading.local()
+
+
 def _load():
-    raw = json.loads(STATE.read_text()) if STATE.is_file() else {"next_id": 1, "tables": {}}
-    return validate_settings(raw)
+    global _sound
+    if getattr(_open, "data", None) is not None:
+        return _open.data
+    if not STATE.is_file():
+        return validate_settings({"next_id": 1, "tables": {}})
+    text = STATE.read_text()
+    raw = json.loads(text)
+    if text == _sound:
+        return raw
+    data = validate_settings(raw)
+    if data == raw:
+        _sound = text
+    return data
+
+
+def store(before, data, joined=None, apply=None):
+    """Save changed address lists or rules that were looked at, and bring the kernel in line with them. apply: for rules in
+    other tables than those of IPv6. joined: puts new entries into the table that is there, and tells whether that was enough."""
+    global _sound
+    apply = apply or _apply_firewall
+    if len(data["tables"].get(LIST, ())) > MOST:
+        raise ValueError("too many IPv6 entries")
+    try:
+        if not (joined and joined()):
+            apply(data["tables"])
+    except firewall.native.Unloaded:
+        apply(before["tables"])
+        raise
+    text = json.dumps(data, separators=(",", ":")) + "\n"
+    try:
+        atomic(STATE, text)
+    except OSError:
+        apply(before["tables"])
+        raise
+    _sound = text if _sound is not None else None
 
 
 @contextmanager
 def _lock():
+    if getattr(_open, "data", None) is not None:
+        yield  # together() has it.
+        return
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (RUN / "configuration.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
+@contextmanager
+def together(path):
+    """Around several changes of the rules of one menu. The kernel gets them with one load when the block ends, and refuses all
+    of them or none. What was changed before an error in the block stays changed."""
+    if getattr(_open, "data", None) is not None:
+        yield
+        return
+    from openros_safemode import consistent
+    ipv4 = path in IPV4
+    with consistent(), _lock():
+        before = _open.data = _load()
+        try:
+            yield
+        finally:
+            data, _open.data = _open.data, None
+            if data != before:
+                data = validate_settings(data)
+                with firewall.applying() if ipv4 else nullcontext():
+                    store(before, data, apply=_apply_ipv4 if ipv4 else None)
+
+
+def saved():
+    """The saved tables, read without the lock of this module. The IPv4 tables are written with it from elsewhere."""
+    return _load()["tables"]
+
+
+def follow(renamed, old, new):
+    """Give an interface list or a routing table its new name in the rules kept here."""
+    with _lock():
+        data = _load()
+        tables = data["tables"]
+        moved = [path for path in (*RULES, *BRIDGE) if renamed(tables.get(path, []))]
+        for row in tables.get(address.SETTINGS, []):
+            if row.get("accept-router-advertisements-on") == old:
+                row["accept-router-advertisements-on"] = new
+                moved.append(address.SETTINGS)
+        if not moved:
+            return
+        data = validate_settings(data)
+        with firewall.applying():
+            if set(moved) & set(IPV4):
+                _apply_ipv4(data["tables"])
+            if set(moved) & set(FIREWALL):
+                _apply_firewall(data["tables"])
+            if set(moved) & set(BRIDGE):
+                frames.apply(data["tables"])
+            atomic(STATE, json.dumps(data, separators=(",", ":")) + "\n")
+
+
+def refresh():
+    with _lock():
+        _apply_firewall(_load()["tables"])
+
+
+def lend(mark, find):
+    """Keep the networks of DHCPv6 leases in the address lists for as long as the leases run. mark names who asks for it, and
+    find() tells the end of each entry by its list and network, as seconds since the router started."""
+    def lent(row):
+        return row["family"] == 6 and row.get("comment") == mark
+    if not find() and not any(map(lent, firewall._timed())):
+        return
+    from openros_dns_static import _locked
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    held = _locked([firewall.STATE.with_suffix(".lock"), RUN / "configuration.lock"], 10)
+    try:
+        saved, wanted = firewall._timed(), find()
+        # An entry the administrator made stays as it is.
+        kept = [row for row in saved if not lent(row)]
+        for row in kept:
+            if row["family"] == 6:
+                wanted.pop((row["list"], row["address"]), None)
+        there = {(row["list"], row["address"]): row for row in saved if lent(row)}
+        for (label, network), until in wanted.items():
+            row = there.get((label, network))
+            if row is None:
+                row = {"family": 6, "list": label, "address": network, "since": firewall.boot_time(), "until": until, "comment": mark}
+            elif abs(row["until"] - until) > 5:
+                row = {**row, "until": until}
+            kept.append(row)
+        if sorted(map(str, kept)) != sorted(map(str, saved)):
+            firewall._write(firewall.TIMED, kept)
+            _apply_firewall(_load()["tables"])
+    finally:
+        for lock in held:
+            lock.close()
+
+
+def refresh_bridges():
+    """Bring the rules of the bridges in line with the interface lists they name."""
+    if frames.GROUPS.exists():
+        with _lock():
+            tables = _load()["tables"]
+            if frames.moved(tables):
+                frames.apply(tables)
+
+
 def read(path):
     if path not in SCHEMAS:
         raise ValueError("unsupported IPv6 path")
+    if path in conntrack.SCHEMAS:
+        return conntrack.read(path)
     with _lock():
         tables = _load()["tables"]
         rows = tables.get(path, [])
-        if path in HOOKS:
-            family = next(family for family, members in FAMILIES.items() if path in members)
-            stats = _nft_snapshot(family)[1] if any(not r["disabled"] for r in rows) else {}
+        if path in RULES:
+            others = [{**row, "disabled": False} for row in firewall.dynamic("raw")] if path == RAW4 else []
+            active = others or any(not r["disabled"] for r in rows)
+            stats = ((firewall._live() if path in IPV4 else _snapshot6()[1:])[0]) if active else {}
             for row in rows:
-                if row["disabled"] or row[".id"] in stats:
+                row["packets"], row["bytes"] = stats.get(("m" if path in IPV4 else "v") + row[".id"][1:], (0, 0))
+                row.update({"dynamic": False, "invalid": rules.broken(row)})
+                row.pop("idle", None)
+            for row in others:
+                row["packets"], row["bytes"] = stats.get("m" + row[".id"][1:], (0, 0))
+                rows.append({**row, "dynamic": True, "invalid": False})
+            if path in IPV4:
+                rows = firewall.shown_first(RULES[path][1]) + rows
+        elif path in BRIDGE:
+            stats = frames.snapshot()[1] if any(not r["disabled"] for r in rows) else {}
+            for row in rows:
+                broken = frames.broken(row)
+                if row["disabled"] or broken or row[".id"] in stats:
                     row["packets"], row["bytes"] = stats.get(row[".id"], (0, 0))
+                row.update({"dynamic": False, "invalid": broken})
+                row.pop("idle", None)
+        elif path == LIST:
+            known, own = names(), rows
+            rows = [*own, *firewall.passing(6, _snapshot6()[2])]
+            # The addresses last found for a name are entries of their own.
+            rows += [{".id": firewall.entry_id(row["list"], f"{row['.id']} {found}"), "list": row["list"], "address": found, "dynamic": True,
+                      "parent": row[".id"], "comment": row["address"]} for row in own if not row["disabled"]
+                     for found in known.get(row["address"].lower().rstrip("."), [])]
         elif path == ND:
-            active = bool(rows) and _radvd()
+            rows = tables.get(path, [dict(EVERY)])
+            senders = [row["interface"] for row in _senders(tables, False)] if _radvd() else []
+            named = {row["interface"] for row in rows}
             for row in rows:
-                row["running"] = active and not row["disabled"] and (Path("/sys/class/net") / row["interface"]).exists()
+                row["running"] = bool(set(senders) - named) if row["interface"] == "all" else row["interface"] in senders
+                row["default"] = row["interface"] == "all"
         elif path == ND_SETTINGS:
             return _incoming_view(rows)
         elif path == PREFIX:
-            rows = [{**tables[DEFAULT][0], **r} for r in rows]
+            rows = [{**tables[DEFAULT][0], **r, "dynamic": False} for r in rows]
+            rows += [{**row, ".id": f"*{0x80000000 | n:X}", "dynamic": True} for n, row in enumerate(_announced(tables), 1)]
+            # The entry of an interface counts before the one for all.
+            entries = {row["interface"]: not row["disabled"] for row in tables.get(ND, [EVERY])}
+            up = {dev: _up(dev) and entries.get(dev, entries.get("all", False)) for dev in {row["interface"] for row in rows}}
+            for row in rows:
+                row["running"] = not row["disabled"] and up[row["interface"]]
         elif path == PROXY:
             active = _proxies() if rows else set()
             for row in rows:
@@ -898,11 +999,25 @@ def _selected(path, rows, attrs):
 def change(path, verb, attrs):
     if path not in SCHEMAS or verb not in SCHEMAS[path][0].split() or not isinstance(attrs, dict):
         raise ValueError("unsupported IPv6 operation")
+    if path in conntrack.SCHEMAS:
+        return conntrack.change(path, verb, attrs)
     attrs = attrs.copy()
+    if verb in RESETS:
+        return _reset(path, verb, attrs)
+    if path == LIST:
+        return _change_list(verb, attrs)
     with _lock():
         before = _load()
-        data = copy.deepcopy(before)
+        group = getattr(_open, "data", None) is not None
+        # Inside together() only this row is looked at. The whole follows at the end.
+        data = {**before, "tables": {**before["tables"], path: [dict(item) for item in before["tables"].get(path, [])]}} if group else copy.deepcopy(before)
         rows = data["tables"].setdefault(path, [])
+        if path == ND and path not in before["tables"]:
+            # The entry for all interfaces is saved with the first change, and then it can be removed too.
+            rows.append({**EVERY, ".id": f"*{data['next_id']:X}"})
+            data["next_id"] += 1
+            if str(attrs.get(".id", "")).upper() == EVERY[".id"]:
+                attrs[".id"] = rows[0][".id"]
         if path == ND_SETTINGS:
             if any(v in ("", None) for v in attrs.values()):
                 raise ValueError("Use ra-ignored-options=none to accept advertised MTU")
@@ -921,25 +1036,42 @@ def change(path, verb, attrs):
                 if set(attrs) != {"destination"}:
                     raise ValueError("Supply a destination rule or end")
                 dest = attrs["destination"]
-                target = None if dest == "end" else _selected(path, rows, {".id": dest})
-                if target is row:
+                if dest == row[".id"]:
                     return row
+                if dest != "end" and firewall.place(rows, dest):
+                    _selected(path, rows, {".id": dest})
                 rows.remove(row)
-                rows.insert(len(rows) if target is None else rows.index(target), row)
+                rows.insert(firewall.place(rows, dest), row)
             elif verb != "set" and attrs:
                 raise ValueError("unexpected IPv6 parameters")
             elif verb == "set":
                 if not attrs:
                     raise ValueError("expected at least one property")
                 row.update(attrs)
+                if path in RULES:
+                    rules.settle(row, attrs)
+                elif path in BRIDGE:
+                    frames.settle(row, attrs)
             elif verb == "remove":
                 rows.remove(row)
             else:
                 row["disabled"] = verb == "disable"
-        data = validate_settings(data)
+        if not group:
+            data = validate_settings(data)
+        elif verb != "remove":
+            at = next(at for at, item in enumerate(rows) if item is row)
+            row = rows[at] = _row(path, row)
+        if path in RULES and verb in ("add", "set"):
+            rules.check(row)
+        elif path in BRIDGE and verb in ("add", "set"):
+            frames.check(row)
+        if group:
+            _open.data = data
+            return {".id": row[".id"], "removed": True} if verb == "remove" else next(
+                item for item in data["tables"][path] if item[".id"] == row[".id"])
         encoded = json.dumps(data, separators=(",", ":"))
-        if len(encoded.encode()) > 2 << 20:
-            raise ValueError("IPv6 settings exceed 2 MiB")
+        if len(encoded.encode()) > 8 << 20:
+            raise ValueError("IPv6 settings exceed 8 MiB")
         if path == ND_SETTINGS:
             from openros_rdnss import publish
             old = (before["tables"].get(ND_SETTINGS) or [{}])[0]
@@ -958,25 +1090,65 @@ def change(path, verb, attrs):
         elif path in IPV4:
             apply = _apply_ipv4
         elif path in BRIDGE:
-            apply = _apply_bridge
+            apply = frames.apply
         else:
-            apply = _apply_ra if path in RA else _apply_proxy
-        try:
-            apply(data["tables"])
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # nft transactions are atomic and proxy edits unwind individually.
-            # radvd may already have taken the new configuration on a failure.
-            if path in RA and (RUN / "radvd.conf").is_file():
-                _apply_ra(before["tables"])
-            raise
-        try:
-            atomic(STATE, encoded + "\n")
-        except OSError:
-            apply(_load()["tables"])
-            raise
+            apply = (lambda tables: _apply_ra(tables, strict=False)) if path in RA else _apply_proxy
+        with firewall.applying() if path in IPV4 else nullcontext():
+            try:
+                kept = next((item for item in data["tables"][path] if item[".id"] == row[".id"]), row)
+                if path == ND and verb in ("add", "set", "enable") and not kept["disabled"] and kept["interface"] != "all" \
+                        and not (Path("/sys/class/net") / kept["interface"]).exists():
+                    raise ValueError("no such IPv6 interface: " + kept["interface"])
+                apply(data["tables"])
+            except (OSError, ValueError, subprocess.SubprocessError) as failure:
+                # nft transactions are atomic and proxy edits unwind individually.
+                if isinstance(failure, firewall.native.Unloaded):
+                    apply(before["tables"])
+                # radvd may already have taken the new configuration on a failure.
+                if path in RA and (RUN / "radvd.conf").is_file():
+                    _apply_ra(before["tables"], strict=False)
+                raise
+            try:
+                atomic(STATE, encoded + "\n")
+            except OSError:
+                apply(_load()["tables"])
+                raise
         if verb == "remove":
             return {".id": row[".id"], "removed": True}
         return next(r for r in data["tables"][path] if r[".id"] == row[".id"])
+
+
+def _change_list(verb, attrs):
+    """Change an entry of an address list. One with a time to live is not saved."""
+    from openros_address_lists import together
+    selectors = [str(attrs.pop(key)) for key in (".id", "id", "numbers") if key in attrs]
+    if verb == "add" and selectors:
+        raise ValueError("cannot select an ID when adding an IPv6 entry")
+    if verb != "add" and len(selectors) != 1:
+        raise ValueError("expected one IPv6 record ID")
+    if verb == "set" and not attrs:
+        raise ValueError("expected at least one property")
+    if verb not in ("add", "set") and attrs:
+        raise ValueError("unexpected IPv6 parameters")
+    with together(verb, 6) as lists:
+        ident = selectors[0].upper() if selectors else None
+        if ident and ident.isdecimal():
+            ident = next((key for at, key in enumerate(lists.rows) if at == int(ident)), ident)
+        return lists.change(verb, attrs, ident)
+
+
+def _reset(path, verb, attrs):
+    rows = saved().get(path, [])
+    if verb == "reset-counters":
+        rows = [_selected(path, rows, attrs)]
+    if attrs:
+        raise ValueError("unexpected IPv6 parameters")
+    if path in BRIDGE:
+        with _lock():
+            frames.apply(saved(), {row[".id"] for row in rows})
+        return {"reset": len(rows)}
+    firewall.reset({("m" if path in IPV4 else "v") + row[".id"][1:] for row in rows})
+    return {"reset": len(rows)}
 
 
 def boot_bridge():
@@ -985,25 +1157,32 @@ def boot_bridge():
         with _lock():
             tables = _load()["tables"]
             if any(tables.get(path) for path in BRIDGE):
-                _apply_bridge(tables)
+                frames.apply(tables)
 
 
 def boot(*, include_bridge=True):
     """No default rules, advertisements or proxy entries on an unconfigured router."""
+    conntrack.boot()
+    _usual()
     if not STATE.is_file():
         return
     with _lock():
         tables = _load()["tables"]
         errors = []
-        for apply, paths in ((_apply_firewall, FIREWALL), (_apply_ipv4, IPV4), (_apply_bridge, BRIDGE),
-                             (_apply_ra_inputs, (ND_SETTINGS,)), (_apply_ra, (ND, PREFIX)), (_apply_proxy, (PROXY,))):
+        for apply, paths in ((_apply_firewall, FIREWALL), (_apply_ipv4, IPV4), (frames.apply, BRIDGE),
+                             (_apply_ra_inputs, (ND_SETTINGS,)), (address.apply, address.TABLES),
+                             (lambda tables: _apply_ra(tables, strict=False), (ND, PREFIX, address.ADDRESS)), (_apply_proxy, (PROXY,))):
             if paths == BRIDGE and not include_bridge:
                 continue
             if not any(tables.get(path) for path in paths):
                 continue
             try:
-                apply(tables)
+                with firewall.applying() if paths == IPV4 else nullcontext():
+                    apply(tables)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 errors.append(str(exc))
+        if not include_bridge and frames.moved(tables):
+            # The bridges had their rules before the interfaces were there.
+            frames.apply(tables)
         if errors:
             raise ValueError("IPv6 replay: " + ", ".join(errors))

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# https://github.com/PawanOsman/OpenROS
+# pppd runs this before the link of a user with a caller-id goes up, and waits for it. The caller is an Ethernet
+# address for PPPoE, and for L2TP the address at the other end of the tunnel. A number that an L2TP client sends
+# about itself never counts.
+tunnel=$(tr '\0' '\n' < "/proc/$PPPD_PID/cmdline" | sed -n '/^pppol2tp_tunnel_id$/{n;p;}')
+if [ -n "$tunnel" ]; then
+    # The list has all tunnels, whichever one is asked for.
+    caller=$(/usr/sbin/ip l2tp show tunnel | sed -n "/^Tunnel $tunnel,/,/^ *From /s/^ *From [^ ]* to \([^ ]*\).*/\1/p")
+else
+    caller=${REMOTENUMBER:-$MACREMOTE}
+fi
+[ "$(printf %s "$caller" | tr a-f A-F)" = "$OPENROS_CALLER" ] && exit 0
+logger -p daemon.warning -t pppd "login failure for user $PEERNAME from $caller: the caller-id of the secret is another one"
+kill -TERM "$PPPD_PID"

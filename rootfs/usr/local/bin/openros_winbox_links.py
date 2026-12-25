@@ -1,33 +1,10 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""WinBox views for managed bridges, member ports and VLANs."""
+"""Bridges, member ports and VLANs for the console and the API, in WinBox fields."""
 
 BRIDGE, PORT, VLAN = "interface/bridge", "interface/bridge/port", "interface/vlan"
-PATHS = {(20, 220): BRIDGE, (20, 221): PORT, (20, 222): VLAN}
-
-
-def menus():
-    from openros_winbox_gui import field, page
-    iface = {"type": "dynamic", "path": [20, 0]}
-    bridges = {"type": "dynamic", "path": [20, 220]}
-    return [
-        page("Bridges", [20, 220], [
-            field("Name", "string", "s10006", width=180),
-            field("Running", "bool", "b1000e", width=96, ro=1),
-            field("MTU", "number", "u10064", width=96, ro=1)],
-            nameval="Name", group="Bridge", refetchonchange=1),
-        page("Ports", [20, 221], [
-            field("Interface", "enm", "u1", values=iface, width=158),
-            field("Bridge", "enm", "u2", values=bridges, width=158)],
-            group="Bridge", nameval="Interface", refetchonchange=1),
-        page("VLAN", [20, 222], [
-            field("Name", "string", "s10006", width=140),
-            field("VLAN ID", "number", "u7d1", min=1, max=4094, width=86),
-            field("Interface", "enm", "u7d2", values=iface, width=144),
-            field("Running", "bool", "b1000e", width=96, ro=1)],
-            nameval="Name", refetchonchange=1)
-    ]
+MENUS = BRIDGE, PORT, VLAN
 
 
 def records(base):

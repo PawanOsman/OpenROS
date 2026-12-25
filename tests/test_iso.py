@@ -39,6 +39,12 @@ def default_iso():
     return root / "build" / f"openros-{version[1]}-x86_64.iso"
 
 
+def refused(output):
+    """Whether the console said that a command failed. It says why, and shows no exit status."""
+    return re.search(r"\(line \d+ column \d+\)|^(?:Script Error: |failure: |bad |expected |invalid |input does not match |no such |syntax error)",
+                     output, re.M)
+
+
 def passed(name):
     print("PASS", name, flush=True)
 
@@ -108,7 +114,9 @@ class Guest:
 
 
 @contextmanager
-def boot(iso, uefi, *, template=None, second_nic=False):
+def boot(iso, uefi, *, template=None, second_nic=0, wires=()):
+    """Start the image. More network cards are all on one cable, which has no other machine. wires are cables to another
+    guest: ("listen", port) here and ("connect", port) in the guest that starts later."""
     with tempfile.TemporaryDirectory(prefix="openros-test-") as directory:
         root = Path(directory)
         fmt = "qcow2" if template else "raw"
@@ -123,8 +131,11 @@ def boot(iso, uefi, *, template=None, second_nic=False):
                "-drive", f"if=virtio,format={fmt},file={disk}",
                "-nic", "user,restrict=on,model=virtio-net-pci",
                "-display", "none", "-monitor", "none", "-serial", "stdio"]
-        if second_nic:
-            cmd += ["-netdev", "hubport,id=lan,hubid=1", "-device", "virtio-net-pci,netdev=lan"]
+        for number in range(second_nic):
+            cmd += ["-netdev", f"hubport,id=lan{number},hubid=1", "-device", f"virtio-net-pci,netdev=lan{number}"]
+        for number, (side, port) in enumerate(wires):
+            cmd += ["-netdev", f"socket,id=wire{number},{side}=127.0.0.1:{port}", "-device",
+                    f"virtio-net-pci,netdev=wire{number},mac=52:54:00:{'5a' if side == 'listen' else '5b'}:00:{number + 2:02x}"]
         if uefi:
             ovmf = Path("/usr/share/OVMF")
             variables = root / "vars.fd"
@@ -242,15 +253,26 @@ def firewall(g):
 
 def wan(g):
     g.check("WAN DHCP", "for i in 1 2 3 4 5 6 7 8; do "
-            "ip -4 -o addr show dev eth0 | grep -Fq 10.0.2.15/24 && exit 0; sleep 1; done; exit 1")
+            "ip -4 -o addr show dev ether1 | grep -Fq 10.0.2.15/24 && exit 0; sleep 1; done; exit 1")
     try:
         leases = json.loads(g.cli("ip dhcp-client print --json"))
     except json.JSONDecodeError:
         raise CheckFailed("DHCP client status was not valid JSON") from None
-    expected = {"interface": "eth0", "status": "bound", "address": "10.0.2.15/24"}
+    expected = {"interface": "ether1", "status": "bound", "address": "10.0.2.15/24"}
     if not isinstance(leases, list) or not any(
             isinstance(row, dict) and all(row.get(k) == v for k, v in expected.items()) for row in leases):
-        raise CheckFailed("CLI DHCP client status does not match the bound eth0 lease")
+        raise CheckFailed("CLI DHCP client status does not match the bound ether1 lease")
+
+
+def services(g):
+    g.check("port names", "test -d /sys/class/net/ether1 && ! test -e /sys/class/net/eth0")
+    g.check("system log", "logger openros-log-check; for i in 1 2 3 4 5; do "
+            "grep -q openros-log-check /var/log/messages && exit 0; sleep 1; done; exit 1")
+    running = "pgrep -f '[b]in/openros-winbox --managed' || true"
+    g.check("service recovery", f"old=$({running}); test -n \"$old\" || exit 2; kill -9 $old; "
+            f"for i in 1 2 3 4 5 6 7 8; do new=$({running}); test -n \"$new\" && test \"$new\" != \"$old\" && exit 0; "
+            "sleep 1; done; exit 1")
+    passed("Port names, one system log, and a killed service comes back")
 
 
 def lan(g, restored=False):
@@ -292,8 +314,12 @@ def wireguard(g, restored=False):
         g.cli("interface set wgtest up")
         g.check("WireGuard public key", 'test "$(wg show wgtest public-key)" = "$(wg pubkey < /tmp/wgr)"')
         g.check("record server public key", "wg show wgtest public-key > /rw/test-server.pub")
-        g.cli('interface wireguard peers add interface=wgtest public-key="$(wg genkey | wg pubkey)" '
-              'allowed-address=10.60.0.0/24', status=1, pattern=r"(?i)overlap")
+        g.check("another peer", "wg genkey | wg pubkey > /tmp/other.pub")
+        g.cli('interface wireguard peers add interface=wgtest public-key="$(cat /tmp/other.pub)" '
+              'allowed-address=10.60.0.0/24,10.60.0.2/32')
+        g.check("the first peer keeps its address",
+                'wg show wgtest allowed-ips | grep -F "$(wg pubkey < /rw/test-client.key)" | grep -qF 10.60.0.2/32')
+        g.cli('interface wireguard peers remove interface=wgtest public-key="$(cat /tmp/other.pub)"')
     g.check("original peer retained",
             'test "$(wg show wgtest peers)" = "$(wg pubkey < /rw/test-client.key)"')
     g.check("WireGuard client", "ip -n a link add wgA type wireguard; "
@@ -302,10 +328,14 @@ def wireguard(g, restored=False):
             "ip -n a addr add 10.60.0.2/24 dev wgA; ip -n a link set wgA up")
     g.ping("WireGuard tunnel", "10.60.0.1")
     if not restored:
-        passed("WireGuard overlap rejected, original peer and tunnel traffic verified")
+        passed("WireGuard address stays with the first peer, original peer and tunnel traffic verified")
 
 
 def persistence(g):
+    # The image must list its own packages, each with every component it needs.
+    listed = json.loads(g.cli("system package print --json"))
+    if not listed or any(row["status"] != "enabled" for row in listed):
+        raise CheckFailed("the image has a missing, disabled or degraded package")
     g.cli("system identity set checkname")
     g.cli("ip firewall address-list add list=blocked address=198.51.100.2")
     g.cli("ip firewall filter add chain=forward protocol=icmp dst-address-list=blocked action=drop")
@@ -341,6 +371,7 @@ def main():
             g.check("persistent drive", "grep -q ' /rw ext4 rw' /proc/mounts")
             wan(g)
             passed(("UEFI" if args.uefi else "BIOS") + " boot and bound WAN DHCP status")
+            services(g)
             g.cli("ip address add absent0 192.0.2.5/24", status=1)
             g.cli("ip firewall nat add chain=srcnat action=drop", status=1)
             passed("Rejected nonexistent interface and invalid NAT action")

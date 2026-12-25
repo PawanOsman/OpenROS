@@ -13,11 +13,14 @@ import time
 
 import openros_provider as provider
 import openros_storage as storage
+import openros_tools_live as live
 
 SERVICES = {"tcp-conn": None, "http-get": 80, "https-get": 443, "dns": 53}
 HTTP = {"http-get", "https-get"}
 RECORDS = {"A": "ip-address", "AAAA": "ipv6-address", "NS": "name-servers", "MX": "mail-servers"}
 CERTS = Path("/etc/openros/certs")
+# How long a test waits for its answer, in seconds.
+WAIT = (0.01, 60)
 FIELDS = ("dns-server record-type #port thr-tcp-connection-time thr-http-time http-codes certificate "
           "?check-certificate tls-name !name-servers !mail-servers !tcp-connect-time !http-status "
           "!http-response-time !dns-response-time !dns-status")
@@ -54,12 +57,10 @@ def _record(row):
     return (row.get("record-type") or "A").upper()
 
 
-def validate(row, endpoint, duration):
+def validate(row, endpoint, target, duration):
     kind = row["type"]
     if kind not in SERVICES:
         raise ValueError("Unsupported Netwatch type")
-    if row["packet-count"] != 1:
-        raise ValueError("Service checks use one request per interval")
     selected = port(row)
     if not selected or not 1 <= selected <= 65535:
         raise ValueError("Choose one TCP service port between 1 and 65535")
@@ -69,10 +70,10 @@ def validate(row, endpoint, duration):
             raise ValueError("Select an explicit DNS server and A, AAAA, NS or MX")
         address = endpoint(row["dns-server"])
     else:
-        address = endpoint(row["host"])
-    if address.is_link_local or address.is_reserved and not address.is_loopback:
+        address = target(row["host"])
+    if address and address.is_reserved and not address.is_loopback:
         raise ValueError("Choose a reachable unicast service IP address")
-    if row.get("src-address") and endpoint(row["src-address"]).version != address.version:
+    if row.get("src-address") and address and endpoint(row["src-address"]).version != address.version:
         raise ValueError("Source and service address families differ")
     if kind in HTTP:
         _codes(row.get("http-codes"))
@@ -85,7 +86,6 @@ def validate(row, endpoint, duration):
     for threshold in ("thr-tcp-connection-time", "thr-http-time"):
         if row.get(threshold):
             duration(row[threshold], 0.001, 60)
-    return kind, address, selected, (_hostname(row["host"]).lower(), _record(row)) if kind == "dns" else ()
 
 
 def _remaining(deadline):
@@ -142,20 +142,25 @@ def _http(sock, row, deadline, addr):
 
 
 def _connection(row, duration):
-    addr = ip.ip_address(row["host"])
-    output = {}
+    addr, link = live.target(row["host"], names=True)
+    name = re.split("[%@]", row["host"])[0]
+    if name != str(addr) and ":" not in name and not name.rpartition(".")[2].isdigit():
+        row = {**row, "tls-name": row.get("tls-name") or name}
+    output = {"ip-address" if addr.version == 4 else "ipv6-address": str(addr)}
     reasons = []
     try:
         if row["type"] == "https-get":
             context, fingerprint = _tls(row)
         start = time.monotonic()
-        deadline = start+duration(row["timeout"], 0.2, 5)
+        deadline = start+duration(row["timeout"], *WAIT)
         family = socket.AF_INET if addr.version == 4 else socket.AF_INET6
         with socket.socket(family, socket.SOCK_STREAM) as raw:
             raw.settimeout(_remaining(deadline))
+            if link:
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, link.encode() + b"\0")
             if row.get("src-address"):
                 raw.bind((row["src-address"], 0))
-            raw.connect((str(addr), port(row)))
+            raw.connect((str(addr), port(row), 0, live.device(link)[1]) if link and addr.version == 6 else (str(addr), port(row)))
             elapsed = _ms(start)
             output["tcp-connect-time"] = f"{elapsed:.3f}ms"
             limit = row.get("thr-tcp-connection-time")
@@ -196,7 +201,7 @@ def _dns(row, duration):
     kind = _record(row)
     query = dns.message.make_query(_hostname(row["host"]) + ".", kind)
     start = time.monotonic()
-    deadline = start + duration(row["timeout"], 0.2, 5)
+    deadline = start + duration(row["timeout"], *WAIT)
     args = {"where": row["dns-server"], "port": port(row), "source": row.get("src-address") or None}
     try:
         response = dns.query.udp(query, timeout=_remaining(deadline), **args)

@@ -1,7 +1,10 @@
 # Copyright (c) 2026 OpenROS contributors
 # SPDX-License-Identifier: MIT
 # https://github.com/PawanOsman/OpenROS
-"""Opt-in DHCPv6 clients and explicitly scoped ISC DHCP relays."""
+"""Opt-in DHCPv6 clients and DHCP relays of both families.
+
+A client or relay whose interface cannot be used yet is saved and starts as soon as it can. RUN/waiting.json says why it waits.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -20,49 +23,66 @@ import sys
 import time
 
 import openros_dhcp6 as server6
-from openros_dhcp import elapsed, label, members
+from openros_dhcp import elapsed, interval, label, members, names
+from openros_dhcp6 import Waits
 from openros_network import atomic, command, load as network, name, number, yes
 
 STATE = Path("/etc/openros/dhcp-edge.json")
 RUN = Path("/run/openros-dhcp-edge")
 WORKER = Path(__file__).with_name("openros_dhcp6_client.py")
-RELAY_WORKER = WORKER.with_name("openros_dhcp6_relay.py")
-RELAY = "/usr/sbin/dhcrelay"
+RELAY_WORKERS = {"r4": WORKER.with_name("openros_dhcp_relay.py"), "r6": WORKER.with_name("openros_dhcp6_relay.py")}
 CLIENT, RELAY4, RELAY6 = "ipv6/dhcp-client", "ip/dhcp-relay", "ipv6/dhcp-relay"
 OPTION = CLIENT + "/option"
 RELAY_OPTION = RELAY6 + "/option"
 BINDING = RELAY6 + "/binding"
+WAITING = RUN / "waiting.json"
 SINGLE = set()
 CONTROL = "add set remove enable disable"
-RELAY_FIELDS = "*name *interface *upstream-interface *dhcp-server ?disabled comment !status !running"
+RELAY_FIELDS = "*name *interface upstream-interface *dhcp-server ?disabled comment !status !running"
+# This option is always there. It carries the Ethernet address of the client, where the router knows it.
+CLIENT_MAC = {".id": "*FFFFFFF3", "name": "client_mac", "code": 79, "value": "0x0001$(CLIENT_MAC)", "only-if-client-mac-available": True}
 SCHEMAS = {
     CLIENT: (CONTROL + " renew release",
              "*interface request pool-name #pool-prefix-length prefix-hint ?accept-prefix-without-address "
-             "custom-client-duid #custom-iana-id #custom-iapd-id ?rapid-commit dhcp-options "
+             "custom-client-duid ?use-interface-duid #custom-iana-id #custom-iapd-id ?rapid-commit dhcp-options prefix-address-lists "
+             "?use-peer-dns ?add-default-route #default-route-distance default-route-tables ?validate-server-duid "
              "downstream-interface #subnet-id ~script ?disabled comment !status !duid !server !address "
-             "!address-expires-after !prefix !prefix-expires-after !downstream-address !dns-servers"),
-    OPTION: ("add set remove", "*name *#code *value !raw-value comment"),
-    RELAY4: (CONTROL, RELAY_FIELDS + " local-address ?add-relay-info"),
-    RELAY6: (CONTROL, RELAY_FIELDS + " link-address ?store-relayed-bindings dhcp-options trusted-relays"),
-    RELAY_OPTION: ("add set remove", "*name *#code *value ?only-if-client-mac-available !raw-value comment"),
+             "!address-expires-after !address-preferred-lifetime !prefix !prefix-expires-after !prefix-preferred-lifetime "
+             "!downstream-address !dns-servers"),
+    OPTION: ("add set remove", "*name *#code value !raw-value comment"),
+    RELAY4: (CONTROL + " reset-counters", RELAY_FIELDS + " local-address ?local-address-as-src-ip dhcp-server-vrf delay-threshold "
+             "?add-relay-info relay-info-remote-id !requests !responses"),
+    RELAY6: (CONTROL, RELAY_FIELDS + " link-address ?store-relayed-bindings dhcp-options trusted-relays delay-threshold"),
+    RELAY_OPTION: ("add set remove", "*name *#code value ?only-if-client-mac-available !raw-value comment"),
     BINDING: ("", "!relay !prefix !peer-address !client-address !relay-depth !life-time !last-seen !iaid !preferred-life-time !deprecated"),
 }
 HINTS = {
     CLIENT: "Select info, address, prefix or address,prefix. A prefix needs a pool name. "
             "Optionally assign the first host of a delegated subnet to a downstream interface. "
-            "Configure ND and routes separately. Release pauses the client until renew or restart.",
-    OPTION: "Use 0x followed by hex bytes or single-quoted text. Protocol control options are reserved.",
-    RELAY4: "Choose separate client-facing and upstream interfaces, and up to ten server IPv4 addresses. "
-            "The relay uses the primary IPv4 address of the client-facing interface.",
-    RELAY6: "Choose separate client-facing and upstream interfaces and up to ten server IPv6 addresses. "
+            "The default route goes to the router that answered, in the default table or in those named as table or table:distance. "
+            "Release pauses the client until renew or restart.",
+    OPTION: "Use 0x followed by hex bytes, or text in single quotes. A quoted number or address stands for its bytes, with an s in "
+            "front of the quotes for its letters. The client sends the control options of the protocol itself.",
+    RELAY4: "Choose the client-facing interface and up to ten server IPv4 addresses. "
+            "The relay uses the first IPv4 address of the client-facing interface, or the local address you enter. "
+            "Answers through another interface than the upstream interface are left out when one is chosen. "
+            "Relay information names the interface, and the Ethernet address of the client or the remote ID you enter. "
+            "With a delay threshold, requests of clients that have looked for a server for less time are left to others.",
+    RELAY6: "Choose the client-facing interface and up to ten server IPv6 addresses. "
+            "Without an upstream interface the route to the first server selects it. "
             "An explicit link address must belong to the client-facing interface. Use distinct link addresses. "
-            "For chained relays enter up to eight trusted downstream IPv6 addresses, separated by commas.",
-    RELAY_OPTION: "Static Interface-ID (18), Remote-ID (37, including four enterprise octets) or Subscriber-ID "
+            "For chained relays enter up to eight trusted downstream IPv6 addresses, separated by commas. "
+            "With a delay threshold, requests of clients that have looked for a server for less time are left to others.",
+    RELAY_OPTION: "For example Interface-ID (18), Remote-ID (37, including four enterprise octets) or Subscriber-ID "
                   "(38). Use single-quoted text or 0x hex. Use code 79 with value auto to send a known "
                   "Ethernet address. MAC conditions use a valid neighbor on this downstream link.",
     BINDING: "Live prefix delegations from correlated DHCPv6 Replies. Expire on timeout or relay restart. No routes are installed.",
 }
+# What the client writes into its messages by itself.
+RESERVED = {*range(1, 16), 18, 19, 20, 23, 24, 25, 26, 32, 36, 37, 38, 43, 44, 45, 46, 67, 79}
 LIMITS = {CLIENT: 32, OPTION: 128, RELAY4: 32, RELAY6: 32, RELAY_OPTION: 128}
+# Menus whose numbers and switches can be unset.
+CLEARS = {CLIENT}
 
 
 def _device(value):
@@ -81,32 +101,22 @@ def _server(value, family):
 
 
 def _option(item, relay=False):
-    code, value = item["code"], item["value"]
+    code, value = item["code"], item.get("value", "")
     number(code, 1, 65535)
-    if relay:
-        if code == 79:
-            if value != "auto":
-                raise ValueError("Use auto to supply the Ethernet hardware type and client MAC")
-            return "auto"
-        if code not in (18, 37, 38):
-            raise ValueError("DHCPv6 relay option code must be 18, 37, 38 or 79")
-    elif code <= 15 or code in {18, 19, 20, 23, 24, 25, 26, 32, 36, 37, 38, 43, 44, 45, 46, 67, 79}:
-        raise ValueError("reserved DHCPv6 option")
-    if re.fullmatch(r"0x(?:[0-9a-fA-F]{2}){1,512}", value):
-        data = bytes.fromhex(value[2:])
-    elif value.startswith("'") and value.endswith("'") and len(value) >= 3:
-        data = value[1:-1].encode()
-    else:
-        raise ValueError("expected DHCPv6 hex octets or single-quoted text")
+    if relay and value in ("auto", CLIENT_MAC["value"]):
+        if code != 79:
+            raise ValueError("Only option 79 carries the address of the client")
+        return "auto"
+    data = server6.octets(value)
     if len(data) > 512:
         raise ValueError("DHCPv6 option exceeds 512 bytes")
-    if relay and code == 37 and (len(data) < 5 or not int.from_bytes(data[:4], "big")):
+    if relay and code == 37 and value and (len(data) < 5 or not int.from_bytes(data[:4], "big")):
         raise ValueError("Remote-ID requires a nonzero enterprise number and identifier")
     return data.hex()
 
 
 def _options(row, tables, relay=False):
-    by_name = {r["name"]: r for r in tables[RELAY_OPTION if relay else OPTION]}
+    by_name = {r["name"]: r for r in ([CLIENT_MAC, *tables[RELAY_OPTION]] if relay else tables[OPTION])}
     values = {}
     for key in members(row.get("dhcp-options", ""), limit=16):
         if key not in by_name:
@@ -114,6 +124,8 @@ def _options(row, tables, relay=False):
         item = by_name[key]
         if item["code"] in values:
             raise ValueError("duplicate DHCPv6 option code")
+        if item["code"] in ((9, 13) if relay else RESERVED):
+            raise ValueError("the protocol sets this DHCPv6 option itself: " + key)
         values[item["code"]] = _option(item, relay)
     if sum(4 + (8 if v == "auto" else len(v) // 2) for v in values.values()) > 512:
         raise ValueError("combined DHCPv6 options exceed 512 bytes")
@@ -126,27 +138,33 @@ def _client(row):
         raise ValueError("request must be info, address, prefix or address,prefix")
     row["request"] = ",".join(sorted(request))
     row.setdefault("rapid-commit", False)
-    if row.get("accept-prefix-without-address") and len(request) != 2:
-        raise ValueError("select both address and prefix for optional address assignment")
+    if "default-route-distance" in row:
+        number(row["default-route-distance"], 1, 255)
+    if "default-route-tables" in row:
+        for part in members(row["default-route-tables"], str, 16):
+            table, _, distance = part.partition(":")
+            if not label(table) or distance and not number(distance, 1, 255):
+                raise ValueError("expected routing tables, each as table or table:distance")
     if "custom-client-duid" in row:
         row["custom-client-duid"] = server6._duid(row["custom-client-duid"])
     if "dhcp-options" in row:
         row["dhcp-options"] = ",".join(members(row["dhcp-options"], limit=16))
-    if "prefix" not in request:
-        if row.keys() & {"pool-name", "prefix-hint", "downstream-interface", "subnet-id"}:
-            raise ValueError("select request=prefix or address,prefix to use delegation")
-        row.pop("pool-prefix-length", None)
-        return
-    if label(row.get("pool-name")) in ("all", "static-only", "none"):
+    if "prefix-address-lists" in row:
+        row["prefix-address-lists"] = names(row["prefix-address-lists"])
+    if "prefix" in request and "pool-name" not in row:
+        raise ValueError("a client that asks for a prefix needs a pool name")
+    if "pool-name" in row and label(row["pool-name"]) in ("all", "static-only", "none"):
         raise ValueError("expected a distinct delegated pool name")
-    size = number(row.setdefault("pool-prefix-length", 64), 32, 128)
+    size = number(row.get("pool-prefix-length", 64), 32, 128)
     if "prefix-hint" in row:
         hint = ip.IPv6Network(row["prefix-hint"])
         if not hint.network_address.is_unspecified:
             server6._prefix(row["prefix-hint"])
-        if not 8 <= hint.prefixlen <= size:
+        if hint.prefixlen and not 8 <= hint.prefixlen <= size:
             raise ValueError("prefix hint is incompatible with the requested pool")
         row["prefix-hint"] = str(hint)
+        if not hint.prefixlen:
+            del row["prefix-hint"]
     if "downstream-interface" in row:
         if size > 126 or row["interface"] == row["downstream-interface"]:
             raise ValueError("use a separate downstream interface and a pool length of at most 126")
@@ -191,7 +209,7 @@ def _record(path, source):
     if path == CLIENT:
         _client(row)
     else:
-        if row["interface"] == row["upstream-interface"]:
+        if row["interface"] == row.get("upstream-interface"):
             raise ValueError("select a separate upstream interface")
         family = 4 if path == RELAY4 else 6
         row["dhcp-server"] = ",".join(members(row["dhcp-server"], lambda v: _server(v, family), 10))
@@ -199,10 +217,20 @@ def _record(path, source):
             row.setdefault("add-relay-info", False)
             if "local-address" in row:
                 row["local-address"] = _server(row["local-address"], 4)
+            if row.get("dhcp-server-vrf", "main") == "main":
+                row.pop("dhcp-server-vrf", None)
+            else:
+                _device(row["dhcp-server-vrf"])
+            if not re.fullmatch(r"[ -~]{0,200}", row.get("relay-info-remote-id", "")):
+                raise ValueError("Use up to 200 plain characters for the remote ID")
         elif "link-address" in row:
             row["link-address"] = str(server6._unicast(row["link-address"]))
         if path == RELAY6 and "dhcp-options" in row:
             row["dhcp-options"] = ",".join(members(row["dhcp-options"], limit=4))
+        if "delay-threshold" in row and row["delay-threshold"] == "none":
+            del row["delay-threshold"]
+        elif "delay-threshold" in row:
+            number(interval(row["delay-threshold"]), 1, 65535 if path == RELAY4 else 655)
         if path == RELAY6 and "trusted-relays" in row:
             peers = members(row["trusted-relays"],lambda v:_server(v,6),8)
             if set(peers).intersection(row["dhcp-server"].split(",")):
@@ -249,15 +277,13 @@ def validate_settings(data):
                     if row[key] in links:
                         raise ValueError("conflicting DHCPv6 client interfaces")
                     links.add(row[key])
-    for path in (RELAY4, RELAY6):
-        rows = [r for r in tables[path] if not r["disabled"]]
-        groups = {(r["upstream-interface"], r["dhcp-server"], r.get("add-relay-info")) for r in rows}
-        if len(groups) > 1:
-            raise ValueError("relays of one family must share an upstream, servers and relay-info policy")
-        if rows and rows[0]["upstream-interface"] in {r["interface"] for r in rows}:
-            raise ValueError("a relay upstream cannot also be a client-facing relay interface")
-        if path == RELAY6 and any(links & {r["interface"], r["upstream-interface"]} for r in rows):
-            raise ValueError("DHCPv6 client and relay interfaces overlap")
+    rows = [r for r in tables[RELAY6] if not r["disabled"]]
+    if len({(r.get("upstream-interface"), r["dhcp-server"]) for r in rows}) > 1:
+        raise ValueError("IPv6 relays must share an upstream and servers")
+    if rows and rows[0].get("upstream-interface") in {r["interface"] for r in rows}:
+        raise ValueError("a relay upstream cannot also be a client-facing relay interface")
+    if any(links & {r["interface"], r.get("upstream-interface")} for r in rows):
+        raise ValueError("DHCPv6 client and relay interfaces overlap")
     return {"next_id": data["next_id"], "tables": tables}
 
 
@@ -279,22 +305,32 @@ def _key(row):
     return "c" + row[".id"][1:]
 
 
+def _entries(job):
+    return job if isinstance(job, list) else [job]
+
+
+# What a client that does not ask for a prefix keeps, and does not use.
+DELEGATED = ("pool-name", "pool-prefix-length", "prefix-hint", "downstream-interface", "subnet-id", "accept-prefix-without-address")
+
+
 def _jobs(tables):
     jobs = {}
     for row in tables[CLIENT]:
         if not row["disabled"]:
-            config = {k: v for k, v in row.items() if k not in ("comment", "dhcp-options", "script")}
+            unused = () if "prefix" in row["request"] else DELEGATED
+            left = ("comment", "dhcp-options", "prefix-address-lists", "script", *unused)
+            config = {"pool-prefix-length": 64, **{k: v for k, v in row.items() if k not in left}}
             config["options"] = _options(row, tables)
             jobs[_key(row)] = config
     for path, key in ((RELAY4, "r4"), (RELAY6, "r6")):
         rows = [{k: v for k, v in row.items() if k not in ("name", "comment")}
                 for row in tables[path] if not row["disabled"]]
         if rows:
-            if path == RELAY6 and any(r.get("dhcp-options") or r.get("store-relayed-bindings") or r.get("trusted-relays") for r in rows):
+            if path == RELAY6:
                 for r in rows:
                     r["options"] = _options(r, tables, relay=True)
                     chosen = members(r.get("dhcp-options", ""), limit=4)
-                    r["mac-required"] = [o["code"] for o in tables[RELAY_OPTION]
+                    r["mac-required"] = [o["code"] for o in (CLIENT_MAC, *tables[RELAY_OPTION])
                                          if o["name"] in chosen and (o.get("only-if-client-mac-available")
                                                                     or o["code"] == 79)]
             jobs[key] = rows
@@ -302,11 +338,25 @@ def _jobs(tables):
 
 
 def _link(dev, family):
+    if not (Path("/sys/class/net") / _device(dev)).exists():
+        raise Waits("The interface does not exist: " + dev)
     links = json.loads(command("ip", "-j", "-" + str(family), "address", "show", "dev", dev))
     if len(links) != 1 or links[0].get("ifname") != dev or "UP" not in links[0].get("flags", []):
-        raise ValueError("DHCP interface is missing or down: " + dev)
+        raise Waits("The interface is down: " + dev)
     return [a["local"] for a in links[0].get("addr_info", [])
             if not a.get("tentative") and not a.get("dadfailed") and "local" in a]
+
+
+def _toward(server, clients):
+    """The interface the routing table uses to reach a server, for a relay that names none."""
+    try:
+        routes = json.loads(command("ip", "-j", "-6" if ":" in server else "-4", "route", "get", server))
+    except ValueError:
+        routes = []
+    dev = routes[0].get("dev") if len(routes) == 1 else None
+    if not dev or dev == "lo" or dev in clients:
+        raise Waits("No route leads to the DHCP server through another interface")
+    return dev
 
 
 def _argv(key, cfg):
@@ -321,44 +371,81 @@ def _argv(key, cfg):
         if "downstream-interface" in cfg:
             _link(cfg["downstream-interface"], 6)
         return [sys.executable, "-Es", str(WORKER), key]
-    family = int(key[-1])
-    up = cfg[0]["upstream-interface"]
-    servers = cfg[0]["dhcp-server"].split(",")
-    args = [RELAY, "-" + str(family), "-d", "-pf", str(RUN / (key + ".pid"))]
-    _link(up, family)
-    if family == 4:
+    argv = [sys.executable, "-Es", str(RELAY_WORKERS[key]), key]
+    if key == "r4":
         v4 = network()
-        if any(not r.get("disabled", False) for r in v4["servers"].values()):
-            raise ValueError("disable the local DHCPv4 server before starting a relay")
-        if cfg[0]["add-relay-info"]:
-            args.extend(["-a", "-m", "discard"])
         for row in cfg:
             dev = row["interface"]
+            if not v4["servers"].get(dev, {"disabled": True}).get("disabled", False):
+                raise ValueError("Disable the DHCP server on " + dev + " before starting a relay there")
             if v4["dhcp"].get(dev) or Path(f"/run/udhcpc.{dev}.pid").exists():
                 raise ValueError("DHCP client already enabled on " + dev)
             addresses = _link(dev, 4)
-            if not addresses or row.get("local-address", addresses[0]) != addresses[0]:
-                raise ValueError("the primary IPv4 address on " + dev + " is required")
-            args.extend(["-id", dev])
-        args.extend(["-iu", up, *servers])
-    else:
-        if any(not r["disabled"] for r in server6._load()["tables"][server6.SERVER]):
-            raise ValueError("disable the local DHCPv6 server before starting a relay")
-        for row in cfg:
-            dev = row["interface"]
-            addresses = [v for v in _link(dev, 6) if not ip.IPv6Address(v).is_link_local]
-            if not addresses or row.get("link-address", addresses[0]) not in addresses:
-                raise ValueError("configure a routable IPv6 address on " + dev)
-            args.extend(["-l", row.get("link-address", addresses[0]) + "%" + dev])
-        for address in servers:
-            args.extend(["-u", address + "%" + up])
+            if not addresses or row.get("local-address", addresses[0]) not in addresses:
+                raise Waits("The interface has no such IPv4 address" if "local-address" in row else "The interface has no IPv4 address")
+            row["local-address"] = row.get("local-address", addresses[0])
+            if "upstream-interface" in row:
+                _link(row["upstream-interface"], 4)
+            if "dhcp-server-vrf" in row and not (Path("/sys/class/net") / row["dhcp-server-vrf"]).exists():
+                raise Waits("The VRF does not exist: " + row["dhcp-server-vrf"])
+        return argv
+    servers = cfg[0]["dhcp-server"].split(",")
+    up = cfg[0].get("upstream-interface") or _toward(servers[0], {r["interface"] for r in cfg})
+    _link(up, 6)
+    if any(not r["disabled"] for r in server6._load()["tables"][server6.SERVER]):
+        raise ValueError("disable the local DHCPv6 server before starting a relay")
+    for row in cfg:
+        dev = row["interface"]
+        addresses = [v for v in _link(dev, 6) if not ip.IPv6Address(v).is_link_local]
+        if not addresses or row.get("link-address", addresses[0]) not in addresses:
+            raise Waits("The interface has no such IPv6 address" if "link-address" in row else "The interface has no global IPv6 address")
     for address in servers:
-        routes = json.loads(command("ip", "-j", "-" + str(family), "route", "get", address, "oif", up))
+        try:
+            routes = json.loads(command("ip", "-j", "-6", "route", "get", address, "oif", up))
+        except ValueError:
+            routes = []
         if len(routes) != 1 or routes[0].get("dev") != up or routes[0].get("type", "unicast") != "unicast":
-            raise ValueError("relay target is not reachable through the selected upstream")
-    if family == 6 and "options" in cfg[0]:
-        return [sys.executable, "-Es", str(RELAY_WORKER), key]
-    return args
+            raise Waits("relay target is not reachable through the selected upstream")
+    for row in cfg:
+        row["upstream-interface"] = up
+    return argv
+
+
+def _ready(key, job):
+    """The command of a job, or None, and why some of its entries have to wait: {number: reason}. They are taken out of a relay job."""
+    argv, waits, ready = None, {}, []
+    for row in _entries(job):
+        try:
+            argv = _argv(key, [row] if isinstance(job, list) else row)
+            ready.append(row)
+        except Waits as reason:
+            waits[row[".id"]] = str(reason)
+    if isinstance(job, list):
+        job[:] = ready
+        argv = _argv(key, job) if len(ready) > 1 else argv
+    return argv, waits
+
+
+def _kept(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def waiting():
+    return _kept(WAITING)
+
+
+def passed(key="r6"):
+    """{number of a relay: (requests it sent on, replies it sent on)} since the counters were set to zero."""
+    now, zero = _kept(RUN / (key + ".count")) if _owner(key) else {}, _kept(RUN / (key + ".zero"))
+    return {ident: tuple(max(0, count - since) for count, since in zip(counts, zero.get(ident, (0, 0)))) for ident, counts in now.items()}
+
+
+def reset_passed(key="r6"):
+    with _lock():
+        atomic(RUN / (key + ".zero"), json.dumps(_kept(RUN / (key + ".count"))))
 
 
 def _identity(pid):
@@ -373,9 +460,7 @@ def _owner(key):
     try:
         saved = json.loads((RUN / (key + ".owner")).read_text())
         if (type(saved) is list and len(saved) == 4 and type(saved[0]) is int and saved[0] > 1
-                and (saved[2] == os.path.realpath(sys.executable if key.startswith("c") else RELAY)
-                     or key == "r6" and saved[2] == os.path.realpath(sys.executable))
-                and _identity(saved[0]) == saved):
+                and saved[2] == os.path.realpath(sys.executable) and _identity(saved[0]) == saved):
             return saved
     except (FileNotFoundError, ProcessLookupError):
         pass
@@ -408,21 +493,19 @@ def _start(key, cfg, argv):
         raise ValueError("managed DHCP service is already running")
     status = RUN / (key + ".status")
     status.unlink(missing_ok=True)
-    python_worker = argv[0] == sys.executable
-    if python_worker:
-        atomic(RUN / (key + ".json"), json.dumps(cfg))
+    atomic(RUN / (key + ".json"), json.dumps(cfg))
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"})
     try:
-        deadline = time.monotonic() + (3 if python_worker else 0.4)
+        deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise ValueError("DHCP startup failed, check interface addresses and listener conflicts")
-            if python_worker and status.is_file():
+            if status.is_file():
                 break
             time.sleep(0.04)
-        if proc.poll() is not None or python_worker and not status.is_file():
+        if proc.poll() is not None or not status.is_file():
             raise ValueError("DHCP worker startup failed")
         atomic(RUN / (key + ".owner"), json.dumps(_identity(proc.pid)))
     except Exception:
@@ -439,8 +522,14 @@ def _start(key, cfg, argv):
 def _activate(old, new, encoded=None):
     before, after = _jobs(old), _jobs(new)
     changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
-    args = {k: _argv(k, after[k]) for k in sorted(changed) if k in after}
-    stopped, started = [], []
+    waits = {row[".id"] for key, job in after.items() if key not in changed for row in _entries(job)}
+    waits = {ident: reason for ident, reason in waiting().items() if ident in waits}
+    args, stopped, started = {}, [], []
+    for key in sorted(changed & after.keys()):
+        argv, more = _ready(key, after[key])
+        waits.update(more)
+        if argv:
+            args[key] = argv
     try:
         for key in sorted(changed):
             if key in before and _signal(key, signal.SIGTERM):
@@ -454,9 +543,11 @@ def _activate(old, new, encoded=None):
         for key in started:
             _signal(key, signal.SIGTERM)
         for key in stopped:
-            _start(key, before[key], _argv(key, before[key]))
+            _start(key, before[key], _ready(key, before[key])[0])
         raise
-    for key in changed - after.keys():
+    if waits != waiting():
+        atomic(WAITING, json.dumps(waits))
+    for key in changed - args.keys():
         for ext in (".json", ".status", ".owner", ".pid"):
             (RUN / (key + ext)).unlink(missing_ok=True)
 
@@ -478,6 +569,9 @@ def _status(row):
             if remaining <= 0:
                 return {"status": "expired", "duid": data["duid"]}
             data[field + "-expires-after"] = elapsed(int(remaining))
+            until = data.pop(field + "-preferred-until", None)
+            if until is not None:
+                data[field + "-preferred-lifetime"] = elapsed(max(0, int(until - now)))
     return data
 
 
@@ -500,12 +594,17 @@ def read(path):
                     for r in json.loads((RUN/"r6.status").read_text()) if r["relay"] in names and r["expiry"] > now]
         rows = tables[path]
         if path in (OPTION, RELAY_OPTION):
-            return [{**r, "raw-value": _option(r, path == RELAY_OPTION)} for r in rows]
+            if path == RELAY_OPTION and all(r["name"] != CLIENT_MAC["name"] for r in rows):
+                rows = [*rows, {**CLIENT_MAC, "default": True}]
+            # The address of the client follows the hardware type 1 of Ethernet.
+            return [{**r, "raw-value": _option(r, path == RELAY_OPTION).replace("auto", "0001")} for r in rows]
         if path == CLIENT:
             return [{**r, **_status(r)} for r in rows]
-        running = bool(_owner("r4" if path == RELAY4 else "r6"))
-        return [{**r, "running": running and not r["disabled"],
-                 "status": "disabled" if r["disabled"] else "running" if running else "stopped"} for r in rows]
+        running, waits = bool(_owner("r4" if path == RELAY4 else "r6")), waiting()
+        counts = passed("r4") if path == RELAY4 else {}
+        return [{**r, "running": running and not r["disabled"] and r[".id"] not in waits,
+                 "status": "disabled" if r["disabled"] else "running" if running and r[".id"] not in waits else "stopped",
+                 **(dict(zip(("requests", "responses"), counts.get(r[".id"], (0, 0)))) if path == RELAY4 else {})} for r in rows]
 
 
 def _pool_id(row):
@@ -514,16 +613,52 @@ def _pool_id(row):
 
 def dynamic_pools():
     return [{".id": _pool_id(r), "name": r["pool-name"], "prefix": r["prefix"],
-             "actual-prefix": r["prefix"], "prefix-length": r["pool-prefix-length"],
-             "dynamic": True, "comment": "DHCPv6 client on " + r["interface"]}
+             "actual-prefix": r["prefix"], "prefix-length": r.get("pool-prefix-length", 64),
+             "dynamic": True, "preferred-lifetime": r.get("prefix-preferred-lifetime"), "valid-lifetime": r["prefix-expires-after"]}
             for r in read(CLIENT) if "prefix" in r]
 
 
+def lend():
+    """Put the prefixes of the clients into the address lists that their settings name."""
+    import openros_firewall as firewall
+    from openros_ipv6 import lend as keep
+
+    def find():
+        found = {}
+        for row in _load()["tables"][CLIENT]:
+            if row["disabled"] or "prefix-address-lists" not in row:
+                continue
+            try:
+                data = json.loads((RUN / (_key(row) + ".status")).read_text())
+                left = data["prefix-expiry"] - time.monotonic()
+            except (OSError, ValueError, KeyError):
+                continue  # it has no prefix now
+            if left > 0:
+                found.update({(label, data["prefix"]): firewall.boot_time() + left for label in row["prefix-address-lists"].split(",")})
+        return found
+    keep("DHCPv6 prefix", find)
+
+
 def used_prefixes():
+    return downstream(read(CLIENT))
+
+
+def _known():
+    """The clients with what they have now, without the lock, so that a server can ask."""
+    return [{**row, **_status(row)} for row in _load()["tables"][CLIENT] if not row["disabled"]] if STATE.is_file() else []
+
+
+def downstream(rows=None):
+    """The parts of the prefixes that the clients put on an interface."""
     return [{".id": _pool_id(r), "pool": r["pool-name"],
              "prefix": str(ip.IPv6Interface(r["downstream-address"]).network),
              "owner": r["downstream-interface"], "info": "DHCPv6 delegated subnet", "dynamic": True}
-            for r in read(CLIENT) if "downstream-address" in r]
+            for r in (_known() if rows is None else rows) if "downstream-address" in r]
+
+
+def delegated():
+    """The prefixes of the clients by the name of their pool, each with the length of the parts."""
+    return {row["pool-name"]: (ip.IPv6Network(row["prefix"]), row.get("pool-prefix-length", 64)) for row in _known() if "prefix" in row}
 
 
 def check_detach(devices):
@@ -543,7 +678,7 @@ def check_servers(family, devices, pool_names=(), prefixes=()):
         return
     tables = _load()["tables"]
     active = set(devices)
-    if active and any(not r["disabled"] for r in tables[RELAY4 if family == 4 else RELAY6]):
+    if active and any(not r["disabled"] and (family == 6 or r["interface"] in active) for r in tables[RELAY4 if family == 4 else RELAY6]):
         raise ValueError(f"disable the DHCPv{family} relay before starting a local server")
     if family == 6:
         names, nets = set(pool_names), [ip.IPv6Network(p) for p in prefixes]
@@ -558,9 +693,20 @@ def check_servers(family, devices, pool_names=(), prefixes=()):
 
 
 def change(path, verb, attrs):
+    result = _change(path, verb, attrs)
+    if path == CLIENT:
+        lend()
+    return result
+
+
+def _change(path, verb, attrs):
     if path not in SCHEMAS or verb not in SCHEMAS[path][0].split() or not isinstance(attrs, dict):
         raise ValueError("unsupported DHCP edge operation")
     attrs = attrs.copy()
+    if verb == "reset-counters":
+        return reset_passed("r4")
+    if path == RELAY4 and attrs.get("relay-info-remote-id"):
+        attrs.setdefault("add-relay-info", True)
     with _lock():
         data = _load()
         tables = data["tables"]
@@ -569,9 +715,13 @@ def change(path, verb, attrs):
         if verb == "add":
             if attrs.keys() & {"numbers", ".id", "id"}:
                 raise ValueError("cannot assign a DHCP edge ID")
+            if path == CLIENT:
+                attrs.setdefault("use-peer-dns", True)
             row = {".id": f"*{data['next_id']:X}", **attrs}
             data["next_id"] += 1
             rows.append(row)
+        elif path == RELAY_OPTION and str(attrs.get(".id", "")).upper() == CLIENT_MAC[".id"]:
+            raise ValueError("This option is built in and stays as it is")
         else:
             candidates = [{**r, "name": r["interface"]} for r in rows] if path == CLIENT else rows
             selected = server6._select(candidates, attrs)
@@ -597,10 +747,18 @@ def change(path, verb, attrs):
                     if verb == "release":
                         raise ValueError("client is not running")
                     job = _jobs(tables)[key]
-                    _start(key, job, _argv(key, job))
+                    argv, waits = _ready(key, job)
+                    if not argv:
+                        raise ValueError("The client cannot run now. " + "".join(waits.values()))
+                    _start(key, job, argv)
                 return {".id": row[".id"], "requested": verb}
             else:
                 row["disabled"] = verb == "disable"
+        if attrs.get("default-route-tables"):
+            from openros_firewall_rules import routing_tables
+            unknown = {part.partition(":")[0] for part in str(attrs["default-route-tables"]).split(",")} - {"default", *routing_tables()}
+            if unknown:
+                raise ValueError("no such routing table: " + ", ".join(sorted(unknown)))
         data = validate_settings(data)
         encoded = json.dumps(data, separators=(",", ":")) + "\n"
         if len(encoded) > 1 << 20:
@@ -611,16 +769,29 @@ def change(path, verb, attrs):
         return next(r for r in data["tables"][path] if r[".id"] == row[".id"])
 
 
-def boot():
+def wake():
+    """Start what does not run: what had to wait for its interface, and what ended by itself."""
     if not STATE.is_file():
         return
     with _lock():
-        failures = []
+        before, waits = waiting(), {}
         for key, job in _jobs(_load()["tables"]).items():
-            if not _owner(key):
-                try:
-                    _start(key, job, _argv(key, job))
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    failures.append(key)
-        if failures:
-            raise ValueError("DHCP services failed to start: " + ", ".join(failures))
+            idle = {row[".id"] for row in _entries(job)} & before.keys()
+            running = _owner(key)
+            if running and not idle:
+                continue
+            idents = [row[".id"] for row in _entries(job)]
+            try:
+                argv, more = _ready(key, job)
+                if argv and not (running and more.keys() == idle):
+                    if running:
+                        _signal(key, signal.SIGTERM)
+                    _start(key, job, argv)
+            except (OSError, ValueError, subprocess.SubprocessError) as reason:
+                more = dict.fromkeys(idents, str(reason))
+            waits.update(more)
+        if waits != before:
+            atomic(WAITING, json.dumps(waits))
+
+
+boot = wake

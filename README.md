@@ -2,17 +2,19 @@
 
 > **Status: experimental and under active development.** OpenROS is an independent attempt to recreate MikroTik RouterOS. It is not affiliated with or endorsed by MikroTik. Expect missing features, breaking changes and bugs. Do not use it in production.
 
-![OpenROS screenshot](assets/screenshot.jpg)
+![OpenROS: the web page with live interface traffic, the firewall on a phone, and the terminal](assets/hero.png)
 
-The working tree includes an **unreleased, untested implementation** targeting RouterOS **7.24.8** compatibility. The new source distinguishes managed features, read-only views, configuration drafts and unavailable providers. Full RouterOS compatibility remains incomplete.
+OpenROS 0.5 targets RouterOS **7.24.8** compatibility. It distinguishes managed features, read-only views, configuration drafts and unavailable providers. Full RouterOS compatibility remains incomplete. The [parity plan](docs/PARITY-PLAN.md) measures what is left, and the [reference lab](docs/REFERENCE-LAB.md) scores an image against a running RouterOS router.
 
-The 0.4 image predates this work. The source changes have not been built into a new image.
+The 0.5 image contains this work and passes the automated suites in its [validation report](docs/0.5-VALIDATION.md). Most of the new features have not been run against a peer, a radio or switch hardware. **If you have a data disk or scripts of an earlier build, read [what 0.5 changes](docs/0.5-CHANGES.md) first.**
 
-New source covers CAP management with HTTPS registration and controller-assisted onboarding, BGP VPLS with site discovery, single-active multihoming and LACP, RSVP-TE path replacement, bandwidth adaptation and local repair, local switch ACLs and buffers, and scripting with imports, exports and DHCP, PPP and traffic hooks. Old configuration drafts remain inactive until an administrator configures the new provider. Optional switch firmware is disabled by default. Enabling MFA2 archives can cause a persistent hardware update at boot.
+Every menu that the console of RouterOS 7.24.8 has on x86 runs on one [command engine](docs/PARITY-PLAN.md#phase-2--one-engine-under-every-client) for the console, the WinBox terminal, scripts, imports, the API and REST. Listings, exports and answers have the layout and the names of RouterOS 7.24.8, names may be cut short as in `/ip po pr`, Tab completes and F1 helps, and a property that OpenROS cannot apply is refused with its reason. The [scripting guide](docs/SCRIPTING.md#device-commands-and-data) shows what a script reads.
 
-## Existing 0.4 release
+New in 0.5: CAP management with HTTPS registration and controller-assisted onboarding, BGP VPLS with site discovery, single-active multihoming and LACP, RSVP-TE path replacement, bandwidth adaptation and local repair, local switch ACLs and buffers, and scripting with imports, exports and DHCP, PPP and traffic hooks. Old configuration drafts remain inactive until an administrator configures the new provider. Optional switch firmware is disabled by default. Enabling MFA2 archives can cause a persistent hardware update at boot.
 
-OpenROS is an x86-64 Linux router with a RouterOS-style console, an OpenROS web dashboard and a subset of the RouterOS management protocols. It boots from a BIOS or UEFI ISO. The kernel is Linux 6.12.122 with built-in drivers. The Ubuntu 26.04 root filesystem is read-only with a temporary overlay.
+## The 0.5 release
+
+OpenROS is a Linux router with a RouterOS-style console, a web page laid out like WebFig and the RouterOS management protocols WinBox, API and REST. The 0.5 image is built for x86-64 and boots from a BIOS or UEFI ISO. The kernel is Linux 6.12.122 with built-in drivers. The Ubuntu 26.04 root filesystem is read-only with a temporary overlay.
 
 **Use an isolated lab for this release.** The local setup console has full system access. Forwarding is enabled after successful network setup and the initial filter policy accepts traffic. Define your perimeter policy before connecting untrusted networks.
 
@@ -25,13 +27,13 @@ Use Linux or WSL2 with QEMU, qemu-utils and e2fsprogs. Run the following from th
 bash oss/tools/create-data-disk.sh "$HOME/openros-data.qcow2"
 ```
 
-Use one writable disk per VM. The 128 MiB virtual disk holds configuration and backups. Keep the ISO attached for every boot.
+Give a router **1 GB of memory**. A new router or a small setup also runs with 384 MB. With 256 MB, which is enough for RouterOS, commands run into their time limit. Use one writable disk per VM. The 128 MiB virtual disk holds configuration and backups. Keep the ISO attached for every boot.
 
 From the full workspace, `bash run_live_vm.sh --disk "$HOME/openros-data.qcow2"` launches the serial console. Add `--forward` to reserve localhost ports for HTTPS (18443), WinBox (18291), API TLS (18729) and SSH (12222). The guest still needs a configured management address and credentials. The equivalent isolated launch without forwarding is shown below.
 
 ```bash
 qemu-system-x86_64 -machine pc,accel=kvm:tcg -m 1024 -smp 2 -boot order=d \
-  -cdrom oss/build/openros-0.4-x86_64.iso \
+  -cdrom oss/build/openros-0.5-x86_64.iso \
   -drive if=virtio,format=qcow2,file="$HOME/openros-data.qcow2" \
   -nic user,restrict=on,model=virtio-net-pci \
   -display none -monitor none -serial stdio
@@ -53,24 +55,24 @@ The default boot looks for an ext4 volume labelled `OPENROS-DATA`. **Without tha
 
 ## Configure an isolated LAN
 
-This example requires a second adapter attached to a private client network. Check names with `interface print`. Here `eth0` is WAN and `eth1` is LAN. The rules allow return traffic, block other forwarding from WAN and provide IPv4 masquerading. They leave the router's input policy unchanged.
+This example requires a second adapter attached to a private client network. Check names with `interface print`. Here `ether1` is WAN and `ether2` is LAN. Ports are named `ether1`, `ether2` and so on, and keep their names when another card is added. A data disk or backup from an earlier build that says `eth0` is converted when it is first used. The rules allow return traffic, block other forwarding from WAN and provide IPv4 masquerading. They leave the router's input policy unchanged.
 
 ```text
-/interface set eth1 up
-/ip address add interface=eth1 address=192.168.88.1/24
+/interface enable ether2
+/ip address add interface=ether2 address=192.168.88.1/24
 /ip pool add name=lan-pool ranges=192.168.88.100-192.168.88.199
 /ip dhcp-server network add address=192.168.88.0/24 gateway=192.168.88.1 dns-server=192.168.88.1
-/ip dhcp-server add name=lan interface=eth1 address-pool=lan-pool
+/ip dhcp-server add name=lan interface=ether2 address-pool=lan-pool
 /ip dhcp-server lease add server=lan mac-address=02:00:00:00:00:55 address=192.168.88.55
 /ip dns set allow-remote-requests=yes
 /ip firewall filter add chain=forward connection-state=established,related action=accept
-/ip firewall filter add chain=forward in-interface=eth0 action=drop
-/ip firewall nat add chain=srcnat out-interface=eth0 action=masquerade
+/ip firewall filter add chain=forward in-interface=ether1 action=drop
+/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade
 /ip dhcp-server lease print
 /ip firewall print
 ```
 
-DNS answers local requests by default. Enabling remote requests adds interfaces with active DHCP servers. The firewall manages its own nftables tables. See [the rule translator](rootfs/usr/local/bin/openros_firewall.py) for supported match fields and actions.
+DNS answers local requests by default. `/ip dns set allow-remote-requests=yes` answers on every interface, so filter port 53 where nobody should ask. The firewall manages its own nftables tables. See [the rule translator](rootfs/usr/local/bin/openros_firewall.py) for supported match fields and actions.
 
 ## Configure WireGuard
 
@@ -91,11 +93,13 @@ Use `endpoint-address`, `endpoint-port` and `persistent-keepalive` for a peer th
 | Service | Default and provisioning |
 |---|---|
 | Local console | Full administrator access during setup. Run `password` to protect subsequent logins. |
-| Web dashboard and REST | Loopback TCP 80, HTTP Basic as `root`. HTTPS uses TCP 443 with `/etc/openros/certs/web.crt` and `web.key`. Use `X-OpenROS-Request: 1` on writes. |
-| RouterOS-style API | Loopback TCP 8728, modern login as `root`. TLS uses TCP 8729 with `/etc/openros/certs/api.crt` and `api.key`. |
-| WinBox protocol | Loopback TCP 8291. Login as `admin` with the same password. Use the [WinBox lab setup](#connect-with-winbox) below. OpenROS generates the menu model on the router. |
+| Web page and REST | Loopback TCP 80, HTTP Basic as `admin` or another account of `/user` with the policy `web` or `rest-api`. HTTPS uses TCP 443 with `/etc/openros/certs/web.crt` and `web.key`. A program that signs in with each request needs no other header. A page of a browser needs `X-OpenROS-Request: 1`. |
+| RouterOS-style API | Loopback TCP 8728, modern login as `admin` or another account with the policy `api`. TLS uses TCP 8729 with `/etc/openros/certs/api.crt` and `api.key`. |
+| WinBox protocol | Loopback TCP 8291. Login as `admin` with the same password, or as another account with the policy `winbox`. Use the [WinBox lab setup](#connect-with-winbox) below. OpenROS generates the menu model on the router. |
 | SSH | Loopback TCP 22. Provision a public key in `/etc/openros/authorized_keys` for root. Password login is disabled. |
 | MNDP | Disabled. Requires `OPENROS_MNDP=1` and a specific management address. |
+
+Each account of `/user` can do in every client what its group allows. `root` still works as another name of `admin` for the web, the API and Telnet. See [the rights of an account](docs/gaps/MANAGEMENT.md#rights-of-an-account).
 
 For remote administration, provision the keys and certificates, configure a static management IPv4 address, and restrict inbound traffic to trusted hosts first. Set `OPENROS_LISTEN` in `/etc/openros/management.conf` to that address and reboot with the persistent disk. This setting is shared by management services. Without TLS material, the external web and API listeners stay closed by default. Keep `OPENROS_ALLOW_INSECURE_LAN=0`. The [management dispatcher](rootfs/usr/local/bin/openros_management.py) lists permitted reads and changes.
 
@@ -103,19 +107,19 @@ For remote administration, provision the keys and certificates, configure a stat
 
 Use a **fresh isolated QEMU VM** with a private data disk and one NIC. On the host, run `bash run_live_vm.sh --disk "$HOME/openros-data.qcow2" --forward`. The launcher restricts the virtual network and forwards ports only on host loopback.
 
-Run `password` at the local console. Verify that `ip dhcp-client print` shows `10.0.2.15` on `eth0` and `system storage` reports persistent storage. These next commands are specific to this QEMU lab. They replace its dynamic address with a static address. They also change the shared management address. Avoid using this recipe on a physical WAN.
+Run `password` at the local console. Verify that `ip dhcp-client print` shows `10.0.2.15` on `ether1` and `system storage` reports persistent storage. These next commands are specific to this QEMU lab. They replace its dynamic address with a static address. They also change the shared management address. Avoid using this recipe on a physical WAN.
 
 ```text
-/ip dhcp-client disable interface=eth0
-/interface set eth0 up
-/ip address add interface=eth0 address=10.0.2.15/24
+/ip dhcp-client disable interface=ether1
+/interface set ether1 up
+/ip address add interface=ether1 address=10.0.2.15/24
 !sed -i 's/^OPENROS_LISTEN=.*/OPENROS_LISTEN=10.0.2.15/' /etc/openros/management.conf
 system reboot
 ```
 
 After boot, connect from the QEMU host to **127.0.0.1:18291** as `admin` with the password you set. Use an IP connection. The WinBox client is a separate download from [MikroTik](https://mikrotik.com/download/winbox).
 
-Open **New Terminal**. Press Tab to complete a menu or type `?` for help. The terminal accepts management commands and scripts. The Linux shell is available only through separate administrative access. To try a reversible change, run the following commands from the same terminal.
+Open **New Terminal**. Press Tab to complete a name, and F1 or `?` on an empty line for help. The terminal accepts management commands and scripts. The Linux shell is available only through separate administrative access. To try a reversible change, run the following commands from the same terminal.
 
 ```text
 safe-mode take
@@ -125,13 +129,13 @@ safe-mode rollback
 /system identity print
 ```
 
-Ctrl-X or F4 takes Safe Mode and pressing it again commits. Ctrl-D on an empty line cancels a terminal-owned transaction. The toolbar switch can also take and commit a transaction. **Ignore any RouterOS upgrade offer in WinBox.** OpenROS boots its own ISO. Its package status view is read-only.
+Ctrl-X or F4 takes Safe Mode and pressing it again saves the changes. Ctrl-D on an empty line undoes them. The toolbar switch takes and releases it too. [Safe Mode](docs/safe-mode.md) covers the changes of every session and can be taken over by another one. **Ignore any RouterOS upgrade offer in WinBox.** OpenROS boots its own ISO. Its package status view is read-only.
 
-## Use the web dashboard
+## Use the web page
 
-With a trusted web certificate, key and management address configured as above, open `https://<management-host>/webfig/` as `root` using the console password. For the forwarded VM use `https://localhost:18443/webfig/` with a certificate valid for localhost. The HTTP listener on guest loopback is intended for local access. The dashboard also loads at `/`.
+With a trusted web certificate, key and management address configured as above, open `https://<management-host>/webfig/` as `admin` using the console password. For the forwarded VM use `https://localhost:18443/webfig/` with a certificate valid for localhost. The HTTP listener on guest loopback is intended for local access. The front page `/` leads to it.
 
-Choose a menu to list resources, search rows and make supported changes. **System → Scripts** lets you edit source and view run output. While another client holds Safe Mode, the dashboard can still read the configuration. Wait for the owner to finish before editing.
+The page has the menus, tabs, tables and forms that WinBox shows, a terminal, Quick Set, files and graphs. Its code, style and icons are OpenROS's own. A new item opens with the values that RouterOS starts it with, except where OpenROS has a safer one. **System → Scripts** lets you edit source and view run output. While another client has Safe Mode, what you change goes back with its changes unless they are kept. The Safe Mode button offers to take it over.
 
 ## Run a script
 
@@ -152,7 +156,7 @@ An event can name a script or contain script source. This example creates a dail
 /system scheduler remove daily
 ```
 
-Scripts and schedules persist on the data disk and in encrypted backups. Globals and counters reset on reboot. OpenROS implements a subset of the RouterOS scripting language. Only import trusted code. The administrator can see stored source, including any credentials embedded in it.
+Scripts and schedules persist on the data disk and in encrypted backups. Globals and counters reset on reboot. A script reads numbers, times, booleans and lists as RouterOS gives them, so one that was written for OpenROS 0.4 and compares texts may need a change. Only import trusted code. The administrator can see stored source, including any credentials embedded in it.
 
 ## Save and transfer settings
 
@@ -160,12 +164,12 @@ Scripts and schedules persist on the data disk and in encrypted backups. Globals
 system backup save name=baseline
 system backup verify name=baseline
 /export file=lab
-/import file-name=lab.rsc dry-run
+/import file-name=lab.rsc verbose=yes dry-run
 ```
 
 Use `system backup load name=baseline` followed by `system reboot` to restore a verified snapshot on a persistent router. The default encrypted backup needs the device key on the same disk. For replacement hardware, make a portable backup with a separate passphrase and keep a copy away from the appliance. OpenROS uses its own binary format.
 
-The text export writes `/rw/lab.rsc`. It includes supported network commands and omits private keys, passwords, scripts and schedules. For network exports a dry run checks statement syntax and allowed menus. For scripts it checks syntax without executing commands. On a fresh target, transfer the file to `/rw` and run `/import file-name=lab.rsc`. Commands apply in order. A runtime failure leaves earlier changes in place. An imported WireGuard interface generates a fresh key. Use a backup to preserve its identity.
+The text export writes `lab.rsc` to the files of the router, in the form of a RouterOS export. It covers every menu, scripts and schedules included, and always leaves out users, private keys, passwords and shared secrets, with `show-sensitive` too. Enter those again after an import. A dry run checks the file without executing it. On a fresh target, upload the file, remove the DHCP client that a new router starts with (`/ip dhcp-client remove ether1`) and run `/import file-name=lab.rsc`. As in RouterOS, an import stops at an entry that exists already. Commands apply in order. A runtime failure leaves earlier changes in place. An imported WireGuard interface generates a fresh key. Use a backup to preserve its identity.
 
 ## Build and test
 
@@ -179,6 +183,6 @@ python3 -B -m unittest discover -s oss/tests -p 'test_*.py'
 
 A changed [kernel fragment](config/kernel.config) invalidates the cached kernel. Use `--rebuild-kernel` or `--rebuild-rootfs` to force either stage. The kernel, boot files, compressed filesystem, ISO and checksums are written to `build/`. The [disk helper](tools/create-data-disk.sh) creates data disks separately.
 
-The [feature map](config/features.conf) also lists proposed implementations. A mapped entry may lack a working command.
+The [feature map](config/features.conf) says for each area what OpenROS has, and marks what is only a candidate or missing.
 
 OpenROS project sources use the [project license](LICENSE). The kernel, Ubuntu packages and other bundled components have their own licenses.

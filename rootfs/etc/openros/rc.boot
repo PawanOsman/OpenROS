@@ -6,9 +6,13 @@ echo 0 > /proc/sys/net/ipv4/ip_forward
 echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
 # Preserve secondary addresses when removing the primary on their subnet.
 echo 1 > /proc/sys/net/ipv4/conf/all/promote_secondaries
+# Linux drops the IPv6 addresses of an interface that is turned off. The configuration still has them.
+[ ! -w /proc/sys/net/ipv6/conf/all/keep_addr_on_down ] || echo 1 > /proc/sys/net/ipv6/conf/all/keep_addr_on_down
 /bin/busybox dmesg -n 4 2>/dev/null || true
 [ ! -w /proc/sys/kernel/randomize_va_space ] || echo 2 > /proc/sys/kernel/randomize_va_space
 if [ -x /usr/bin/python3 ]; then
+    # Ports get their names before anything refers to one.
+    /usr/bin/python3 -B /usr/local/bin/openros_ports.py boot || echo "OpenROS could not name every Ethernet port."
     if ! /usr/bin/python3 -B /usr/local/bin/openros_packages.py boot; then
         echo "OpenROS package activation failed. Only core services will start."
         echo '{"active":["openros"],"errors":{"openros":"Package activation failed"}}' >/run/openros-packages.json

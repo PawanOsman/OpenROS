@@ -33,24 +33,26 @@ ACTION_FIELDS = {"broker", "topic", "message", "qos", "retain"}
 SCHEMAS = {
     BROKER: ("add set remove connect disconnect publish",
              "*name *address #port ?ssl username password client-id certificate ca-certificate "
-             "?auto-connect #keep-alive will-topic ~will-message #will-message-qos ?retain-will-message "
+             "?auto-connect #keep-alive will-topic ~will-message #will-message-qos ?retain-will-message #parallel-script-limit "
              "comment !status !connected !subscriptions broker topic ~message #qos ?retain"),
-    SUB: (provider.EDIT, "*broker *topic #qos ?disabled comment !status !granted-qos"),
+    SUB: (provider.EDIT, "*broker *topic #qos ~on-message ?disabled comment !status !granted-qos"),
     DATA: ("clear", "!time !broker !topic !data !qos !retain !encoding !truncated"),
 }
 HINTS = {
     BROKER: "MQTT 3.1.1. TLS verifies the broker name. Credentials require TLS. "
-            "Connect manually or enable auto-connect. Publish sends one message in a separate clean session.",
+            "Keep-alive is 10 to 3600 seconds, or 0 to send none. Connect manually or enable auto-connect. Publish sends one message in a separate clean session.",
     SUB: "Use a broker name and a topic filter. A plus sign matches one level. A final # matches the rest. "
-         "Responses are stored as data only.",
+         "Responses are stored as data only. On Message names a saved script or holds its source. It gets the "
+         "local variables msgTopic and msgData and never sees a message as code. "
+         "Up to parallel-script-limit scripts of one broker run at once, 3 or 4.",
     DATA: "The most recent 128 messages are kept in memory-backed storage. Each payload preview is limited to "
           "512 bytes. Binary data is displayed in hex. Clear empties this history.",
 }
 DEFAULTS = {
     BROKER: {"port": 8883, "ssl": True, "auto-connect": False, "keep-alive": 60, "username": "",
              "password": "", "certificate": "", "ca-certificate": "", "client-id": "",
-             "will-topic": "", "will-message": "", "will-message-qos": 0, "retain-will-message": False},
-    SUB: {"qos": 0, "disabled": False},
+             "will-topic": "", "will-message": "", "will-message-qos": 0, "retain-will-message": False, "parallel-script-limit": 3},
+    SUB: {"qos": 0, "on-message": "", "disabled": False},
 }
 
 
@@ -93,7 +95,10 @@ def _validate(tables):
         names.add(row["name"])
         _host(row["address"])
         number(row["port"], 1, 65535)
-        number(row["keep-alive"], 10, 3600)
+        if row["keep-alive"]:
+            number(row["keep-alive"], 10, 3600)
+        if row["parallel-script-limit"] not in (3, 4):
+            raise ValueError("OpenROS runs three or four message scripts at once")
         number(row["will-message-qos"], 0, 2)
         if row["will-topic"]:
             _topic(row["will-topic"])
@@ -118,13 +123,27 @@ def _validate(tables):
         if row["broker"] not in names:
             raise ValueError("Unknown or referenced MQTT broker")
         number(row["qos"], 0, 2)
+        if row["on-message"]:
+            from openros_script_events import validate_lease_script
+            validate_lease_script(row["on-message"])
         key = (row["broker"], _topic(row["topic"], subscription=True))
         if key in filters:
             raise ValueError("Duplicate MQTT subscription")
         filters.add(key)
 
 
-DB = provider.Database("mqtt", SCHEMAS, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS)
+class _Database(provider.Database):
+    def validate_settings(self, data):
+        # Settings saved before these properties existed.
+        tables = data.get("tables") if isinstance(data, dict) else None
+        for path, key in ((BROKER, "parallel-script-limit"), (SUB, "on-message")):
+            for row in tables.get(path) or () if isinstance(tables, dict) else ():
+                if isinstance(row, dict):
+                    row.setdefault(key, DEFAULTS[path][key])
+        super().validate_settings(data)
+
+
+DB = _Database("mqtt", SCHEMAS, DEFAULTS, SINGLE, _validate, secrets_map=SECRET_FIELDS)
 validate_settings = DB.validate_settings
 
 
@@ -359,6 +378,38 @@ def _preview(row, msg):
             "truncated": len(msg.payload) > 512}
 
 
+class _Scripts:
+    """Run the scripts of received messages, each in its own process."""
+    def __init__(self, limit):
+        self.limit, self.running, self.waiting = limit, [], collections.deque(maxlen=64)
+
+    def add(self, sub, msg):
+        data = msg.payload[:4096].decode("utf-8", "replace")
+        self.waiting.append({"id": sub[".id"], "script": sub["on-message"], "topic": msg.topic, "data": data})
+
+    def tick(self):
+        self.running = [child for child in self.running if child.poll() is None]
+        while self.waiting and len(self.running) < self.limit:
+            child = subprocess.Popen([sys.executable, "-BEs", str(Path(__file__).resolve()), "--script", self.waiting[0]["id"]],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+            # The message goes through the pipe, never through the argument list.
+            with child.stdin as pipe:
+                pipe.write(json.dumps(self.waiting.popleft()).encode())
+            self.running.append(child)
+
+
+def _script(rid):
+    from openros_script_hooks import run
+    data = json.loads(sys.stdin.buffer.read(256 << 10))
+    sub = next((row for row in DB.load()[SUB] if row[".id"] == rid and not row["disabled"]), None)
+    if not sub or not sub["on-message"] or sub["on-message"] != data["script"] or not packages.enabled("iot"):
+        return 1
+    # The broker takes no more messages than this subscription has scripts to run, so this process is the job.
+    run("mqtt", sub["broker"], sub["on-message"], {"msgTopic": data["topic"], "msgData": data["data"]})
+    return 0
+
+
 def _report(rid, status, granted=None):
     atomic(_file(rid, "status"), json.dumps({"status": status, "granted": granted or {}, "seen": time.monotonic()}))
 
@@ -369,6 +420,7 @@ def _session(rid, config):
     client = _client(row)
     granted, pending = {}, {}
     buffer = collections.deque(maxlen=64)
+    scripts = _Scripts(row["parallel-script-limit"])
 
     def connected(connection, userdata, flags, rc):
         if rc != 0:
@@ -389,8 +441,12 @@ def _session(rid, config):
             _topic(msg.topic)
         except (ValueError, UnicodeError):
             return
-        if any(mqtt.topic_matches_sub(s["topic"], msg.topic) for s in subscriptions):
+        matching = [s for s in subscriptions if mqtt.topic_matches_sub(s["topic"], msg.topic)]
+        if matching:
             buffer.append((time.monotonic(), _preview(row, msg)))
+        for sub in matching:
+            if sub["on-message"]:
+                scripts.add(sub, msg)
 
     client.on_connect, client.on_subscribe, client.on_message = connected, subscribed, received
     _report(rid, "connecting")
@@ -401,6 +457,7 @@ def _session(rid, config):
         while True:
             if client.loop(timeout=0.25) != 0:
                 raise OSError("MQTT connection closed")
+            scripts.tick()
             now = time.monotonic()
             if now >= check:
                 if buffer:
@@ -437,12 +494,18 @@ def _worker(rid):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("--session", "--publish"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("--session", "--publish", "--script"):
         raise SystemExit("Expected a managed MQTT worker")
     # Limit the memory cost of even a maliciously large incoming MQTT frame.
-    resource.setrlimit(resource.RLIMIT_AS, (96 << 20, 96 << 20))
+    if sys.argv[1] == "--script":
+        from openros_tasks import MEMORY
+        resource.setrlimit(resource.RLIMIT_DATA, (MEMORY, MEMORY))
+    else:
+        resource.setrlimit(resource.RLIMIT_AS, (96 << 20, 256 << 20))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     _file(sys.argv[2], "worker")
+    if sys.argv[1] == "--script":
+        raise SystemExit(_script(sys.argv[2]))
     if sys.argv[1] == "--publish":
         raise SystemExit(_publish(sys.argv[2]))
     _worker(sys.argv[2])

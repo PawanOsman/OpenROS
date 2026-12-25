@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import openros_network as net
@@ -26,16 +27,20 @@ import openros_storage as storage
 
 SNMP, USER = "snmp", "snmp/community"
 SCHEMAS = {
-    SNMP: ("set", "?enabled src-address contact-info location !port !running !engine-id !engine-boots !status"),
+    SNMP: ("set", "?enabled src-address contact-info location engine-id-suffix trap-target trap-version trap-community trap-generators "
+                  "!trap-community-set !port !running !engine-id !engine-boots !status"),
     USER: ("add set remove enable disable",
-           "*name *addresses security authentication-protocol encryption-protocol authentication-password encryption-password "
-           "?disabled comment !read-access !write-access !name-set !authentication-password-set !encryption-password-set"),
+           "*name addresses security authentication-protocol encryption-protocol authentication-password encryption-password "
+           "?disabled comment !?default !read-access !write-access !name-set !authentication-password-set !encryption-password-set"),
 }
 SINGLE = {SNMP}
-SECRET_FIELDS = {USER: {"name", "authentication-password", "encryption-password"}}
+SECRET_FIELDS = {SNMP: {"trap-community"}, USER: {"name", "authentication-password", "encryption-password"}}
 HINTS = {
-    SNMP: "Disabled by default. Select a local IPv4 address, then enable UDP/161 for scoped read-only system and interface data.",
-    USER: "Use security=none for v2c, private for v3 SHA-256/AES. Specify IPv4 sources (/24 to /32). Active v3 users share the same source list and require persistent storage. No v1, write access or mixed modes.",
+    SNMP: "Disabled by default. UDP/161 of one local IPv4 address answers for scoped read-only system and interface data as soon "
+          "as the service is enabled and a community has its sources. Traps of version 1 or 2 go to trap-target from send-trap and, "
+          "with the generator start-trap, when the router starts. engine-id-suffix is the end of the identity that SNMPv3 managers see. "
+          "Users and passwords stay the same with another one, but a manager that keeps the old identity has to forget it.",
+    USER: "Use security=none for v2c, private for v3 SHA-256/AES. A community without sources lets nobody in. Specify IPv4 sources (/8 to /32). Active v3 users share the same source list and require persistent storage. No v1, write access or mixed modes.",
 }
 STATE = Path("/etc/openros/snmp.json")
 RUN = Path("/run/openros-snmp")
@@ -44,8 +49,18 @@ CONF = RUN / "agent.conf"
 NATIVE = RUN / "state"
 ACL = RUN / "acl"
 ENGINE = storage.RW / ".openros-snmp-engine"
+# How Net-SNMP begins an engine id that ends with a text: its own enterprise number and the mark for a text.
+PREFIX = "80001f8804"
+SUFFIX = re.compile(r"[A-Za-z0-9_.:@-]{1,27}")
 PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 DEFAULT = {"enabled": False, "src-address": "", "contact-info": "", "location": ""}
+# What a router says that was never asked to send traps. A saved file may lack all of it.
+TRAPS = {"trap-target": "", "trap-version": "1", "trap-community": "", "trap-generators": "", "engine-id-suffix": ""}
+KINDS = {"counter32": "c", "integer": "i", "ip-address": "a", "nullobj": "n", "obj-id": "o", "string": "s", "timeticks": "t",
+         "unsigned": "u"}
+# Sources that were not chosen yet. A community with them is kept, but the agent does not know it.
+ANYWHERE = "::/0"
+FACTORY = {".id": "*00000001", "name": "public", "addresses": ANYWHERE, "security": "none", "disabled": False}
 AUTH = {"authentication-protocol": "SHA-256", "encryption-protocol": "AES"}
 PASSWORDS = ("authentication-password", "encryption-password")
 
@@ -74,14 +89,16 @@ def _sources(value):
     if not isinstance(value, str) or len(value) > 192:
         raise ValueError("Invalid SNMP sources")
     networks = []
+    if value in ("", ANYWHERE):
+        return ANYWHERE
     for item in value.split(","):
         try:
             network = ip.IPv4Network(item.strip())
         except ValueError:
             raise ValueError("Use explicit IPv4 source hosts or network prefixes") from None
         _host(network.network_address)
-        if network.prefixlen < 24 or len(networks) >= 8 or any(n.overlaps(network) for n in networks):
-            raise ValueError("Use up to eight non-overlapping IPv4 sources from /24 to /32")
+        if network.prefixlen < 8 or len(networks) >= 8 or any(n.overlaps(network) for n in networks):
+            raise ValueError("Use up to eight non-overlapping IPv4 sources from /8 to /32")
         networks.append(network)
     return ",".join(str(n) for n in sorted(networks))
 
@@ -105,12 +122,28 @@ def _clean(path, attrs):
             if str(value).upper() != AUTH[key]:
                 raise ValueError("Only SHA-256 authentication with AES encryption is supported")
             value = AUTH[key]
-        elif key == "name":
+        elif key == "trap-community" and value in ("", FACTORY["name"]):
+            value = ""
+        elif key in ("name", "trap-community"):
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value):
                 raise ValueError("Expected a literal community or username token")
         elif key in PASSWORDS:
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_+.,!/@=-]{16,64}", value):
                 raise ValueError("SNMPv3 passphrases require 16–64 literal characters")
+        elif key == "engine-id-suffix":
+            if value and not (isinstance(value, str) and SUFFIX.fullmatch(value)):
+                raise ValueError("Use up to 27 letters, digits and the characters . _ : @ - for engine-id-suffix")
+        elif key == "trap-target":
+            value = ",".join(_host(part) for part in str(value).split(",")) if value else ""
+            if value.count(",") > 7:
+                raise ValueError("Traps go to up to eight addresses")
+        elif key == "trap-version":
+            value = str(value)
+            if value not in ("1", "2"):
+                raise ValueError("Traps of version 1 and 2 are supported")
+        elif key == "trap-generators":
+            if value not in ("", "start-trap"):
+                raise ValueError("Only the generator start-trap is supported")
         elif key in ("contact-info", "location"):
             if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9 @.,_()+/-]{0,96}", value):
                 raise ValueError("Use simple contact or location text")
@@ -122,13 +155,18 @@ def _clean(path, attrs):
 
 
 def _active(data):
-    return [r for r in data["communities"] if not r["disabled"]]
+    return [r for r in data["communities"] if not r["disabled"] and r["addresses"] != ANYWHERE]
+
+
+def _ready(data):
+    """Whether the agent has to run. One that was asked for waits for its address and its first community."""
+    return bool(data["settings"]["enabled"] and data["settings"]["src-address"] and _active(data))
 
 
 def validate_settings(data):
     if (not isinstance(data, dict) or set(data) != {"schema", "settings", "communities"}
             or type(data["schema"]) is not int or data["schema"] != 1
-            or not isinstance(data["settings"], dict) or data["settings"].keys() != DEFAULT.keys()
+            or not isinstance(data["settings"], dict) or data["settings"].keys() - TRAPS.keys() != DEFAULT.keys()
             or not isinstance(data["communities"], list) or len(data["communities"]) > 32):
         raise ValueError("Invalid SNMP settings")
     settings = data["settings"]
@@ -146,19 +184,21 @@ def validate_settings(data):
         ids.add(row[".id"])
         names.add(row["name"])
         if row["security"] == "none":
-            if len(row["name"]) < 16 or any(k in row for k in (*PASSWORDS, *AUTH)):
-                raise ValueError("Use a v2c community with at least 16 characters and no v3 fields")
+            if any(k in row for k in (*PASSWORDS, *AUTH)):
+                raise ValueError("A community with security=none has no v3 fields")
+            if len(row["name"]) < 16 and row["addresses"] != ANYWHERE:
+                raise ValueError("Give the community a name of at least 16 characters before its addresses. The name is its password")
         elif (len(row["name"]) > 32 or not all(row.get(k) for k in PASSWORDS)
               or row[PASSWORDS[0]] == row[PASSWORDS[1]] or any(row.get(k) != v for k, v in AUTH.items())):
             raise ValueError("v3 requires a username up to 32 characters and distinct authentication and encryption passwords")
     active = _active(data)
-    if settings["enabled"] and (not settings["src-address"] or not active):
-        raise ValueError("An explicit local address and at least one enabled identity are required")
+    if settings.get("trap-community") and settings["trap-community"] not in names:
+        raise ValueError("There is no community of the name in trap-community")
     if len({r["security"] for r in active}) > 1:
         raise ValueError("Enable only one SNMP security family at a time")
     if len({r["addresses"] for r in active if r["security"] == "private"}) > 1:
         raise ValueError("Active SNMPv3 identities must share the same allowed source networks")
-    if settings["enabled"]:
+    if settings["enabled"] and settings["src-address"]:
         local = ip.IPv4Address(settings["src-address"]).is_loopback
         for row in active:
             if any(ip.IPv4Network(n).is_loopback != local for n in row["addresses"].split(",")):
@@ -167,7 +207,7 @@ def validate_settings(data):
 
 def _load():
     if not STATE.exists():
-        return {"schema": 1, "settings": dict(DEFAULT), "communities": []}
+        return {"schema": 1, "settings": dict(DEFAULT), "communities": [dict(FACTORY)]}
     data = json.loads(storage._read(STATE))
     validate_settings(data)
     return data
@@ -176,7 +216,7 @@ def _load():
 def _public(row):
     result = {k: v for k, v in row.items() if k not in SECRET_FIELDS[USER]}
     result.update({k + "-set": bool(row.get(k)) for k in SECRET_FIELDS[USER]})
-    return {**result, "read-access": True, "write-access": False}
+    return {**result, "default": row[".id"] == FACTORY[".id"], "read-access": True, "write-access": False}
 
 
 def _edit(data, path, verb, attrs):
@@ -191,7 +231,7 @@ def _edit(data, path, verb, attrs):
     if verb == "add":
         if ident is not None:
             raise ValueError("An identity ID is assigned automatically")
-        row = {".id": "*" + secrets.token_hex(4).upper(), "disabled": False, "security": "none"}
+        row = {".id": "*" + secrets.token_hex(4).upper(), "disabled": False, "security": "none", "addresses": ANYWHERE}
         rows.append(row)
     else:
         row = next((r for r in rows if r[".id"] == ident), None)
@@ -202,7 +242,7 @@ def _edit(data, path, verb, attrs):
             raise ValueError("No SNMP changes")
         values = {k: v for k, v in values.items() if not (k in AUTH and v == "")}
         clean = _clean(path, values)
-        if verb == "set" and clean.get("security", row["security"]) != row["security"]:
+        if verb == "set" and clean.get("security", row["security"]) != row["security"] and row["addresses"] != ANYWHERE:
             raise ValueError("Create a new identity to change security families")
         row.update(clean)
         if row["security"] == "private":
@@ -244,22 +284,29 @@ def _agent_config(data, engine):
     return ("\n".join(lines) + "\n").encode()
 
 
-def _engine():
+def _engine(wanted=""):
+    """The identity of the agent for v3. Without a wanted suffix it is one that this router made up."""
     if not ENGINE.exists():
-        return {"suffix": secrets.token_hex(12), "id": "", "boots": 0}
+        own = secrets.token_hex(12)
+        return {"suffix": wanted or own, "own": own, "id": "", "boots": 0}
     value = json.loads(storage._read(ENGINE, 512))
-    if (not isinstance(value, dict) or set(value) != {"suffix", "id", "boots"}
-            or not isinstance(value["suffix"], str) or not re.fullmatch("[0-9a-f]{24}", value["suffix"])
+    if (not isinstance(value, dict) or set(value) - {"own"} != {"suffix", "id", "boots"}
+            or not isinstance(value["suffix"], str) or not SUFFIX.fullmatch(value["suffix"])
+            or not isinstance(value.setdefault("own", value["suffix"]), str) or not re.fullmatch("[0-9a-f]{24}", value["own"])
             or not isinstance(value["id"], str) or not re.fullmatch("0x[0-9a-f]{10,64}", value["id"])
             or type(value["boots"]) is not int or not 1 <= value["boots"] < 2147483647):
         raise ValueError("Invalid device-local SNMP engine state")
+    suffix = wanted or value["own"]
+    if suffix != value["suffix"]:
+        # The counter goes on, so a manager that knew this identity before does not take its messages for old ones.
+        value.update(suffix=suffix, id="0x" + PREFIX + suffix.encode().hex())
     return value
 
 
-def _reserve_engine():
+def _reserve_engine(wanted=""):
     if not storage.status()["persistent"]:
         raise ValueError("SNMPv3 requires persistent device storage")
-    old = _engine()
+    old = _engine(wanted)
     if old["boots"] >= 2147483646:
         raise ValueError("SNMP engine counter exhausted")
     # This root-only file stays outside restored configuration generations.
@@ -286,7 +333,7 @@ def _native_engine(previous):
     if (not current.endswith(previous["suffix"].encode().hex())
             or previous["id"] not in ("", current) or not previous["boots"] < count < 2147483647):
         raise ValueError("SNMP engine identity or boot counter did not advance safely")
-    return {"id": current, "boots": count, "suffix": previous["suffix"]}
+    return {**previous, "id": current, "boots": count}
 
 
 def _binary(name):
@@ -410,7 +457,7 @@ def _local(endpoint):
 
 
 def _start(data):
-    if not data["settings"]["enabled"]:
+    if not _ready(data):
         return
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ValueError("Safe process control unavailable")
@@ -450,7 +497,7 @@ def _start(data):
     os.chown(NATIVE, account.pw_uid, account.pw_gid)
     os.chmod(NATIVE, 0o700)
     first = _active(data)[0]
-    engine = _reserve_engine() if first["security"] == "private" else None
+    engine = _reserve_engine(data["settings"].get("engine-id-suffix", "")) if first["security"] == "private" else None
     env = {"PATH": PATH, "LC_ALL": "C", "SNMP_PERSISTENT_DIR": str(NATIVE),
            "SNMP_PERSISTENT_FILE": str(NATIVE / "snmpd.conf"), "HOME": str(NATIVE)}
     proc = None
@@ -503,10 +550,15 @@ def _settings(data):
     row = data["settings"]
     running = _running()
     active = _active(data)
-    engine = _engine() if running and active and active[0]["security"] == "private" else {}
-    return {".id": "*1", **row, "port": 161, "running": running,
-            "status": "running" if running else "unavailable" if row["enabled"] else "disabled",
-            "engine-id": engine.get("id", ""), "engine-boots": engine.get("boots", "")}
+    suffix = row.get("engine-id-suffix", "")
+    engine = _engine(suffix) if suffix or ENGINE.exists() else {"id": "", "boots": ""}
+    if not engine["id"] and suffix:
+        engine["id"] = "0x" + PREFIX + suffix.encode().hex()
+    shown = {key: value for key, value in {**TRAPS, **row}.items() if key != "trap-community"}
+    return {".id": "*1", **shown, "trap-community-set": bool(row.get("trap-community")), "port": 161, "running": running,
+            "status": "running" if running else "disabled" if not row["enabled"] else "unavailable" if _ready(data)
+                      else "waits for an address" if not row["src-address"] else "waits for a community with addresses",
+            "engine-id": engine["id"].removeprefix("0x"), "engine-boots": engine["boots"] or ""}
 
 
 def read(path):
@@ -519,6 +571,15 @@ def read(path):
         raise ValueError("Unknown SNMP menu")
 
 
+def names():
+    """{.id: name} of the communities and the one that traps carry. A listing has none of them: the name of a v2c community
+    is its password. Ask for the rights of the reader first."""
+    with _locked():
+        data = _load()
+    return {**{row[".id"]: row["name"] for row in data["communities"]},
+            "trap-community": data["settings"].get("trap-community") or FACTORY["name"]}
+
+
 def change(path, verb, attrs):
     if path not in SCHEMAS or verb not in SCHEMAS[path][0].split():
         raise ValueError("Unsupported SNMP action")
@@ -528,7 +589,7 @@ def change(path, verb, attrs):
         row = _edit(data, path, verb, attrs)
         validate_settings(data)
         live = _running()
-        restart = live != data["settings"]["enabled"] or (live and before != data)
+        restart = live != _ready(data) or (live and _agent(before) != _agent(data))
         if restart and live:
             _stop()
         try:
@@ -546,11 +607,66 @@ def change(path, verb, attrs):
         return {".id": row[".id"], "removed": True} if verb == "remove" else _public(row)
 
 
+def _agent(data):
+    """What the agent is started with. Only v3 has an engine id."""
+    active = _active(data)
+    private = any(row["security"] == "private" for row in active)
+    return {key: data["settings"][key] for key in DEFAULT}, active, private and data["settings"].get("engine-id-suffix", "")
+
+
+def _trap(data, words):
+    """Send a trap to every target. words(version) -> the arguments after the target."""
+    settings = {**TRAPS, **data["settings"]}
+    if not settings["trap-target"]:
+        raise ValueError("Set trap-target first")
+    version = {"1": "1", "2": "2c"}[settings["trap-version"]]
+    with tempfile.TemporaryDirectory(prefix="openros-trap-", dir="/run") as folder:
+        # The community is not put on a command line, which every process may read.
+        storage._write(Path(folder) / "snmp.conf",
+                       f"defVersion {version}\ndefCommunity {settings['trap-community'] or FACTORY['name']}\n".encode())
+        env = {"PATH": PATH, "LC_ALL": "C", "SNMPCONFPATH": folder, "SNMP_PERSISTENT_DIR": folder, "MIBS": "", "HOME": folder}
+        for target in settings["trap-target"].split(","):
+            done = subprocess.run([_binary("snmptrap"), target, *words(settings["trap-version"])], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            if done.returncode:
+                raise ValueError(f"No trap could be sent to {target}")
+
+
+def send_trap(oid, kind="string", value=""):
+    """One trap that carries one value. Its own identifier is that of the value."""
+    if not re.fullmatch(r"\.?[0-2](?:\.[0-9]{1,10}){1,126}", oid):
+        raise ValueError("Specify oid as numbers with dots between them")
+    if kind not in KINDS:
+        raise ValueError("Choose one of the types " + ", ".join(KINDS))
+    fits = {"counter32": r"[0-9]{1,10}", "timeticks": r"[0-9]{1,10}", "unsigned": r"[0-9]{1,10}", "integer": r"-?[0-9]{1,10}",
+            "obj-id": r"\.?[0-2](?:\.[0-9]{1,10}){1,126}", "ip-address": r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", "nullobj": ""}
+    if not re.fullmatch(fits.get(kind, r"[^\x00-\x1f\x7f]{0,255}"), value):
+        raise ValueError(f"The value does not fit the type {kind}")
+    if kind == "ip-address":
+        value = str(ip.IPv4Address(value))
+    elif kind in ("counter32", "timeticks", "unsigned", "integer"):
+        low, high = (-1 << 31, (1 << 31) - 1) if kind == "integer" else (0, (1 << 32) - 1)
+        if not low <= int(value) <= high:
+            raise ValueError(f"The value does not fit the type {kind}")
+    oid = "." + oid.lstrip(".")
+    with _locked():
+        data = _load()
+    _trap(data, lambda version: [*([oid, "", "6", "0", ""] if version == "1" else ["", oid]), oid, KINDS[kind], value])
+
+
 def boot():
     if STATE.exists():
         with _locked():
+            data = _load()
             if not _running():
-                _start(_load())
+                _start(data)
+        settings = data["settings"]
+        if settings["enabled"] and settings.get("trap-target") and settings.get("trap-generators") == "start-trap":
+            try:
+                _trap(data, lambda version: ["", "", "0", "0", ""] if version == "1" else ["", ".1.3.6.1.6.3.1.1.5.1"])
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                # The collector may not be reachable yet. That does not stop the agent.
+                print("The start trap was not sent:", exc if isinstance(exc, ValueError) else type(exc).__name__, file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 # https://github.com/PawanOsman/OpenROS
 """Exercise scheduler timing and persistence with an isolated clock and no live jobs."""
 from datetime import datetime
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin"))
 import openros_scheduler as scheduler
+import openros_scripts as scripts
 
 
 class SchedulerTests(unittest.TestCase):
@@ -40,9 +42,74 @@ class SchedulerTests(unittest.TestCase):
         result = scheduler.run("hourly", automatic=True)
         self.assertEqual(result["next-run"], "2026-12-18 18:00:00")
         self.assertEqual(result["run-count"], 1)
-        self.assertEqual(self.spawn.call_args.args[0], [scheduler.CLI, "system", "script", "run", "hourly"])
+        # A bare script name runs with that script's own declared policy, which
+        # the repository checks against the scheduler entry's ceiling.
+        self.assertEqual(self.spawn.call_args.args[0], [scheduler.CLI, "system", "script", "run",
+                                                         "numbers=hourly", "use-script-permissions=yes"])
+        self.assertEqual(self.spawn.call_args.kwargs["env"]["OPENROS_SCHEDULER_NAME"], "hourly")
         self.assertNotIn("shell", self.spawn.call_args.kwargs)
         self.assertNotIn("run-count", scheduler.STATE.read_text())
+
+    def test_no_start_and_nothing_to_run(self):
+        c = scheduler.command
+        # A schedule that is given no start begins now, and that moment is behind it.
+        row = c(["add", "name=idle", "on-event="])
+        self.assertEqual((row["on-event"], row["start-time"], row["next-run"]), ("", "14:15:00", ""))
+        self.assertEqual(c(["add", "name=hourly", "interval=1h", "on-event="])["next-run"], "2026-12-18 15:15:00")
+        # A start that is named still counts, also the very moment it is made.
+        self.assertEqual(c(["add", "name=named", "start-time=14:15:00", "on-event="])["next-run"],
+                         "2026-12-18 14:15:00")
+        # Nothing to run is done at once and counted, and nothing is started for it.
+        self.assertEqual(scheduler.run("named", automatic=True)["run-count"], 1)
+        self.spawn.assert_not_called()
+        self.assertEqual(c(["set", "hourly", "interval=0s"])["next-run"], "2026-12-18 14:15:00")
+        self.now += 5
+        self.assertEqual(c(["set", "hourly", "interval=0s"])["next-run"], "")
+
+    def test_menu_of_the_command_engine(self):
+        import openros_engine as engine
+        import openros_engine_menus as menus
+
+        class Layer:
+            @staticmethod
+            def job_change(base, verb, attrs):
+                attrs = dict(attrs)
+                ref = [attrs.pop(".id")] if ".id" in attrs else []
+                return scheduler.command([verb] + ref + [f"{key}={value}" for key, value in attrs.items()])
+
+        self.mock(menus, "management", lambda: Layer)
+        machine = engine.Engine({"system/scheduler": menus.Schedules()}, path=scheduler.STATE.with_name("engine.json"))
+
+        def run(line):
+            return machine.command(line.split())
+
+        # A schedule with nothing to run lists an empty on-event, and one made with no start never runs.
+        run("/system scheduler add name=idle")
+        self.assertEqual(str(run("/system scheduler print detail")),
+                         '0  name="idle" start-date=2026-12-18 start-time=14:15:00 interval=0s\n'
+                         '   on-event="" owner="admin"\n'
+                         '   policy=ftp,reboot,read,write,policy,test,password,sniff,sensitive,romon\n'
+                         '   run-count=0')
+        run("/system scheduler remove idle")
+        run("/system scheduler add name=t1 interval=1h on-event=nightly start-date=2027-01-01 start-time=10:00:00 "
+            "policy=read comment=c disabled=yes")
+        # A reset keeps the name, the start, the policy and the comment, and takes the rest away.
+        run("/system scheduler reset t1")
+        self.assertEqual(str(run("/system scheduler print detail")),
+                         '0  ;;; c\n   name="t1" start-date=2027-01-01 start-time=10:00:00 interval=0s on-event=""\n'
+                         '   owner="admin" policy=read run-count=0 next-run=2027-01-01 10:00:00')
+        self.assertEqual(scheduler.command(["print"])[0]["on-event"], "")
+
+    def test_a_schedule_of_an_older_version_keeps_its_four_policies(self):
+        old = {".id": "*1", "name": "old", "on-event": "nightly", "start-date": "2026-12-01", "start-time": "00:00:00", "interval": "1d",
+               "days": "", "comment": "", "disabled": False}
+        scheduler.STATE.write_text(json.dumps({"next_id": 3, "jobs": [old, {**old, ".id": "*2", "name": "named", "policy": "read,write,policy,test"}]}))
+        four = "read,write,policy,test"
+        self.assertEqual([row["policy"] for row in scheduler.command(["print"])], [four, four])
+        scheduler.command(["set", "old", "comment=kept"])
+        self.assertEqual([row["policy"] for row in scheduler.command(["print"])], [four, four])
+        # The six that came with the reference's default allow nothing: no script gets more than the four.
+        self.assertEqual(scripts.rights(scripts.POLICY), four)
 
     def test_startup_only_on_next_boot(self):
         c = scheduler.command
@@ -100,19 +167,47 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(c(["print"])[0]["interval"], "1w2d3h4m5s")
         self.spawn.assert_not_called()
 
-    def test_failed_job_and_timeout_are_reported(self):
+    def test_a_run_that_fails_or_is_stopped(self):
         c = scheduler.command
         c(["add", "name=broken"])
         self.child.returncode = 1
         with self.assertRaisesRegex(ValueError, "failed"):
             c(["run", "broken"])
-        self.child.communicate.side_effect = subprocess.TimeoutExpired("openros", 60)
+        self.child.communicate.side_effect = KeyboardInterrupt
         kill = self.mock(scheduler.os, "killpg")
-        with self.assertRaisesRegex(ValueError, "timeout"):
+        with self.assertRaises(KeyboardInterrupt):
             c(["run", "broken"])
         kill.assert_called_once()
         row = c(["print", "broken"])[0]
-        self.assertEqual((row["run-count"], row["last-status"]), (2, "timeout"))
+        self.assertEqual((row["run-count"], row["last-status"]), (2, "failed"))
+
+    def test_an_entry_runs_once_at_a_time(self):
+        """A script can go on for days. One whose scheduler is gone does not block its entry."""
+        c = scheduler.command
+        c(["add", "name=long"])
+
+        def during(source):
+            self.assertTrue(c(["print", "long"])[0]["running"])
+            self.assertNotIn("runner", c(["print", "long"])[0])
+            with self.assertRaisesRegex(ValueError, "already running"):
+                c(["run", "long"])
+            data = json.loads(scheduler.RUN.read_text())
+            data["jobs"]["*0"]["runner"] = 1 << 30
+            scheduler.RUN.write_text(json.dumps(data))
+            self.assertFalse(c(["print", "long"])[0]["running"])
+
+        self.child.communicate.side_effect = during
+        c(["run", "long"])
+        self.assertEqual(c(["print", "long"])[0]["last-status"], "ok")
+
+    def test_only_one_scheduler_runs(self):
+        lock = scheduler.alone(0)
+        self.assertTrue(lock)
+        self.assertIsNone(scheduler.alone(0))
+        lock.close()
+        again = scheduler.alone(0)
+        self.assertTrue(again)
+        again.close()
 
     def test_filtered_queries_and_policy_in_child(self):
         c = scheduler.command
@@ -125,7 +220,7 @@ class SchedulerTests(unittest.TestCase):
         env = self.spawn.call_args.kwargs["env"]
         self.assertEqual(env["OPENROS_SCHEDULER_POLICY"], "read")
         self.assertEqual(env["OPENROS_SCHEDULER_NAME"], "morning")
-        for opt in ("policy=read,password", "on-event=:put (5+)"):
+        for opt in ("policy=read,winbox", "on-event=:put (5+)"):
             with self.assertRaises(ValueError):
                 c(["set", "morning", opt])
         self.assertEqual(c(["get", "morning", "policy"]), "read")

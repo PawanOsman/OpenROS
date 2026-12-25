@@ -146,7 +146,7 @@ def survey(radios, legacy, iw, identifier, station_rows=None):
                 continue
             mhz = int(freq[1])
             item = {".id": identifier("survey", row["radio"], freq[1]), "interface": dev, "frequency": mhz,
-                    "in-use": "[in use]" in freq[2]}
+                    "in-use": "[in use]" in freq[2] or row["frequency"] == freq[1]}
             if not legacy:
                 item["channel"] = f"{mhz} MHz"
             if item["in-use"] and row["frequency"] == freq[1]:
@@ -174,7 +174,7 @@ def _noise(radio, iw):
         return None
     reply = iw(radio["interface"], "survey", "dump")
     for group in re.split(r"(?m)^Survey data from [^\n]+\n", reply):
-        freq = re.search(r"(?m)^\s*frequency:\s*(\d{3,6}) MHz.*\[in use\]", group)
+        freq = re.search(r"(?m)^\s*frequency:\s*(\d{3,6}) MHz", group)
         noise = re.search(r"(?m)^\s*noise:\s*(-?\d+)\s+dBm", group)
         if freq and noise and freq[1] == radio["frequency"]:
             return int(noise[1])

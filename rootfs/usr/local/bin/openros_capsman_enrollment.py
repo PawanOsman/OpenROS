@@ -227,7 +227,7 @@ def _dns_discovery(config, server, network_row, options, target, address, client
     if not config["dns"].get("allow-remote-requests") or network_row.get("no-dns"):
         return "LAN DNS is disabled"
     domain = network_row.get("domain", "")
-    if 15 in options and (not domain or options[15][0] != dhcp.encoded(domain.encode())):
+    if 15 in options and (not domain or options[15][0].strip('"') != domain):
         return "custom option 15"
     hostname = "_capsman._tcp." + (domain or "lan").lower().rstrip(".")
     records = [r for r in config["dns-static"].values() if not r.get("disabled") and r["name"] == hostname]
@@ -275,7 +275,7 @@ def _discovery(row, manager, client):
         return "DHCP network mismatch"
     options, gateway = dhcp.network_options(config, server, network_row)
     address = manager["address"]
-    allowed = (address, dhcp.encoded(ipaddress.IPv4Address(address).packed))
+    allowed = (address, dhcp.encoded(ipaddress.IPv4Address(address).packed, 138))
     # Do not assume which matcher won for a running lease. Reject ambiguity
     # instead of promising the selected manager is the one advertised.
     dns = row["discovery"] == "dns"

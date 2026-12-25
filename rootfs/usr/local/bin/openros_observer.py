@@ -43,7 +43,7 @@ SCHEMAS = {
     WATCH: (provider.EDIT, watch.FIELDS),
 }
 HINTS = {
-    BASE: "Page refresh sets the default sample interval. Set sample-interval separately for independent collection (10s–1h). Store every sets the disk interval (1m–1d). "
+    BASE: "Samples are taken as often as a page refreshes, and at least once a minute. Set sample-interval for another interval (10s–1h). Store every sets the disk interval (1m–1d). "
           "Only explicitly selected histories are saved to a mounted data disk. Management access only.",
     LINK: "Use an interface or all for up to 16 links. Allow Address limits web graphs to listed IPs or CIDRs. Explicit names override all.",
     QUEUE: "Select a simple queue or all. HTB egress and ingress policing counters. Allow Target also admits authenticated web clients in the target interface's directly connected subnets.",
@@ -53,12 +53,14 @@ HINTS = {
     RESOURCE + "-graphs": "Measurements since enabling the collector. The first sample has no CPU rate.",
     WATCH: watch.HINT,
 }
-DEFAULTS = {BASE: {"store-every": "5m", "page-refresh": "1m"}, WATCH: watch.DEFAULTS,
+DEFAULTS = {BASE: {"store-every": "5m", "page-refresh": "5m"}, WATCH: watch.DEFAULTS,
             **{path: {"store-on-disk": False, "disabled": False} for path in VIEWS.values()}}
 GRAPHS = Path("/run/openros-graphs.json")
 RESULTS = Path("/run/openros-netwatch.json")
 ARCHIVE = storage.RW / ".openros-graphs.json"
 LIMIT = 96
+# Endpoints that are tested at the same time.
+PROBES = 16
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00")
 METRICS = {
     LINK: {"rx-bytes", "tx-bytes", "rx-packets", "tx-packets", "rx-rate", "tx-rate", "rx-packet-rate", "tx-packet-rate"},
@@ -127,7 +129,7 @@ def _allowed(rules, client):
 
 def _validate(tables):
     settings = tables[BASE][0]
-    watch.duration(settings["page-refresh"], 10, 3600)
+    refresh(settings)
     _period(settings)
     watch.duration(settings["store-every"], 60, 86400)
     watch.validate(tables[WATCH])
@@ -136,13 +138,6 @@ def _validate(tables):
             _prefixes(row)
     if any(len(tables[p])>16 for p in VIEWS.values()):
         raise ValueError("Use at most 16 collectors per graph type")
-    for path,field in ((LINK,"interface"),(QUEUE,"simple-queue"),(RESOURCE,"")):
-        seen = set()
-        for r in tables[path]:
-            match = (r.get(field),tuple(sorted(map(str,_prefixes(r)))),r.get("allow-target",False))
-            if match in seen:
-                raise ValueError("Duplicate target and client policy")
-            seen.add(match)
     for path, key, width in ((LINK, "interface", 15), (QUEUE, "simple-queue", 63)):
         names = [row[key] for row in tables[path]]
         if any(
@@ -151,10 +146,18 @@ def _validate(tables):
 
 
 def _period(settings):
-    return watch.duration(settings.get("sample-interval") or settings["page-refresh"],10,3600)
+    """How often to measure: as set, or as often as a page refreshes but at least once a minute, so that no graph gets coarse."""
+    if settings.get("sample-interval"):
+        return watch.duration(settings["sample-interval"], 10, 3600)
+    return min(60, max(10, refresh(settings) or 60))
 
 
-DB = provider.Database("observer", SCHEMAS, DEFAULTS, SINGLE, _validate)
+def refresh(settings):
+    """After how many seconds a page asks again, or 0 for never."""
+    return 0 if settings["page-refresh"] == "never" else watch.duration(settings["page-refresh"], 1, 86400)
+
+
+DB = provider.Database("observer", SCHEMAS, DEFAULTS, SINGLE, _validate, retired={WATCH: {"script-policy"}})
 validate_settings = DB.validate_settings
 
 
@@ -455,23 +458,29 @@ class Watches:
             except Exception:
                 # An unexpected protocol parser failure must stay local to this watch.
                 result = {"status": "error", "reason": "Probe unavailable"}
-            self.results[key] = watch.completed(self.active[key], self.results.get(key, {}), result)
-            self.results[key]["at"] = now
+            row = self.active[key]
+            self.results[key] = result = watch.completed(row, self.results.get(key, {}), result)
+            result["at"] = now
+            for way in (result.get("_transition"), "test"):
+                if way and row.get(way + "-script"):
+                    from openros_script_hooks import tell
+                    # Up or down first, as on the reference. The one after each test does not wait for it.
+                    tell("netwatch-" + way, watch.title(row), row[way + "-script"], watch.seen(row, result), (row[".id"], way == "test"))
             self.dirty = True
         for key, due in sorted(self.due.items(), key=lambda pair: pair[1]):
-            if len(self.pending) >= 4 or due > now:
+            if len(self.pending) >= PROBES or due > now:
                 break
             if key not in self.pending:
                 row = self.active[key]
                 self.pending[key] = self.executor.submit(watch.probe, row)
-                self.due[key] = now + watch.duration(row["interval"], 10, 86400)
+                self.due[key] = now + watch.duration(row["interval"], *watch.INTERVAL)
         if self.dirty:
             _write(RESULTS, self.results)
             self.dirty = False
 
 
 def _worker():
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=PROBES) as executor:
         graphs, watchers = Graphs(), Watches(executor)
         revision = None
         while True:
@@ -500,11 +509,12 @@ def _watch_rows(tables):
         state = results.get(watch.signature(row), {}).copy() if not row["disabled"] else {}
         state.pop("_transition",None)
         status = state.pop("status", "disabled" if row["disabled"] else "waiting")
-        if state and time.monotonic() - state.pop("at", 0) > 2 * watch.duration(row["interval"], 10, 86400) + 30:
+        if state and time.monotonic() - state.pop("at", 0) > 2 * watch.duration(row["interval"], *watch.INTERVAL) + 30:
             status = "stale"
         if row["type"] != "dns":
-            address = watch.endpoint(row["host"])
-            state["ip-address" if address.version == 4 else "ipv6-address"] = str(address)
+            address = watch.target(row["host"])
+            if address:
+                state["ip-address" if address.version == 4 else "ipv6-address"] = str(address)
         yield {**row, **state, "status": status}
 
 
@@ -542,7 +552,7 @@ def dashboard(address, params):
         if label in keys:
             label += " "+row[".id"]
         keys[label] = key,source
-    interval = watch.duration(tables[BASE][0]["page-refresh"], 10, 3600)
+    interval = refresh(tables[BASE][0])
     sample = _period(tables[BASE][0])
     target = selected if selected in keys else next(iter(sorted(keys)), "")
     result = {"targets": sorted(keys), "target": target, "period": period, "points": [],

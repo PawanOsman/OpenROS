@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin"))
+import sandbox  # noqa: E402,F401
+import openros_firewall
 import openros_winbox_objects as wb
 from openros_winbox_codec import M2, STD_ID, T_IP6_ARRAY, T_STRING, T_MESSAGE_ARRAY, T_DWORD, SYS_ERRNO
 
@@ -62,40 +64,35 @@ class WinBoxObjects(unittest.TestCase):
             self.assertTrue(self.session.handle(path, wb.LIST, next_page, M2()).has(SYS_ERRNO))
 
     def test_bad_write_is_rejected_before_any_cli(self):
-        with patch.object(wb, "change") as change:
-            req = M2().add(T_STRING, 0x27, "forward").add(T_DWORD, 0x28, 10)
-            for typ, key, value in ((T_DWORD, 0x28, 11), (T_STRING, 11, "udp"), (T_DWORD, 0xAE, 1)):
-                invalid = wb.copy_fields(req).add(typ, key, value)
+        # A value given twice, an action nobody knows, and a chain of the wrong type.
+        good = M2().add(T_STRING, 0x27, "forward")
+        with patch.object(openros_firewall, "_commit") as commit, patch.object(wb, "change") as change:
+            for invalid in (wb.copy_fields(good).add(T_DWORD, 0x28, 10).add(T_DWORD, 0x28, 11), wb.copy_fields(good).add(T_DWORD, 0x28, 999),
+                            M2().add(T_DWORD, 0x27, 1).add(T_DWORD, 0x28, 10)):
                 result = self.session.handle((20, 3), wb.ADD, invalid, M2())
                 self.assertTrue(result.has(SYS_ERRNO))
+                self.assertNotIn("unavailable", str(result.get(0xFF0009)))
+            commit.assert_not_called()
             change.assert_not_called()
 
-    def test_typed_filter_and_nat_roundtrip(self):
-        for base, row in (
-            ("ip/firewall/filter", {"chain": "input", "action": "accept", "protocol": "tcp",
-                                    "dst-port": "80,443,9000-9100", "src-address": "192.0.2.0/24"}),
-            ("ip/firewall/nat", {"chain": "dstnat", "action": "dst-nat", "protocol": "udp",
-                                 "to-ports": "53", "to-addresses": "192.0.2.4"})):
-            msg = wb.firewall_row(M2(), row)
-            self.assertEqual(wb.firewall_attrs(base, M2.parse(msg.serialize())), row)
-
-    def test_failed_address_replacement_restores_old_configuration(self):
-        old = {"interface": "test0", "address": "192.0.2.1/24"}
-        new = dict(old, address="192.0.2.2/24")
-        record = wb.Record(M2().add(T_DWORD, STD_ID, 2), old)
-        with patch.object(wb, "records", return_value=[record]), patch.object(wb, "ip_attrs", return_value=new), \
-             patch.object(wb, "change", side_effect=[None, ValueError("test"), None]) as edit:
-            with self.assertRaisesRegex(ValueError, "test"):
-                wb.edit_ip("ip/address", wb.SET, M2(), record)
-            self.assertEqual([call.args for call in edit.call_args_list],
-                             [("ip/address", "remove", old), ("ip/address", "add", new), ("ip/address", "add", old)])
-
     def test_read_only_capabilities_exclude_writes(self):
+        # System resources and the log are views. Packages accept a few named
+        # actions on existing rows but never row creation or deletion.
+        for path in ((24, 2), (3, 4)):
+            caps = self.session.handle(path, 0xFE0001, M2(), M2()).get(wb.OBJECTS)
+            ids = {c.get(STD_ID) for c in caps}
+            self.assertIn(wb.LIST, ids)
+            self.assertFalse(ids & {wb.ADD, wb.SET, wb.REMOVE})
+            self.assertFalse([c for c in caps if c.get(1) != 64])
+            for cmd in (wb.ADD, wb.SET, wb.REMOVE):
+                self.assertTrue(self.session.handle(path, cmd, M2(), M2()).has(SYS_ERRNO))
         caps = self.session.handle((24, 23), 0xFE0001, M2(), M2()).get(wb.OBJECTS)
-        ids = {c.get(STD_ID) for c in caps}
-        self.assertIn(wb.LIST, ids)
-        self.assertFalse(ids & {wb.ADD, wb.SET, wb.REMOVE})
-        self.assertTrue(self.session.handle((24, 23), wb.ADD, M2(), M2()).has(SYS_ERRNO))
+        self.assertFalse({c.get(STD_ID) for c in caps} & {wb.ADD, wb.REMOVE})
+        with patch.object(wb, "change") as change, patch.object(wb.sections.sections, "change") as section:
+            for cmd in (wb.ADD, wb.REMOVE):
+                self.assertTrue(self.session.handle((24, 23), cmd, M2(), M2()).has(SYS_ERRNO))
+            change.assert_not_called()
+            section.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -22,20 +22,29 @@ import syslog
 import time
 
 import openros_network as net
-from openros_dhcp import elapsed, ident, label, mac, members, option_data, read, selector
+import openros_ppp_dns
+from openros_dhcp import elapsed, ident, idle, label, mac, members, option_data, read, selector
 
 RUN = Path("/run/openros-dhcp/clients")
 PEER_DNS = Path("/run/openros-peer-dns.conf")
 SCRIPT = "/etc/openros/udhcpc.script"
 IP = "/usr/bin/ip"
 FIELDS = {"interface", "name", "disabled", "add-default-route", "default-route-distance",
-          "use-peer-dns", "use-broadcast", "dhcp-options", "script", "comment"}
-DEFAULTS = {"add-default-route": True, "default-route-distance": 100, "use-peer-dns": False,
-            "use-broadcast": "both", "dhcp-options": "", "comment": "", "disabled": False}
+          "default-route-tables", "check-gateway", "use-peer-dns", "use-peer-ntp", "use-broadcast", "dhcp-options", "script",
+          "dscp", "vlan-priority", "comment"}
+# The packets of the client have a class of their own, so that no other traffic of a VLAN gets their priority.
+CLASS = 0x7D00000
+# What a new client has on the reference. openros_ports.migrate() keeps the former values for older configurations.
+DEFAULTS = {"add-default-route": True, "default-route-distance": 1, "use-peer-dns": True, "use-peer-ntp": True,
+            "use-broadcast": "both", "dhcp-options": "hostname,clientid", "comment": "", "disabled": False,
+            "default-route-tables": "default", "check-gateway": "none"}
 PRESETS = {
-    "hostname": {"name": "hostname", "code": 12, "value": "$(HOSTNAME)"},
+    "clientid_duid": {"name": "clientid_duid", "code": 61, "value": "0xff$(CLIENT_DUID)"},
     "clientid": {"name": "clientid", "code": 61, "value": "0x01$(CLIENT_MAC)"},
+    "hostname": {"name": "hostname", "code": 12, "value": "$(HOSTNAME)"},
 }
+CLASSLESS = "special-classless"
+TABLE = "openros_dhcp_client"
 
 
 def _device(value):
@@ -52,18 +61,21 @@ def _comment(value):
 
 
 def _data(value, dev=None):
+    """The bytes of an option. Without an interface the two variables that depend on it stay empty."""
     if not isinstance(value, str) or len(value) > 1024 or "$(NETWORK_GATEWAY)" in value:
         raise ValueError("invalid DHCP client option value")
-    parts = value.split("$(CLIENT_MAC)")
-    if len(parts) > 2:
-        raise ValueError("expected at most one client MAC variable")
-    address = b"\x00" * 6
+    own = {"$(CLIENT_MAC)": b"", "$(CLIENT_DUID)": b""}
+    parts = re.split(r"(\$\(CLIENT_(?:MAC|DUID)\))", value)
+    if len(parts) > 3:
+        raise ValueError("expected at most one variable of the client")
     if len(parts) > 1 and dev is not None:
         source = (Path("/sys/class/net") / _device(dev) / "address").read_text().strip()
         address = bytes.fromhex(mac(source).replace(":", ""))
-    raw = address.join(option_data(part) for part in parts)
-    if not 1 <= len(raw) <= 220:
-        raise ValueError("DHCP client option must contain 1 to 220 bytes")
+        # RFC 4361: a number for the interface, then an identifier made of its hardware address.
+        own = {"$(CLIENT_MAC)": address, "$(CLIENT_DUID)": address[2:] + b"\x00\x03\x00\x01" + address}
+    raw = b"".join(own[part] if part in own else option_data(part) for part in parts)
+    if len(raw) > 220:
+        raise ValueError("DHCP client option can contain up to 220 bytes")
     return raw
 
 
@@ -74,8 +86,8 @@ def _option(row):
     code = net.number(row.get("code"), 1, 254)
     if code in (50, 51, 52, 53, 54, 55, 57, 58, 59, 82, 90):
         raise ValueError("reserved DHCP client protocol option")
-    _data(row.get("value"))
-    return {"name": key, "code": code, "value": row["value"], "comment": _comment(row.get("comment", ""))}
+    _data(row.get("value", ""))
+    return {"name": key, "code": code, "value": row.get("value", ""), "comment": _comment(row.get("comment", ""))}
 
 
 def _options(c, profile, dev=None):
@@ -89,12 +101,38 @@ def _options(c, profile, dev=None):
         if code in selected:
             raise ValueError("duplicate DHCP client option code")
         raw = _data(opt["value"], dev)
-        if code == 61 and len(raw) < 2:
+        if dev is not None and code == 61 and len(raw) < 2:
             raise ValueError("client ID requires at least two bytes")
         selected[code] = raw
     if sum(len(raw) + 2 for raw in selected.values()) > 224:
         raise ValueError("combined client options exceed 224 bytes")
     return selected
+
+
+def _ways(value):
+    """[table, distance or nothing] of each table that gets the default route."""
+    ways = []
+    for word in value.split(","):
+        table, _, distance = word.partition(":")
+        if not re.fullmatch(r"[^\s,:|]{1,64}", table):
+            raise ValueError("Write the routing tables as main,other:distance")
+        ways.append((table, net.number(distance, 1, 255) if distance else None))
+    if len(ways) > 16 or len({table for table, _ in ways}) != len(ways):
+        raise ValueError("Name each routing table once")
+    return ways
+
+
+def _numbers(c, dev, value, distance):
+    """The same with the numbers of the tables. default is the table of the VRF that has the interface, or main."""
+    owner = os.path.basename(os.path.realpath(Path("/sys/class/net") / dev / "master"))
+    own = owner if c["links"].get(owner, {}).get("kind") == "vrf" else "main"
+    found = {}
+    for table, wanted in _ways(value):
+        # A table that is gone gets no route.
+        number = net.route_table(c, own if table == "default" else table)
+        if number:
+            found.setdefault(number, wanted or distance)
+    return found
 
 
 def _profile(c, dev, attrs):
@@ -103,18 +141,30 @@ def _profile(c, dev, attrs):
         raise ValueError("unsupported DHCP client property")
     row = {**DEFAULTS, "name": dev, "interface": dev, **attrs}
     if row["interface"] != dev:
-        raise ValueError("create a new DHCP client to change interface")
+        raise ValueError("invalid DHCP client interface")
     label(row["name"])
     _comment(row["comment"])
     if "script" in row:
         from openros_script_events import validate_lease_script
         row["script"] = validate_lease_script(row["script"])
-    for key in ("add-default-route", "use-peer-dns", "disabled"):
-        if type(row[key]) is not bool:
+    for key, value in DEFAULTS.items():
+        if row[key] == "" and key not in ("comment", "dhcp-options"):
+            row[key] = value
+    for key in ("add-default-route", "use-peer-dns", "use-peer-ntp", "disabled"):
+        if type(row[key]) is not bool and (key, row[key]) != ("add-default-route", CLASSLESS):
             row[key] = net.yes(row[key])
     row["default-route-distance"] = net.number(row["default-route-distance"], 1, 255)
-    if row["use-broadcast"] not in ("always", "both"):
-        raise ValueError("use-broadcast must be always or both")
+    _ways(row["default-route-tables"])
+    if row["check-gateway"] not in ("none", "arp", "ping"):
+        raise ValueError("check-gateway is none, arp or ping. BFD needs a session with a gateway that is known before")
+    for key, most in (("dscp", 63), ("vlan-priority", 7)):
+        if row.get(key, "") == "":
+            row.pop(key, None)
+        else:
+            row[key] = net.number(row[key], 0, most)
+    # The worker asks for broadcast replies only with "always", so "both" and "never" act alike.
+    if row["use-broadcast"] not in ("always", "both", "never"):
+        raise ValueError("use-broadcast must be always, both or never")
     row["dhcp-options"] = ",".join(members(row["dhcp-options"], limit=16))
     _options(c, row)
     return row
@@ -136,9 +186,38 @@ def configured(c):
     return rows
 
 
+def _peers(c):
+    """Interfaces whose DHCP servers may name DNS servers."""
+    clients, saved = c.get("dhcp-clients", {}), c.get("dhcp", {})
+    devices = [dev for dev, enabled in saved.items() if enabled]
+    # A configuration from before 0.5 does not name the client that the first port gets by itself.
+    devices += [dev for dev in (path.name[7:-5] for path in RUN.glob("client-*.json")) if dev not in saved]
+    return [dev for dev in sorted(devices)
+            if clients.get(dev, {}).get("use-peer-dns", DEFAULTS["use-peer-dns"]) in (True, "yes", "true")]
+
+
 def peer_mode(c):
-    return any(c.get("dhcp", {}).get(dev) and row.get("use-peer-dns")
-               for dev, row in c.get("dhcp-clients", {}).items())
+    return bool(_peers(c))
+
+
+def time_servers(c):
+    """The NTP servers of the networks whose client may use them."""
+    found = []
+    for dev, enabled in sorted(c.get("dhcp", {}).items()):
+        if enabled and c.get("dhcp-clients", {}).get(dev, {}).get("use-peer-ntp", DEFAULTS["use-peer-ntp"]) in (True, "yes", "true"):
+            state = _state(dev)
+            if state.get("expires", 0) > time.time() and state.get("address"):
+                found.extend(_addresses(" ".join(state.get("ntp", []))))
+    return list(dict.fromkeys(found))
+
+
+def _write_time(c):
+    """Hand the servers on. The NTP client asks them while an administrator has it on."""
+    from openros_time import follow
+    try:
+        follow(time_servers(c))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        syslog.syslog(syslog.LOG_WARNING, "The NTP client did not take the servers of a DHCP lease: " + str(exc)[:200])
 
 
 def _lease(dev):
@@ -181,11 +260,10 @@ def _addresses(value):
     return result
 
 
-def dynamic_dns(c):
-    result = []
-    for dev in sorted(c.get("dhcp-clients", {})):
-        if not c["dhcp"].get(dev) or not c["dhcp-clients"][dev].get("use-peer-dns"):
-            continue
+def dynamic_dns(c, *, links=True):
+    """Servers the router learned: from DHCP, and with links also from its PPP connections."""
+    result = openros_ppp_dns.servers() if links else []
+    for dev in _peers(c):
         state = _state(dev)
         if state.get("expires", 0) > time.time() and state.get("address"):
             result.extend(_addresses(" ".join(state.get("dns", []))))
@@ -193,8 +271,10 @@ def dynamic_dns(c):
 
 
 def _write_dns(c):
-    static = [str(ip.ip_address(addr)) for addr in c.get("dns", {}).get("servers", [])]
-    servers = list(dict.fromkeys(static + dynamic_dns(c))) or ["1.1.1.1", "9.9.9.9"]
+    configured = c.get("dns", {}).get("servers")
+    static = [str(ip.ip_address(addr)) for addr in configured or []]
+    # This file stays until the next lease. The DNS cache asks for the servers of a PPP link itself, at every query.
+    servers = list(dict.fromkeys(static + dynamic_dns(c, links=False)))
     text = "".join(f"nameserver {server}\n" for server in servers)
     if not PEER_DNS.exists() or PEER_DNS.read_text() != text:
         net.atomic(PEER_DNS, text)
@@ -243,7 +323,11 @@ def _public(c):
         row["dynamic"] = dev not in c["dhcp"]
         present = not row["disabled"] and _signal(dev)
         state = _state(dev) if present else {}
-        row["status"] = state.get("status", "searching") if present else "stopped"
+        why = "" if row["disabled"] or state.get("address") else idle(dev)
+        row["invalid"] = bool(why)
+        if why:
+            row["about"] = why
+        row["status"] = state.get("status", "searching") if present and not why else "stopped"
         row["address"] = state.get("address", "")
         if row["address"]:
             expires = max(0, int(state["expires"] - time.time()))
@@ -262,8 +346,7 @@ def _option_rows(c):
     rows = {}
     for key, item in {**PRESETS, **c.get("dhcp-client-options", {})}.items():
         opt = _option(item)
-        raw = "" if "$(CLIENT_MAC)" in opt["value"] else _data(opt["value"]).hex()
-        rows[key] = {**opt, ".id": ident("client-option", key), "raw-value": raw, "preset": key in PRESETS}
+        rows[key] = {**opt, ".id": ident("client-option", key), "raw-value": _data(opt["value"]).hex(), "preset": key in PRESETS}
     return rows
 
 
@@ -275,16 +358,101 @@ def _address_file(dev):
     return Path("/run") / ("openros-dhcp-" + _device(dev))
 
 
-def _remove_route(dev, route):
-    # Match only the previously installed four-tuple. Leave other DHCP and
-    # manually configured routes on this link alone.
-    if route:
-        gateway = str(ip.IPv4Address(route["gateway"]))
-        metric = str(net.number(route["distance"], 1, 255))
-        entries = json.loads(net.command(IP, "-j", "-4", "route", "show", "default", "dev", dev, "proto", "16"))
+def _remove_routes(dev, routes):
+    # Match only what was installed before. Leave other DHCP and manually configured routes on this link alone.
+    for table, gateway, distance in routes:
+        table, gateway = str(net.number(table, 1, 0xffffffff)), str(ip.IPv4Address(gateway))
+        metric = str(net.number(distance, 1, 255))
+        try:
+            entries = json.loads(net.command(IP, "-j", "-4", "route", "show", "table", table, "default", "dev", dev, "proto", "16"))
+        except ValueError:
+            continue  # The table is empty.
         if any(r.get("gateway") == gateway and str(r.get("metric")) == metric for r in entries):
             net.command(IP, "-4", "route", "del", "default", "via", gateway, "dev", dev,
-                        "proto", "16", "metric", metric)
+                        "proto", "16", "metric", metric, "table", table)
+
+
+def _put_routes(dev, lease, wanted):
+    """Change the default routes of a client from those of its lease to the wanted ones."""
+    _remove_routes(dev, [route for route in lease["routes"] if route not in wanted])
+    lease["routes"] = [route for route in lease["routes"] if route in wanted]
+    for route in [route for route in wanted if route not in lease["routes"]]:
+        try:
+            net.command(IP, "-4", "route", "add", "default", "via", route[1], "dev", dev,
+                        "proto", "16", "metric", str(route[2]), "table", str(route[0]))
+            lease["routes"].append(route)
+        except ValueError:
+            lease["status"] = "route-error"
+
+
+def _asked(dev, lease):
+    return lease["check"], lease["gateway"], dev, "dhcp-client"
+
+
+def watched():
+    """The gateways of clients that are asked whether they answer: (way, gateway, interface, "dhcp-client")."""
+    found = set()
+    for path in RUN.glob("lease-*.json"):
+        try:
+            lease = json.loads(path.read_text())
+            if lease.get("check", "none") != "none" and lease["ways"]:
+                found.add(_asked(path.name[6:-5], lease))
+        except (OSError, ValueError, KeyError):
+            pass  # The client ended just now.
+    return found
+
+
+def answered(asked, up):
+    """The gateway of a client answers again, or no longer. Its default routes come and go with it."""
+    dev = _device(asked[2])
+    with _lease_lock():
+        lease = _state(dev)
+        if lease.get("ways") and _asked(dev, lease) == tuple(asked):
+            _put_routes(dev, lease, lease["ways"] if up else [])
+            net.atomic(_lease(dev), json.dumps(lease))
+
+
+def _classless(value, network):
+    """The networks behind other routers a server names, as [network, gateway]. Only through routers on this network."""
+    words, found = value.split()[:128], []
+    for destination, gateway in zip(words[::2], words[1::2]):
+        try:
+            target, router = ip.IPv4Network(destination, strict=False), ip.IPv4Address(gateway)
+        except ValueError:
+            continue
+        if (router not in network or target.prefixlen == 0 or target.is_loopback or target.is_multicast or target.is_link_local
+                or network.subnet_of(target) and target != network):
+            # The last case would take this network itself away.
+            continue
+        found.append([str(target), str(router)])
+    return found
+
+
+def _remove_networks(dev, routes, distance):
+    for target, gateway in routes:
+        subprocess.run([IP, "-4", "route", "del", str(ip.IPv4Network(target)), "via", str(ip.IPv4Address(gateway)), "dev", dev,
+                        "proto", "16", "metric", str(net.number(distance, 1, 255))], capture_output=True, timeout=10)
+
+
+def _mark(dev, value, priority=None):
+    """Give the requests of a client their DSCP value and the priority of their VLAN tag, on their way out of the interface."""
+    chain = "dev_" + dev.encode().hex()
+    words = f" ip dscp set {net.number(value, 0, 63)}" if value is not None else ""
+    if priority is not None:
+        number = CLASS + net.number(priority, 0, 7)
+        words += f" meta priority set {number >> 16:x}:{number & 0xFFFF:x}"
+        # Only a VLAN has a tag, and this command does nothing on another interface.
+        subprocess.run([IP, "link", "set", "dev", dev, "type", "vlan", "egress-qos-map", f"{number}:{priority}"],
+                       capture_output=True, timeout=10)
+    if words:
+        net.command("nft", "-f", "-", stdin=(
+            f"add table netdev {TABLE}\n"
+            f'add chain netdev {TABLE} {chain} {{ type filter hook egress device "{dev}" priority 0; }}\n'
+            f"flush chain netdev {TABLE} {chain}\n"
+            f"add rule netdev {TABLE} {chain} udp sport 68 udp dport 67{words}\n"))
+    else:
+        # Nothing to delete is the usual case.
+        subprocess.run(["nft", "delete", "chain", "netdev", TABLE, chain], capture_output=True, timeout=10)
 
 
 def _local(dev):
@@ -296,7 +464,8 @@ def _clear(c, dev):
     old = _state(dev)
     if old.get("address") and (Path("/sys/class/net") / dev).exists():
         if old.get("ifindex") == socket.if_nametoindex(dev):
-            _remove_route(dev, old.get("route"))
+            _remove_routes(dev, old.get("routes", []))
+            _remove_networks(dev, old.get("networks", []), old.get("distance", 1))
             addr = str(ip.IPv4Interface(old["address"]))
             if old.get("owned") and [dev, addr] not in c["addresses"] and addr in _local(dev):
                 net.command(IP, "-4", "addr", "del", addr, "dev", dev)
@@ -314,12 +483,17 @@ def _bound(c, dev, policy, env):
     lease = {"status": "bound", "address": str(addr), "ifindex": socket.if_nametoindex(dev),
              "server": servers[0] if servers else "", "gateway": gateways[0] if gateways else "",
              "dns": _addresses(env.get("dns", "")), "ntp": _addresses(env.get("ntpsrv", "")),
-             "expires": int(time.time()) + lifetime}
+             "expires": int(time.time()) + lifetime, "lifetime": lifetime, "domain": env.get("domain", "")}
     vendor = env.get("opt43","")
     if re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,255}",vendor):
         lease["vendor-specific-hex"] = vendor.lower()
-    if policy["add-default-route"] and lease["gateway"]:
-        lease["route"] = {"gateway": lease["gateway"], "distance": policy["default-route-distance"]}
+    lease["ways"] = [[table, lease["gateway"], distance] for table, distance in _numbers(
+        c, dev, policy["default-route-tables"], policy["default-route-distance"]).items()] if (
+            policy["add-default-route"] and lease["gateway"]) else []
+    lease["check"] = policy["check-gateway"]
+    lease["distance"] = policy["default-route-distance"]
+    lease["networks"] = _classless(env.get("staticroutes") or env.get("msstaticroutes") or "", addr.network) if (
+        policy["add-default-route"] == CLASSLESS) else []
     old = _state(dev)
     same = old.get("address") == str(addr) and old.get("ifindex") == lease["ifindex"]
     if not same:
@@ -328,23 +502,30 @@ def _bound(c, dev, policy, env):
     if str(addr) not in _local(dev):
         net.command(IP, "-4", "addr", "add", str(addr), "dev", dev)
         lease["owned"] = True
-    previous = old.get("route") if same else None
-    route = lease.get("route")
-    # Save address ownership before touching the route. If a static route
+    lease["routes"] = old.get("routes", []) if same else []
+    # Save address ownership before touching the routes. If a static route
     # prevents installation we still retain the valid address and report it.
-    record = {**lease, "route": previous}
-    net.atomic(_lease(dev), json.dumps(record))
-    net.atomic(_address_file(dev), str(addr) + "\n")
-    if route != previous:
-        _remove_route(dev, previous)
-        if route:
-            try:
-                net.command(IP, "-4", "route", "add", "default", "via", route["gateway"], "dev", dev,
-                            "proto", "16", "metric", str(route["distance"]))
-            except ValueError:
-                lease["status"] = "route-error"
-                lease.pop("route")
     net.atomic(_lease(dev), json.dumps(lease))
+    net.atomic(_address_file(dev), str(addr) + "\n")
+    checks = lease["ways"] and lease["check"] != "none"
+    if checks:
+        import openros_route_check
+        checks = openros_route_check
+    _put_routes(dev, lease, [] if checks and checks.states().get(_asked(dev, lease)) is False else lease["ways"])
+    known = old.get("networks", []) if same and old.get("distance") == lease["distance"] else []
+    if same:
+        _remove_networks(dev, [item for item in old.get("networks", []) if item not in lease["networks"] or not known],
+                         old.get("distance", 1))
+    for item in [item for item in lease["networks"] if item not in known]:
+        try:
+            net.command(IP, "-4", "route", "add", item[0], "via", item[1], "dev", dev, "proto", "16",
+                        "metric", str(lease["distance"]))
+        except ValueError:
+            # The router has a route to this network already. That one stays, and is not this client's to remove.
+            lease["networks"].remove(item)
+    net.atomic(_lease(dev), json.dumps(lease))
+    if checks:
+        checks.start()
 
 
 def event(action, env):
@@ -361,18 +542,38 @@ def event(action, env):
         c = net.load()
         if action in ("bound", "renew"):
             _bound(c, dev, policy, env)
-        elif action in ("deconfig", "nak"):
+        elif action == "deconfig" and policy.pop("kept", False):
+            # A client that follows its interface to another name starts with this. The lease goes on.
+            net.atomic(session, json.dumps(policy))
+            return
+        elif action in ("deconfig", "nak") or action == "leasefail" and 0 < _state(dev).get("expires", 0) < time.time():
             _clear(c, dev)
             if policy.get("released"):
                 net.atomic(_lease(dev), json.dumps({"status": "released"}))
-        if policy["use-peer-dns"]:
+        if policy["use-peer-dns"] or policy.get("use-peer-ntp"):
             # A client may acquire its lease before the configuration commit.
             c["dhcp"][dev] = True
-            c["dhcp-clients"][dev] = {"use-peer-dns": True}
+            c["dhcp-clients"][dev] = {"use-peer-dns": policy["use-peer-dns"], "use-peer-ntp": policy.get("use-peer-ntp", False)}
+        if policy["use-peer-dns"]:
             _write_dns(c)
+        if policy.get("use-peer-ntp"):
+            _write_time(c)
 
 
-def activate(c, dev, enabled):
+def renamed(c, old, new):
+    """Follow an interface to its other name. The client starts again, and its address and route stay."""
+    running = _signal(old, signal.SIGKILL)
+    _pidfile(old).unlink(missing_ok=True)
+    with _lease_lock():
+        _session(old).unlink(missing_ok=True)
+        for path in (_lease, _address_file):
+            if path(old).exists():
+                path(old).replace(path(new))
+    if running:
+        activate(c, new, True, keep=True)
+
+
+def activate(c, dev, enabled, keep=False):
     """Reconcile one foreground udhcpc. Prior configuration can be replayed on failure."""
     dev = _device(dev)
     pidfile = _pidfile(dev)
@@ -386,27 +587,33 @@ def activate(c, dev, enabled):
         profile = _stored(c, dev)
         selected = _options(c, profile, dev)
         argv = ["/bin/busybox", "udhcpc", "-f", "-i", dev, "-p", str(pidfile), "-s", SCRIPT,
-                "-R", "-O", "42"]
+                "-R", "-O", "42", "-V", ""]
         if profile.get("script"):
             argv.extend(["-O", "43"])
+        if profile["add-default-route"] == CLASSLESS:
+            argv.extend(["-O", "121", "-O", "249"])
         if profile["use-broadcast"] == "always":
             argv.append("-B")
-        if 60 in selected:
-            argv.extend(["-V", ""])
         for code, raw in selected.items():
-            argv.extend(["-x", f"0x{code:02x}:{raw.hex()}"])
+            if raw:
+                argv.extend(["-x", f"0x{code:02x}:{raw.hex()}"])
+        _mark(dev, profile.get("dscp"), profile.get("vlan-priority"))
     _signal(dev, signal.SIGTERM)
     pidfile.unlink(missing_ok=True)
     with _lease_lock():
         _session(dev).unlink(missing_ok=True)
-        _clear(c, dev)
+        if not keep:
+            _clear(c, dev)
+        elif address := _state(dev).get("address"):
+            argv.extend(["-r", str(ip.IPv4Interface(address).ip)])
         if peer_mode(c):
             _write_dns(c)
         if not enabled:
             return
-        policy = {k: profile[k] for k in ("add-default-route", "default-route-distance", "use-peer-dns")}
+        policy = {k: profile[k] for k in ("add-default-route", "default-route-distance", "default-route-tables", "check-gateway",
+                                          "use-peer-dns", "use-peer-ntp")}
         policy["generation"] = secrets.token_hex(16)
-        net.atomic(_session(dev), json.dumps(policy))
+        net.atomic(_session(dev), json.dumps({**policy, "kept": True} if keep else policy))
     net.command(IP, "link", "set", "dev", dev, "up")
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "OPENROS_DHCP_ID": policy["generation"]},
@@ -429,7 +636,8 @@ def activate(c, dev, enabled):
 
 
 def _automatic(c, dev):
-    physical = sorted(p.name for p in Path("/sys/class/net").iterdir() if (p / "device").exists())
+    from openros_ports import physical as hardware
+    physical = hardware()
     return bool(physical and physical[0] == dev and dev not in c.get("dhcp-client-removed", [])
                 and not any(n == dev and ":" not in addr for n, addr in c["addresses"])
                 and dev not in c["servers"] and dev not in c["ports"])
@@ -439,11 +647,13 @@ def _effective(c, dev, implicit=False):
     if not c["dhcp"].get(dev, implicit):
         return None
     row = _stored(c, dev)
-    return (row["use-peer-dns"], row["add-default-route"], row["default-route-distance"],
-            row["use-broadcast"], _options(c, row), bool(row.get("script")))
+    return (row["use-peer-dns"], row["use-peer-ntp"], row["add-default-route"], row["default-route-distance"],
+            row["default-route-tables"], row["check-gateway"],
+            row["use-broadcast"], _options(c, row), bool(row.get("script")), row.get("dscp"), row.get("vlan-priority"))
 
 
 def _dns_update(before, after):
+    _write_time(after)
     if peer_mode(before) != peer_mode(after):
         net.restart_dns(after)
     elif peer_mode(after):
@@ -559,7 +769,7 @@ def edit(c, action, args, kv):
         if action == "add":
             dev = _device(kv.get("interface") or (args.pop(0) if args else None))
             if dev in c["dhcp"]:
-                raise ValueError("DHCP client already configured, use set")
+                raise ValueError("dhcp-client on that interface already exists")
         else:
             ref = selector(args, kv, "interface", "server")
             if (action in ("enable", "disable") and ref and ref not in rows
@@ -586,7 +796,22 @@ def edit(c, action, args, kv):
                 kv["disabled"] = action == "disable"
             if action == "set" and not kv:
                 raise ValueError("expected at least one DHCP client property")
-            profile = _profile(c, dev, {**_stored(c, dev), **kv})
+            saved, moved = _stored(c, dev), None
+            if action == "set" and kv.get("interface", dev) != dev:
+                # The client goes to another interface with all its settings.
+                moved, dev = dev, _device(kv["interface"])
+                if dev in c["dhcp"]:
+                    raise ValueError("dhcp-client on that interface already exists")
+                for table in ("dhcp", "dhcp-clients"):
+                    c[table].pop(moved, None)
+                removed.append(moved)
+            if kv.get("name", "") == "":
+                # A client without a name goes by the name of its interface.
+                kv.pop("name", None)
+            profile = _profile(c, dev, {**saved, "interface": dev, **kv})
+            if kv.get("default-route-tables") and any(table != "default" and not net.route_table(c, table)
+                                                      for table, _ in _ways(profile["default-route-tables"])):
+                raise ValueError("Choose routing tables that are there, main or default")
             c["dhcp"][dev] = not profile["disabled"]
             c["dhcp-clients"][dev] = profile
             if dev in removed:
@@ -598,6 +823,8 @@ def edit(c, action, args, kv):
         running = _signal(dev)
         changed = _effective(before, dev, running) != _effective(c, dev)
         affected = [dev] if changed or running != c["dhcp"].get(dev, False) else []
+        if action == "set" and moved:
+            affected.insert(0, moved)
     changed = []
     try:
         for dev in affected:
